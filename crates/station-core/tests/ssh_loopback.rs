@@ -1,5 +1,7 @@
 //! End-to-end: the station's SSH client against a tiny russh server that runs commands
-//! on this machine, including the real probe script piped through stdin.
+//! on this machine, including the real probe script piped through stdin. The server runs `sh`, so
+//! these tests run on Unix only.
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -275,6 +277,12 @@ mod service {
     #[tokio::test]
     async fn camera_server_through_a_tunnel() {
         use station_core::station::CameraOptions;
+        // the camera server needs numpy and OpenCV in this computer's Python, as on a board
+        let libs = std::process::Command::new("python3").args(["-c", "import numpy, cv2"]).status();
+        if !libs.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("skipped: python3 here has no numpy/cv2");
+            return;
+        }
         let home = std::env::temp_dir().join(format!("station-cam-home-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let port = start_server_home(Some(home.clone())).await;
