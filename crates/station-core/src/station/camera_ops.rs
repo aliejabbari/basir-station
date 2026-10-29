@@ -27,6 +27,8 @@ const DIR: &str = ".basir_station";
 const LIBS_CHECK: &str = "import sys, json\nsys.path.insert(0, sys.argv[1])\nr = {}\ntry:\n    import numpy\n    r['numpy'] = numpy.__version__\nexcept Exception:\n    r['numpy'] = None\ntry:\n    import cv2\n    r['cv2'] = cv2.__version__\nexcept Exception as e:\n    r['cv2'] = None\n    r['cv2_error'] = str(e)[:200]\nprint(json.dumps(r))\n";
 /// The units that may hold the camera (and the serial port) and are stopped while the page uses it.
 const HOLDERS: [&str; 2] = ["basir-hil.service", "camera_logger.service"];
+/// While this file exists the holders' drop-in keeps them from starting.
+const CAMERA_FLAG: &str = "/run/basir_station_camera";
 
 pub(super) struct CameraRun {
     proc: Process,
@@ -158,7 +160,8 @@ impl Station {
         let hil_on_camera = active_cfg.as_ref().map(|kv| crate::readiness::config_mode(kv) == "camera").unwrap_or(true);
         let active: Vec<String> = HOLDERS
             .iter()
-            .filter(|u| full.unit(u).map(|x| x.is_active()).unwrap_or(false))
+            // a unit in its restart loop (activating / auto-restart) grabs the camera on every retry
+            .filter(|u| full.unit(u).map(|x| x.is_active() || x.is_enabled() || x.active.as_deref() == Some("activating")).unwrap_or(false))
             .filter(|u| **u != "basir-hil.service" || hil_on_camera)
             .map(|u| u.trim_end_matches(".service").to_string())
             .collect();
@@ -188,9 +191,19 @@ impl Station {
         let mut proc = if active.is_empty() {
             session.spawn(&py).await?
         } else {
-            // root shell: stop the holders, run the server as the user, start the holders again when it ends
-            let units = active.join(" ");
-            let script = format!("systemctl stop {units}; runuser -u {u} -- {py}; systemctl start {units}", u = shell_quote(&user));
+            // root shell: a runtime drop-in keeps the holders from starting while a flag file exists
+            // (no restart loop or queued start can take the camera back; /run is gone after a reboot),
+            // the server runs as the user, then the units are given back when it ends, unless another
+            // camera server took over meanwhile and gives them back itself
+            let units = active.iter().map(|u| format!("{u}.service")).collect::<Vec<_>>().join(" ");
+            let script = format!(
+                "for u in {units}; do mkdir -p /run/systemd/system/$u.d; \
+                 printf \"[Unit]\\nConditionPathExists=!{flag}\\n\" > /run/systemd/system/$u.d/zz-basir-station-camera.conf; done; \
+                 touch {flag}; systemctl daemon-reload; systemctl stop {units}; runuser -u {u} -- {py}; \
+                 if ! pgrep -f '^python3 -u [^ ]*basir_camera[.]py' >/dev/null; then rm -f {flag}; systemctl start --no-block {units}; fi",
+                flag = CAMERA_FLAG,
+                u = shell_quote(&user)
+            );
             let p = session.spawn(&format!("sudo -S -p '' -- sh -c {}", shell_quote(&script))).await?;
             let mut w = p.stdin();
             w.write_all(format!("{}\n", pw.unwrap_or_default()).as_bytes()).await.map_err(|e| Error::Ssh(e.to_string()))?;

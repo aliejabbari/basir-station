@@ -2,6 +2,8 @@ import clsx from "clsx";
 import { Aperture, Camera as CameraIcon, CheckCircle2, CircleStop, Crosshair, Hand, Play, RotateCcw, Sigma, TriangleAlert, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { clampCenter, Loupe, loupeSize, useLiveFrames, type LoupeZoom } from "../components/CameraView";
+
 import { Badge, Button, Card, Dialog, EmptyState, Field, inputCls, Mono, PageHeader, Segmented, Switch } from "../components/ui";
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
@@ -32,8 +34,9 @@ export function CameraPage() {
   const [askPw, setAskPw] = useState(false);
   const [pw, setPw] = useState("");
   const [st, setSt] = useState<CameraState | null>(null);
-  const [seq, setSeq] = useState(0);
   const [crop, setCrop] = useState<{ x: number; y: number } | null>(null);
+  const [zoom, setZoom] = useState<LoupeZoom>(2);
+  const [loupeOn, setLoupeOn] = useState(true);
   const [result, setResult] = useState<CalibResult | null>(null);
   const [label, setLabel] = useState("");
   const running = !!ready?.ready;
@@ -132,9 +135,13 @@ export function CameraPage() {
     requestAction(key, { kind: "apply_calibration", config: ready.config, label, calibration });
   };
 
+  // the next frame replaces the shown one only once it has fully arrived: no blank flashes
+  const preview = useLiveFrames(running && key ? (n) => api.cameraUrl(key, `/preview.jpg?w=1100&q=85&n=${n}`, plat) : null);
+
   if (!board) return null;
   const W = st?.size[0] ?? ready?.size[0] ?? 1456;
   const H = st?.size[1] ?? ready?.size[1] ?? 1088;
+  const centre = crop ?? clampCenter({ x: W / 2, y: H / 2 }, loupeSize(zoom), W, H);
   const kv = board.snapshot?.report.builds?.builds.flatMap((b) => b.configs).find((c) => c.path === ready?.config)?.kv ?? null;
   const oldCx = Number(kv?.["map.lens_cx"] ?? NaN);
   const oldCy = Number(kv?.["map.lens_cy"] ?? NaN);
@@ -184,7 +191,7 @@ export function CameraPage() {
       )}
 
       {running && (
-        <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
+        <div className="grid gap-4 xl:grid-cols-[1fr_400px]">
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <Segmented
@@ -200,37 +207,36 @@ export function CameraPage() {
               </span>
               {!ready?.opencv && <Badge tone="warn">{t.camera.noOpencv}</Badge>}
             </div>
-            <div className="relative overflow-hidden rounded-xl border border-line bg-black" dir="ltr">
-              <img
-                key={seq}
-                src={api.cameraUrl(key, `/preview.jpg?w=1100&q=80&n=${seq}`, plat)}
-                onLoad={() => setTimeout(() => setSeq((n) => n + 1), 60)}
-                onError={() => setTimeout(() => setSeq((n) => n + 1), 500)}
-                className="block w-full select-none"
-                style={{ aspectRatio: `${W} / ${H}` }}
-                alt=""
-                draggable={false}
-                onClick={(e) => {
-                  const r = (e.target as HTMLImageElement).getBoundingClientRect();
-                  setCrop({ x: Math.round(((e.clientX - r.left) / r.width) * W), y: Math.round(((e.clientY - r.top) / r.height) * H) });
-                }}
-              />
+            <div className="relative overflow-hidden rounded-xl border border-line bg-black" dir="ltr" style={{ aspectRatio: `${W} / ${H}` }}>
+              {preview.src && (
+                <img
+                  src={preview.src}
+                  className="block size-full cursor-crosshair select-none"
+                  alt=""
+                  draggable={false}
+                  onClick={(e) => {
+                    const r = (e.target as HTMLImageElement).getBoundingClientRect();
+                    setLoupeOn(true);
+                    setCrop(clampCenter({ x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H }, loupeSize(zoom), W, H));
+                  }}
+                />
+              )}
               {st && <Overlay st={st} W={W} H={H} />}
+              {loupeOn && (
+                <svg viewBox={`0 0 ${W} ${H}`} className="pointer-events-none absolute inset-0 size-full">
+                  <rect x={centre.x - loupeSize(zoom) / 2} y={centre.y - loupeSize(zoom) / 2} width={loupeSize(zoom)} height={loupeSize(zoom)} fill="none" stroke="#fff" strokeWidth={3} strokeDasharray="10 6" />
+                </svg>
+              )}
             </div>
-            {crop && (
-              <div className="flex items-start gap-3">
-                <img src={api.cameraUrl(key, `/crop.jpg?x=${crop.x}&y=${crop.y}&size=360&n=${Math.floor(seq / 4)}`, plat)} className="size-[360px] rounded-lg border border-line" alt="" />
-                <div className="text-[12px] text-muted">
-                  {fill(t.camera.cropAt, { x: crop.x, y: crop.y })}
-                  <button className="ms-2 text-accent hover:underline" onClick={() => setCrop(null)}>
-                    {t.common.close}
-                  </button>
-                </div>
-              </div>
-            )}
+            <p className="text-[11.5px] text-dim">{t.camera.clickToZoom}</p>
           </div>
 
           <div className="space-y-3">
+            {loupeOn ? (
+              <Loupe center={centre} setCenter={setCrop} zoom={zoom} setZoom={(z) => { setZoom(z); setCrop(clampCenter(centre, loupeSize(z), W, H)); }} W={W} H={H} url={(p) => api.cameraUrl(key, p, plat)} onClose={() => setLoupeOn(false)} />
+            ) : (
+              <Button size="sm" onClick={() => setLoupeOn(true)}>{t.camera.showLoupe}</Button>
+            )}
             {st?.mode !== "calib" ? (
               <Card title={t.camera.focusTitle} icon={<Aperture className="size-4" />} actions={<Button size="sm" icon={<RotateCcw className="size-3.5" />} onClick={() => void post("/focus_reset")}>{t.camera.resetPeaks}</Button>}>
                 <div className="space-y-2.5">

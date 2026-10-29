@@ -573,6 +573,8 @@ pub fn run() {
                         .status(r.status)
                         .header("Content-Type", r.content_type)
                         .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Access-Control-Expose-Headers", "X-Crop")
                         .body(r.body),
                     Err(_) => tauri::http::Response::builder().status(503).body(Vec::new()),
                 };
