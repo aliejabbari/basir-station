@@ -33,7 +33,12 @@ HTTP (JSON unless stated):
   POST /focus_reset           clear the focus peaks
   POST /isp {"gain": "1 4", "exposure_us": "180 8000"}   restart the pipeline with these (real camera)"""
 import argparse, glob, json, math, os, re, signal, struct, subprocess, sys, threading, time, zlib
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):  # http.server has it only from Python 3.7 (JetPack 4 has 3.6)
+    daemon_threads = True
 from urllib.parse import urlparse, parse_qs
 
 np = cv2 = Gst = None
@@ -160,6 +165,8 @@ FR = Frames()
 
 def read_section(path, name):
     out, cur = {}, None
+    if not path or not os.path.isfile(path):
+        return out
     for line in open(path):
         s = line.strip()
         if not s or s[0] in "#;":
@@ -181,7 +188,7 @@ def set_opt(s, key, val):
 def camera_holder():
     """Who holds the sensor when Argus refuses: the basir-hil service or a BASIR / logger process."""
     try:
-        r = subprocess.run(["systemctl", "is-active", "basir-hil"], capture_output=True, text=True, timeout=2)
+        r = subprocess.run(["systemctl", "is-active", "basir-hil"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=2)
         if r.stdout.strip() in ("active", "activating"):
             return "basir-hil.service is %s" % r.stdout.strip()
     except Exception:
@@ -197,12 +204,34 @@ def camera_holder():
     return ""
 
 
+def sensor_modes(sid, timeout=20):
+    """[(width, height, fps)] of the sensor's modes, from what nvarguscamerasrc prints when it opens."""
+    try:
+        r = subprocess.run(["gst-launch-1.0", "nvarguscamerasrc", "sensor-id=%d" % sid, "num-buffers=1", "!", "fakesink"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+        text = r.stdout
+    except Exception as e:  # noqa: BLE001
+        text = getattr(e, "output", None) or ""
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+    out = []
+    for w, h, fr in re.findall(r"(\d+) x (\d+) FR = ([\d.,]+) fps", text):
+        out.append((int(w), int(h), float(fr.replace(",", "."))))
+    return out
+
+
 class Argus:
     """camstream.py's pipeline: BASIR's (src/hil_runner.cpp, run_argus), the appsink aside."""
     def __init__(s, cfg, gain, exposure_us, flight_isp):
         c = read_section(cfg, "hil_camera_serial")
-        s.W, s.H = int(c.get("imx_width", 1456)), int(c.get("imx_height", 1088))
         s.fps, s.flip, s.sid = int(c.get("imx_framerate", 10)), int(c.get("imx_flip_method", 0)), int(c.get("imx_sensor_id", 0))
+        if "imx_width" in c and "imx_height" in c:
+            s.W, s.H = int(c["imx_width"]), int(c["imx_height"])
+        else:
+            # no BASIR config (a new board, another sensor): the sensor's largest mode, as Argus lists it
+            m = sensor_modes(s.sid)
+            s.W, s.H, top = max(m, key=lambda x: x[0] * x[1]) if m else (1456, 1088, 60.0)
+            s.fps = max(1, min(s.fps, int(top)))
         s.extra0, s.flight_isp = c.get("imx_argus_extra", ""), flight_isp
         s.gain, s.exposure = gain, exposure_us
         s.pipe, s.threads, s.err, s.lock, s.ran = None, [], "", threading.Lock(), False

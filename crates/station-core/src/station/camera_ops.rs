@@ -24,7 +24,7 @@ use crate::ssh::{shell_quote, Credential, Process, Session};
 
 pub const CAMERA_SCRIPT: &str = include_str!("../../../../probe/basir_camera.py");
 const DIR: &str = ".basir_station";
-const LIBS_CHECK: &str = "import sys, json\nsys.path.insert(0, sys.argv[1])\nr = {}\ntry:\n    import numpy\n    r['numpy'] = numpy.__version__\nexcept Exception:\n    r['numpy'] = None\ntry:\n    import cv2\n    r['cv2'] = cv2.__version__\nexcept Exception as e:\n    r['cv2'] = None\n    r['cv2_error'] = str(e)[:200]\nprint(json.dumps(r))\n";
+const LIBS_CHECK: &str = "import sys, json\nsys.path.insert(0, sys.argv[1])\nr = {'tag': 'cp%d%d' % sys.version_info[:2]}\ntry:\n    import numpy\n    r['numpy'] = numpy.__version__\nexcept Exception:\n    r['numpy'] = None\ntry:\n    import cv2\n    r['cv2'] = cv2.__version__\nexcept Exception as e:\n    r['cv2'] = None\n    r['cv2_error'] = str(e)[:200]\nprint(json.dumps(r))\n";
 /// The units that may hold the camera (and the serial port) and are stopped while the page uses it.
 const HOLDERS: [&str; 2] = ["basir-hil.service", "camera_logger.service"];
 /// While this file exists the holders' drop-in keeps them from starting.
@@ -98,6 +98,44 @@ pub async fn http(session: &Session, port: u16, method: &str, path: &str, body: 
 }
 
 /// The wheels the station carries for the board (OpenCV, numpy), if it carries them.
+/// Whether a wheel installs on the board's Python (tag "cp38" …): its own version, or abi3 from its
+/// version on. All bundled wheels are manylinux aarch64, which every JetPack from 4 on runs.
+pub fn wheel_fits(name: &str, tag: &str) -> bool {
+    let parts: Vec<&str> = name.trim_end_matches(".whl").split('-').collect();
+    if parts.len() < 5 {
+        return false;
+    }
+    let (py, abi) = (parts[parts.len() - 3], parts[parts.len() - 2]);
+    let ver = |t: &str| t.strip_prefix("cp").and_then(|v| v.get(1..)).and_then(|m| m.parse::<u32>().ok());
+    match (ver(py), ver(tag)) {
+        (Some(w), Some(b)) if abi == "abi3" => tag.starts_with("cp3") && py.starts_with("cp3") && w <= b,
+        (Some(_), Some(_)) => py == tag,
+        _ => false,
+    }
+}
+
+/// The newest wheel of each package that fits the board's Python.
+pub fn pick_wheels(wheels: &[PathBuf], tag: &str) -> Vec<PathBuf> {
+    let mut best: std::collections::BTreeMap<String, PathBuf> = Default::default();
+    for w in wheels {
+        let name = w.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !wheel_fits(&name, tag) {
+            continue;
+        }
+        let pkg = name.split('-').next().unwrap_or_default().to_string();
+        // file names sort by version within a package for the versions we ship
+        let newer = best.get(&pkg).map(|b| version_key(&name) > version_key(&b.file_name().unwrap_or_default().to_string_lossy())).unwrap_or(true);
+        if newer {
+            best.insert(pkg, w.clone());
+        }
+    }
+    best.into_values().collect()
+}
+
+fn version_key(name: &str) -> Vec<u32> {
+    name.split('-').nth(1).unwrap_or_default().split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
 pub fn bundled_wheels(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "whl")).collect()).unwrap_or_default();
     v.sort();
@@ -105,17 +143,21 @@ pub fn bundled_wheels(dir: &Path) -> Vec<PathBuf> {
 }
 
 async fn libs_state(session: &Session, py: &str) -> Result<Value> {
-    let o = session.exec(&format!("python3 - {}", shell_quote(py)), Some(LIBS_CHECK.as_bytes()), Duration::from_secs(60)).await?;
+    let o = session.exec(&format!("env OPENBLAS_CORETYPE=ARMV8 python3 - {}", shell_quote(py)), Some(LIBS_CHECK.as_bytes()), Duration::from_secs(60)).await?;
     Ok(serde_json::from_slice(&o.stdout).unwrap_or(Value::Null))
 }
 
 impl Station {
     /// Make sure the board can run the camera server: the script, and OpenCV + numpy for Python
     /// (unzipped from the bundled wheels into a private folder when the board lacks them).
-    async fn camera_tools(session: &Session, wheels: &[PathBuf]) -> Result<(String, Value)> {
+    async fn camera_tools(session: &Session, wheels: &[PathBuf]) -> Result<(String, String, Value)> {
         let home = session.exec("printf %s \"$HOME\"", None, Duration::from_secs(10)).await?.stdout_text();
         let dir = format!("{home}/{DIR}");
-        let py = format!("{dir}/py");
+        // one folder per Python version: a board may be reflashed to another JetPack
+        let tag = session.exec("python3 -c \"import sys; print('cp%d%d' % sys.version_info[:2])\"", None, Duration::from_secs(20)).await?.stdout_text();
+        let tag = tag.trim();
+        let tag = if tag.starts_with("cp3") && tag.len() <= 6 { tag.to_string() } else { "cp3".to_string() };
+        let py = format!("{dir}/py/{tag}");
         let out = session.exec(&format!("mkdir -p {d} && cat > {d}/basir_camera.py", d = shell_quote(&dir)), Some(CAMERA_SCRIPT.as_bytes()), Duration::from_secs(30)).await?;
         if !out.ok() {
             return Err(Error::Other(format!("camera script: {}", out.stderr_text().trim())));
@@ -123,7 +165,7 @@ impl Station {
         let mut state = libs_state(session, &py).await?;
         let need = |state: &Value, k: &str| state.get(k).map(|v| v.is_null()).unwrap_or(true);
         if need(&state, "cv2") || need(&state, "numpy") {
-            for w in wheels {
+            for w in &pick_wheels(wheels, &tag) {
                 let name = w.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let is_np = name.starts_with("numpy");
                 if (is_np && !need(&state, "numpy")) || (!is_np && !need(&state, "cv2")) {
@@ -139,7 +181,7 @@ impl Station {
             }
             state = libs_state(session, &py).await?;
         }
-        Ok((dir, state))
+        Ok((dir, py, state))
     }
 
     /// Start the camera server on the board (stopping basir-hil / camera_logger for as long as it runs).
@@ -170,9 +212,9 @@ impl Station {
             return Err(Error::NeedSudo);
         }
         let wheels = wheel_dir.as_deref().map(bundled_wheels).unwrap_or_default();
-        let (dir, libs) = Self::camera_tools(&session, &wheels).await?;
+        let (dir, pydir, libs) = Self::camera_tools(&session, &wheels).await?;
         let user = session.target.user.clone();
-        let mut args = vec![format!("{dir}/basir_camera.py"), "--port".into(), "0".into(), "--pydir".into(), format!("{dir}/py")];
+        let mut args = vec![format!("{dir}/basir_camera.py"), "--port".into(), "0".into(), "--pydir".into(), pydir];
         if opts.fake {
             args.push("--fake".into());
         } else if let Some(c) = &config {
@@ -187,7 +229,8 @@ impl Station {
             args.push("--exposure-us".into());
             args.push(e);
         }
-        let py = format!("python3 -u {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
+        // numpy's OpenBLAS dies with "Illegal instruction" on some Jetsons (Nano, JetPack 4) without it
+        let py = format!("env OPENBLAS_CORETYPE=ARMV8 python3 -u {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
         let mut proc = if active.is_empty() {
             session.spawn(&py).await?
         } else {
@@ -282,5 +325,31 @@ impl Station {
         let b = self.board(key).await.ok()?;
         let g = b.camera.lock().await;
         g.as_ref().map(|r| r.ready.clone())
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn wheels_follow_the_boards_python() {
+        let w: Vec<PathBuf> = [
+            "numpy-1.19.5-cp36-cp36m-manylinux2014_aarch64.whl",
+            "numpy-1.24.4-cp38-cp38-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            "numpy-1.26.4-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            "numpy-1.26.4-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            "opencv_python_headless-4.6.0.66-cp36-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            "opencv_python_headless-4.10.0.84-cp37-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let names = |tag: &str| pick_wheels(&w, tag).iter().map(|p| p.to_string_lossy().split('-').take(3).collect::<Vec<_>>().join("-")).collect::<Vec<_>>();
+        assert_eq!(names("cp36"), ["numpy-1.19.5-cp36", "opencv_python_headless-4.6.0.66-cp36"]);
+        assert_eq!(names("cp38"), ["numpy-1.24.4-cp38", "opencv_python_headless-4.10.0.84-cp37"]);
+        assert_eq!(names("cp310"), ["numpy-1.26.4-cp310", "opencv_python_headless-4.10.0.84-cp37"]);
+        assert_eq!(names("cp312"), ["numpy-1.26.4-cp312", "opencv_python_headless-4.10.0.84-cp37"]);
+        assert!(names("cp39").iter().all(|n| !n.starts_with("numpy")));
     }
 }

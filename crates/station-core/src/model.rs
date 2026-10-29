@@ -301,6 +301,15 @@ pub struct Devices {
     pub video: Vec<VideoDev>,
     pub video_by_id: Vec<DevLink>,
     pub usb: Vec<UsbDev>,
+    /// Login prompts on serial lines.
+    pub gettys: Vec<Getty>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Getty {
+    pub tty: String,
+    pub unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -310,6 +319,8 @@ pub struct SerialDev {
     pub readable: bool,
     pub writable: bool,
     pub mode: Option<String>,
+    /// The UART controller behind it (3100000.serial …).
+    pub controller: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

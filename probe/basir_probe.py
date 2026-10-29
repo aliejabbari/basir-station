@@ -1256,9 +1256,12 @@ def devices():
     for pat in ("/dev/ttyTHS*", "/dev/ttyUSB*", "/dev/ttyACM*", "/dev/ttyTCU*"):
         for p in globp(pat):
             s = st(p)
+            dev = realpath("/sys/class/tty/%s/device" % os.path.basename(p))
             serial.append({"path": p, "readable": os.access(P(p), os.R_OK),
                            "writable": os.access(P(p), os.W_OK),
-                           "mode": oct(s["mode"] & 0o777) if s else None})
+                           "mode": oct(s["mode"] & 0o777) if s else None,
+                           # the UART controller (3100000.serial = UARTA, pins 8/10 on Orin and Xavier)
+                           "controller": os.path.basename(dev) if dev else None})
     by_id = [{"link": "/dev/serial/by-id/" + n, "target": realpath("/dev/serial/by-id/" + n)}
              for n in listdir("/dev/serial/by-id")]
     video = []
@@ -1276,7 +1279,26 @@ def devices():
         usb.append({"port": d, "id": "%s:%s" % (vid, read_line(base + "/idProduct")),
                     "product": read_line(base + "/product"), "manufacturer": read_line(base + "/manufacturer"),
                     "speed_mbps": read_num(base + "/speed", float)})
-    return {"serial": serial, "serial_by_id": by_id, "video": video, "video_by_id": v_by_id, "usb": usb}
+    return {"serial": serial, "serial_by_id": by_id, "video": video, "video_by_id": v_by_id, "usb": usb,
+            "gettys": gettys()}
+
+
+def gettys():
+    """Login prompts on serial lines, with the unit that runs each (a getty on MOHAJER's pins eats its packets)."""
+    out = []
+    for pid in listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        cmd = read_text("/proc/%s/cmdline" % pid, 4096) or ""
+        args = [a for a in cmd.split("\0") if a]
+        if not args or not os.path.basename(args[0]).endswith("getty"):
+            continue
+        tty = next((a for a in reversed(args) if a.startswith("tty")), None)
+        cg = read_text("/proc/%s/cgroup" % pid, 4096) or ""
+        unit = next(iter(re.findall(r"([\w@.-]+\.service)", cg)), None)
+        if tty:
+            out.append({"tty": "/dev/" + tty, "unit": unit})
+    return out
 
 
 # ────────────────────────────────── runs ──────────────────────────────────

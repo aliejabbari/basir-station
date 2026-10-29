@@ -101,16 +101,16 @@ pub fn checklist(r: &ProbeReport, station_unix: f64) -> Setup {
         if hil.is_some() && bridge.is_some() { Some(Fix::Action { action: Action::EnableServices }) } else { Some(Fix::Software) },
     ));
 
-    // 5. the UART on pins 8/10 (ttyTHS1): there and open to the user (dialout). On Orin the system
-    //    console (nvgetty) is on ttyTCU0, not on these pins, so it is left alone.
-    let port = "/dev/ttyTHS1";
-    let dev = r.devices.as_ref().and_then(|d| d.serial.iter().find(|s| s.path == port));
+    // 5. the UART to MOHAJER: there, open to the user (dialout), and no login prompt on it
+    let port = mohajer_port(r);
+    let dev = port.as_ref().and_then(|p| r.devices.as_ref().and_then(|d| d.serial.iter().find(|s| &s.path == p)));
     let dialout = id.map(|i| i.groups.iter().any(|g| g == "dialout")).unwrap_or(false);
+    let getty = port.as_ref().and_then(|p| r.devices.as_ref().and_then(|d| d.gettys.iter().find(|g| &g.tty == p)));
     items.push(item(
         check(
             "uart_setup",
-            if r.devices.is_none() { State::Unknown } else if dev.is_none() { State::Fail } else if !dialout { State::Warn } else { State::Ok },
-            json!({"port": port, "exists": dev.is_some(), "dialout": dialout}),
+            if r.devices.is_none() { State::Unknown } else if dev.is_none() { State::Fail } else if !dialout || getty.is_some() { State::Warn } else { State::Ok },
+            json!({"port": port, "exists": dev.is_some(), "dialout": dialout, "getty": getty.and_then(|g| g.unit.clone())}),
         ),
         if dev.is_some() { Some(Fix::Action { action: Action::PrepareUart }) } else { None },
     ));
@@ -204,5 +204,51 @@ mod tests {
         assert_eq!(state(&s, "camera_driver"), State::Fail);
         assert_eq!(state(&s, "l4t"), State::Fail);
         assert!(matches!(s.items.iter().find(|i| i.check.id == "basir").unwrap().fix, Some(Fix::Software)));
+    }
+}
+
+/// The serial line BASIR talks to MOHAJER on: the active config's `streamer.port`, else the 40-pin
+/// header's UART found by its controller (UARTA 3100000 on Orin and Xavier, UARTB 70006040 on the
+/// Nano; the name moved between JetPacks, ttyTHS0 or ttyTHS1), else ttyTHS1, else the first ttyTHS.
+pub fn mohajer_port(r: &ProbeReport) -> Option<String> {
+    let full = r;
+    if let Some(p) = crate::derive::active_build(full)
+        .and_then(|a| crate::warnings::active_config(full, Some(&a)).and_then(|c| c.kv.clone()))
+        .and_then(|kv| kv.get("streamer.port").cloned())
+        .filter(|p| p.starts_with("/dev/"))
+    {
+        return Some(p);
+    }
+    let serial = &r.devices.as_ref()?.serial;
+    let ths = || serial.iter().filter(|s| s.path.starts_with("/dev/ttyTHS"));
+    ths()
+        .find(|s| s.controller.as_deref().is_some_and(|c| c.starts_with("3100000.") || c.starts_with("70006040.")))
+        .or_else(|| ths().find(|s| s.path == "/dev/ttyTHS1"))
+        .or_else(|| ths().next())
+        .map(|s| s.path.clone())
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use crate::model::{Devices, SerialDev};
+
+    fn board(lines: &[(&str, &str)]) -> ProbeReport {
+        let serial = lines.iter().map(|(p, c)| SerialDev { path: (*p).into(), controller: Some((*c).into()), ..Default::default() }).collect();
+        ProbeReport { devices: Some(Devices { serial, ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    fn the_40_pin_uart_is_found_by_its_controller() {
+        // JetPack 5 Orin: pins 8/10 were ttyTHS0
+        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS0", "3100000.serial"), ("/dev/ttyTHS1", "3140000.serial")])).as_deref(), Some("/dev/ttyTHS0"));
+        // JetPack 6 Orin
+        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS1", "3100000.serial"), ("/dev/ttyTHS2", "3140000.serial"), ("/dev/ttyTCU0", "serial")])).as_deref(), Some("/dev/ttyTHS1"));
+        // Jetson Nano: UARTB
+        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS1", "70006040.serial"), ("/dev/ttyTHS2", "70006200.serial")])).as_deref(), Some("/dev/ttyTHS1"));
+        // unknown controller: ttyTHS1, else the first
+        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS3", "x.serial"), ("/dev/ttyTHS1", "y.serial")])).as_deref(), Some("/dev/ttyTHS1"));
+        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS3", "x.serial")])).as_deref(), Some("/dev/ttyTHS3"));
+        assert_eq!(mohajer_port(&board(&[])), None);
     }
 }

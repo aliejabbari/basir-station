@@ -770,8 +770,25 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                 return Err(Error::Other(format!("unexpected user name {user}")));
             }
             p.notes.push(note("uart.relogin", json!({"user": user})));
-            // a login prompt on the MOHAJER pins would eat its packets; the Orin console (ttyTCU0) stays
-            p.steps.push(Step::Sudo { what: "uart", command: format!("systemctl disable --now serial-getty@ttyTHS1.service 2>/dev/null; usermod -aG dialout {user}") });
+            // a login prompt on the MOHAJER pins would eat its packets: the serial getty on that line goes,
+            // and whatever other unit runs one there (nvgetty on the Nano); a console elsewhere (ttyTCU0) stays
+            let port = crate::setup::mohajer_port(r).unwrap_or_else(|| "/dev/ttyTHS1".into());
+            let tty = port.trim_start_matches("/dev/").to_string();
+            if !tty.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(Error::Other(format!("unexpected serial port {port}")));
+            }
+            let mut units = vec![format!("serial-getty@{tty}.service")];
+            for g in r.devices.as_ref().map(|d| d.gettys.as_slice()).unwrap_or_default() {
+                if g.tty == port {
+                    if let Some(u) = g.unit.as_ref().filter(|u| u.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))) {
+                        if !units.contains(u) {
+                            units.push(u.clone());
+                        }
+                    }
+                }
+            }
+            p.notes.push(note("uart.port", json!({"port": port})));
+            p.steps.push(Step::Sudo { what: "uart", command: format!("systemctl disable --now {} 2>/dev/null; usermod -aG dialout {user}", units.join(" ")) });
         }
     }
     p.needs_sudo = p.steps.iter().any(|s| matches!(s, Step::Sudo { .. }));

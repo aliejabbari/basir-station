@@ -61,6 +61,26 @@ jobs:
       - name: Bundle
         run: npx tauri build
 
+      # install the way a user does (silent, per user, no admin) and check the program starts and stays up
+      - name: Install and start on Windows
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA" -Recurse -Include "basir*station*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "setup|uninstall" } | Select-Object -First 1
+          if (-not $exe) { throw "the program was not installed" }
+          Write-Host "installed: $($exe.FullName)"
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin /dependents $exe.FullName
+          Write-Host ($deps -join "`n")
+          if ($deps -match "VCRUNTIME140") { throw "still needs the VC++ runtime" }
+          $p = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "the program exited with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "started and stayed up for 15 s"
+
       - uses: actions/upload-artifact@v4
         with:
           name: basir-station-${{ matrix.name }}
