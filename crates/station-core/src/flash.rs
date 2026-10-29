@@ -1732,6 +1732,8 @@ mod tests {
         assert!(password_weakness("vns", "vns-09", PW).is_none());
     }
 
+    // flashing runs on Linux only
+    #[cfg(unix)]
     #[test]
     fn flash_script_quoting_survives_odd_paths() {
         let t = TempDir::new("quote");
@@ -1752,6 +1754,8 @@ mod tests {
         assert!(out.status.success(), "bash -n rejected the script: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    // flashing runs on Linux only
+    #[cfg(unix)]
     #[test]
     fn flash_script_passes_bash_n_for_every_storage() {
         let t = TempDir::new("bashn");

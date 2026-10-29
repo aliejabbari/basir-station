@@ -347,7 +347,9 @@ class Fake:
         u, v = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
         if cv2 is not None:                           # for every pixel of the distorted image, its normalised ray
             g = np.stack([u, v], -1).reshape(-1, 1, 2).astype(np.float32)
-            und = cv2.undistortPointsIter(g, K, D, None, None, (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-9))
+            crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-9)
+            und = (cv2.undistortPointsIter(g, K, D, None, None, crit) if hasattr(cv2, "undistortPointsIter")
+                   else cv2.undistortPoints(g, K, D, None, None, crit))       # OpenCV >= 4.11 merged the two
             und = und.reshape(H, W, 2).astype(np.float64)
             s.ux, s.uy = und[..., 0], und[..., 1]
         else:                                         # OpenCV's iteration, in numpy

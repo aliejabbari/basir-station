@@ -799,6 +799,8 @@ mod tests {
     }
 
     /// The Rust scan must give exactly the index the board's Python scan gives.
+    // compares with the board script run by python3, as on a board
+    #[cfg(unix)]
     #[test]
     fn local_scan_matches_the_python_scan() {
         let dir = std::env::temp_dir().join(format!("maps_scan_{}", std::process::id()));

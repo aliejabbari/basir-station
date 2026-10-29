@@ -53,7 +53,7 @@ jobs:
 
       - name: Python for the camera test
         if: matrix.name == 'ubuntu'
-        run: pip3 install numpy opencv-python-headless
+        run: pip3 install numpy "opencv-python-headless==4.10.0.84"
 
       - name: Core tests
         run: cargo test -p station-core

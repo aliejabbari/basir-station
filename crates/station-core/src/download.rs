@@ -541,6 +541,8 @@ mod tests {
         d
     }
 
+    // the local stand-in for the board uses Unix paths, as SFTP does
+    #[cfg(unix)]
     #[tokio::test]
     async fn copies_resumes_and_skips() {
         let src = tmp("src");
@@ -579,6 +581,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
     }
 
+    // the local stand-in for the board uses Unix paths, as SFTP does
+    #[cfg(unix)]
     #[tokio::test]
     async fn presets_choose_what_is_copied() {
         let src = tmp("psrc");
@@ -616,6 +620,8 @@ mod tests {
         }
     }
 
+    // the local stand-in for the board uses Unix paths, as SFTP does
+    #[cfg(unix)]
     #[tokio::test]
     async fn many_small_files_in_parallel_arrive_whole() {
         let src = tmp("par");
