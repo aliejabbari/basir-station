@@ -180,6 +180,9 @@ pub fn merge(full: &ProbeReport, quick: &ProbeReport) -> ProbeReport {
     if quick.processes.is_some() {
         m.processes = quick.processes.clone();
     }
+    if quick.logger.is_some() {
+        m.logger = quick.logger.clone();
+    }
     if quick.runtime.is_some() {
         m.runtime = quick.runtime.clone();
     }

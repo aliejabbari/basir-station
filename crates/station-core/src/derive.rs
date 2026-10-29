@@ -66,6 +66,19 @@ impl ActiveBuild {
     }
 }
 
+/// What the board is set up to do: `hil` (BASIR), `logger` (camera logger only) or `none`. The two
+/// cannot run together: both read MOHAJER's UART, and Argus gives the camera to one program.
+pub fn board_mode(r: &ProbeReport) -> &'static str {
+    let on = |n: &str| r.unit(n).filter(|u| u.installed()).map(|u| (u.is_active(), u.is_enabled()));
+    match (on(SERVICE), on("camera_logger.service")) {
+        (_, Some((true, _))) => "logger",
+        (Some((true, _)), _) => "hil",
+        (Some((false, false)) | None, Some((false, true))) => "logger",
+        (Some((_, true)), _) => "hil",
+        _ => "none",
+    }
+}
+
 pub fn active_build(r: &ProbeReport) -> Option<ActiveBuild> {
     let unit = r.unit(SERVICE)?;
     if !unit.installed() {

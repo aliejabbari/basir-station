@@ -205,6 +205,8 @@ export interface RunEntry {
   dirs: Record<string, number | null>;
   /** Saved camera images. */
   images: number;
+  /** Thermal camera frames of a logger session (ir/). */
+  ir_images?: number;
 }
 
 export interface RunRoot {
@@ -455,6 +457,8 @@ export interface Snapshot {
   worst: Severity | null;
   readiness: Readiness;
   clock_skew_s: number | null;
+  /** hil (BASIR), logger (camera logger only) or none */
+  mode: "hil" | "logger" | "none";
   comparison: Comparison | null;
 }
 
@@ -633,6 +637,7 @@ export type Action =
   | { kind: "set_power_mode"; mode: string }
   | { kind: "apply_calibration"; config: string; label: string; calibration: Calibration }
   | { kind: "enable_services" }
+  | { kind: "set_mode"; mode: "hil" | "logger" }
   | { kind: "prepare_uart" };
 
 export interface DiffLine {

@@ -29,6 +29,8 @@ pub struct ProbeReport {
     pub analysis: Option<Vec<RunAnalysis>>,
     pub coverage: Option<Vec<Coverage>>,
     pub runtime: Option<Runtime>,
+    /// What the camera logger is writing now (probe section `logger`, read with `runtime`).
+    pub logger: Option<LoggerRuntime>,
     pub logs: Option<Vec<LogTail>>,
     pub files: Option<Vec<crate::actions::FileText>>,
     pub elapsed_ms: u64,
@@ -619,6 +621,8 @@ pub struct RunEntry {
     pub dirs: BTreeMap<String, Option<u64>>,
     /// Saved camera images: `frames/` of a run, the `frame_*.jpg` of a logger session.
     pub images: u64,
+    /// Thermal camera frames of a logger session (`ir/`, logger 2.0).
+    pub ir_images: u64,
 }
 
 impl RunEntry {
@@ -729,6 +733,21 @@ pub struct Coverage {
     /// The sampled route, [lat, lon] (a few hundred points), to draw and to send the map along.
     pub track: Vec<[f64; 2]>,
     pub error: Option<String>,
+}
+
+/// The camera logger's newest session and how recently each stream was written.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggerRuntime {
+    pub active: bool,
+    pub pid: Option<i64>,
+    pub session: Option<String>,
+    pub rgb_age_s: Option<f64>,
+    pub ir_age_s: Option<f64>,
+    pub serial_age_s: Option<f64>,
+    pub rgb_bytes: Option<u64>,
+    pub ir_bytes: Option<u64>,
+    pub serial_bytes: Option<u64>,
 }
 
 /// What the running BASIR says it is doing, from its own log.

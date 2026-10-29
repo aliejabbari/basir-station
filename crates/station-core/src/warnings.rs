@@ -260,6 +260,9 @@ fn service_rules(r: &ProbeReport, active: Option<&ActiveBuild>, o: &mut Out) {
             } else if sub == "auto-restart" || u.restarts >= 3 {
                 o.push("service.restart_loop", Severity::Critical, Category::Service, Some(SERVICE.into()),
                        json!({"restarts": u.restarts}));
+            } else if !u.is_active() && crate::derive::board_mode(r) == "logger" {
+                // the board was switched to the camera logger on purpose
+                o.push("service.logger_unit", Severity::Info, Category::Service, None, json!({}));
             } else if !u.is_active() && u.active.as_deref() != Some("activating") {
                 let sev = if u.is_enabled() { Severity::Warn } else { Severity::Info };
                 o.push("service.stopped", sev, Category::Service, Some(SERVICE.into()), json!({"enabled": u.is_enabled()}));

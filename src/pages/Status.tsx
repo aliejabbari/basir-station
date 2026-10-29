@@ -278,6 +278,44 @@ function Technical({ s }: { s: Snapshot }) {
   );
 }
 
+/** BASIR or the camera logger alone: the two share MOHAJER's UART and the camera, so one runs. */
+function ModeCard({ s, boardKey }: { s: Snapshot; boardKey: string }) {
+  const { t } = useI18n();
+  const requestAction = useStore((st) => st.requestAction);
+  const units = s.report.services?.units ?? [];
+  const has = (n: string) => units.some((u) => u.name === n && u.load === "loaded");
+  if (!has("camera_logger.service") || !has("basir-hil.service")) return null;
+  const opts = [
+    { value: "hil" as const, label: t.mode.hil, hint: t.mode.hilHint },
+    { value: "logger" as const, label: t.mode.logger, hint: t.mode.loggerHint },
+  ];
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="text-[13px] text-muted">{t.mode.title}</div>
+          <div className="mt-0.5 text-[16px] font-semibold">{s.mode === "logger" ? t.mode.logger : s.mode === "hil" ? t.mode.hil : t.mode.none}</div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {opts.map((o) => (
+            <Button
+              key={o.value}
+              size="sm"
+              variant={s.mode === o.value ? "primary" : "secondary"}
+              disabled={s.mode === o.value}
+              title={o.hint}
+              onClick={() => requestAction(boardKey, { kind: "set_mode", mode: o.value })}
+            >
+              {o.label}
+            </Button>
+          ))}
+        </div>
+      </div>
+      <p className="mt-2 text-[12px] text-dim">{t.mode.note}</p>
+    </Card>
+  );
+}
+
 export default function StatusPage() {
   const { t } = useI18n();
   const board = useBoard();
@@ -289,6 +327,7 @@ export default function StatusPage() {
   return (
     <div className="space-y-5">
       <VerdictCard s={s} boardKey={board.key} onLog={() => setLog(true)} />
+      <ModeCard s={s} boardKey={board.key} />
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.15fr_1fr]">
         <Checks s={s} boardKey={board.key} />
         <Card title={t.status.warnings}>

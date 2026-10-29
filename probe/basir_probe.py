@@ -697,7 +697,7 @@ def health():
 # ─────────────────────────────── services ─────────────────────────────────
 
 CORE_UNITS = ["basir-hil.service", "basir-bridge.service", "basir-agent.service",
-              "camera_logger.service", "nvargus-daemon.service", "nvgetty.service"]
+              "camera_logger.service", "ir-camera-up.service", "nvargus-daemon.service", "nvgetty.service"]
 UNIT_PROPS = ["Id", "Description", "LoadState", "ActiveState", "SubState", "UnitFileState",
               "MainPID", "NRestarts", "Result", "FragmentPath", "DropInPaths", "WorkingDirectory",
               "ExecStart", "User", "Restart", "ActiveEnterTimestampMonotonic",
@@ -1353,8 +1353,11 @@ def list_runs(build_report, home):
                 e["empty"] += 1
                 continue
             s = st(d)
+            ir = sub.get("ir")
             e["runs"].append({"name": n, "path": d, "mtime": s["mtime"] if s else None, "kind": kind,
-                              "files": files, "dirs": sub, "images": images or (sub.get("frames") or 0)})
+                              "files": files, "dirs": sub, "images": images or (sub.get("frames") or 0),
+                              # the thermal camera's frames, beside its own timestamps.txt (logger 2.0)
+                              "ir_images": max(ir - 1, 0) if ir else 0})
         out.append(e)
     return out
 
@@ -1744,6 +1747,32 @@ def coverage(d, tiles_root, dem_path, zoom=18, ring=4, samples=400):
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+def logger_runtime(units, home):
+    """What the camera logger is writing now: its newest session and how fresh each stream is. The age of
+    the last write says whether the day camera, the thermal camera and MOHAJER's serial still flow."""
+    u = next((x for x in units if x.get("name") == "camera_logger.service"), None)
+    out = {"active": bool(u and u.get("active") == "active"), "pid": (u or {}).get("main_pid") or None,
+           "session": None, "rgb_age_s": None, "ir_age_s": None, "serial_age_s": None,
+           "rgb_bytes": None, "ir_bytes": None, "serial_bytes": None, "version": None}
+    root = home + "/Camera_logger"
+    best = None
+    for n in listdir(root):
+        head = n.split("_", 1)[0]
+        if head.isdigit() and isdir(root + "/" + n) and (best is None or int(head) > best[0]):
+            best = (int(head), n)
+    if not best:
+        return out
+    d = root + "/" + best[1]
+    out["session"] = d
+    now = time.time()
+    for key, f in (("rgb", "timestamps.txt"), ("ir", "ir/timestamps.txt"), ("serial", "serial_full.txt")):
+        x = st(d + "/" + f)
+        if x:
+            out[key + "_bytes"] = x["size"]
+            out[key + "_age_s"] = round(now - x["mtime"], 1)
+    return out
+
+
 def runtime(units):
     """What the running BASIR says it is doing, read from the tail of its own log: MOHAJER packets seen, the
     config and dataset it loaded, errors. The log is found through the service's main process."""
@@ -1924,6 +1953,8 @@ def main(argv=None):
         section("builds", builds, units)
     if "runtime" in want:
         section("runtime", runtime, (rep.get("services") or {}).get("units", []))
+        section("logger", logger_runtime, (rep.get("services") or {}).get("units", []),
+                (rep.get("identity") or {}).get("home") or who()[1])
     if "data" in want:
         section("data", data, rep.get("builds"))
     if "runs" in want:

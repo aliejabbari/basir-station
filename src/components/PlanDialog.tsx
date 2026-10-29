@@ -113,6 +113,8 @@ export function actionTitle(a: Action, t: ReturnType<typeof useI18n>["t"], fill:
       return fill(t.actions.titles.set_power_mode, { mode: a.mode });
     case "apply_calibration":
       return fill(t.actions.titles.apply_calibration, { label: a.label, config: base(a.config) });
+    case "set_mode":
+      return t.actions.titles.set_mode;
     case "enable_services":
       return t.actions.titles.enable_services;
     case "prepare_uart":

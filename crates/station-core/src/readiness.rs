@@ -76,6 +76,9 @@ pub fn evaluate(r: &ProbeReport, active: Option<&ActiveBuild>, ws: &[Warning], s
     if r.services.is_none() {
         return Readiness { state: Overall::Unknown, checks: vec![] };
     }
+    if crate::derive::board_mode(r) == "logger" {
+        return evaluate_logger(r, ws, station_unix);
+    }
     let mut checks: Vec<Check> = Vec::new();
     let cfg_sum = warnings::active_config(r, active);
     let kv = cfg_sum.and_then(|c| c.kv.as_ref());
@@ -207,6 +210,80 @@ pub fn evaluate(r: &ProbeReport, active: Option<&ActiveBuild>, ws: &[Warning], s
     Readiness { state, checks }
 }
 
+/// A board switched to the camera logger: is it recording? The logger records only while MOHAJER
+/// streams (it exits after 10 s of silence and systemd starts it again), so a silent MOHAJER shows as
+/// a waiting logger, not as a broken one.
+fn evaluate_logger(r: &ProbeReport, ws: &[Warning], station_unix: f64) -> Readiness {
+    let mut checks: Vec<Check> = Vec::new();
+    let unit = r.unit("camera_logger.service");
+    let lg = r.logger.clone().unwrap_or_default();
+    let fresh = |age: Option<f64>, lim: f64| age.map(|a| a <= lim).unwrap_or(false);
+    let serial_ok = lg.active && fresh(lg.serial_age_s, 5.0);
+    checks.push(check(
+        "logger_service",
+        match unit {
+            None => State::Fail,
+            Some(u) if u.is_active() => State::Ok,
+            Some(u) if u.is_enabled() => State::Warn,
+            Some(_) => State::Fail,
+        },
+        json!({"enabled": unit.map(|u| u.is_enabled()), "restarts": unit.map(|u| u.restarts), "session": lg.session}),
+    ));
+    checks.push(check("mohajer_serial", if serial_ok { State::Ok } else { State::Warn }, json!({"age_s": lg.serial_age_s, "silent": !serial_ok})));
+    checks.push(check(
+        "logger_rgb",
+        if !serial_ok { State::Unknown } else if fresh(lg.rgb_age_s, 5.0) { State::Ok } else { State::Fail },
+        json!({"age_s": lg.rgb_age_s, "bytes": lg.rgb_bytes}),
+    ));
+    checks.push(check(
+        "logger_ir",
+        if !serial_ok { State::Unknown } else if fresh(lg.ir_age_s, 5.0) { State::Ok } else { State::Warn },
+        json!({"age_s": lg.ir_age_s, "bytes": lg.ir_bytes, "installed": r.unit("ir-camera-up.service").map(|u| u.installed())}),
+    ));
+    // power, clock and disk, as for BASIR (the disk limits are higher: the logger writes ~7 GB an hour)
+    checks.extend(evaluate_common(r, ws, station_unix));
+    let state = if checks.iter().any(|c| c.state == State::Fail) {
+        Overall::Blocked
+    } else if checks.iter().any(|c| c.state == State::Warn) || ws.iter().any(|w| w.tier == Tier::Attention) {
+        Overall::Attention
+    } else {
+        Overall::Ready
+    };
+    Readiness { state, checks }
+}
+
+fn evaluate_common(r: &ProbeReport, ws: &[Warning], station_unix: f64) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let pm = r.health.as_ref().map(|h| &h.power_mode);
+    let best = pm.and_then(|p| p.modes.iter().map(|m| m.name.clone()).find(|n| n.contains("MAXN")));
+    checks.push(check(
+        "power",
+        match (pm.and_then(|p| p.name.as_ref()), &best) { (Some(n), Some(b)) if n != b => State::Warn, (Some(_), _) => State::Ok, _ => State::Unknown },
+        json!({"mode": pm.and_then(|p| p.name.clone()), "best": best}),
+    ));
+    let t = r.identity.as_ref().and_then(|i| i.time_unix);
+    checks.push(check(
+        "clock",
+        match t { None => State::Unknown, Some(t) if t < SANE_CLOCK_UNIX || (t - station_unix).abs() > 120.0 => State::Warn, _ => State::Ok },
+        json!({"skew_s": t.map(|t| (t - station_unix).round()), "reset": t.map(|t| t < SANE_CLOCK_UNIX)}),
+    ));
+    let root = r.health.as_ref().and_then(|h| h.disks.iter().find(|d| d.mount == "/"));
+    checks.push(check(
+        "disk",
+        match root {
+            None => State::Unknown,
+            Some(d) => {
+                let gib = d.avail as f64 / GIB;
+                let pct = if d.total > 0 { 100.0 * d.avail as f64 / d.total as f64 } else { 100.0 };
+                // the logger writes about 7 GB an hour
+                if has(ws, &["disk.readonly"]) || gib < 2.0 || pct < 3.0 { State::Fail } else if gib < 15.0 || pct < 10.0 { State::Warn } else { State::Ok }
+            }
+        },
+        json!({"avail": root.map(|d| d.avail), "total": root.map(|d| d.total)}),
+    ));
+    checks
+}
+
 fn has_attention(ws: &[Warning], codes: &[&str]) -> bool {
     ws.iter().any(|w| codes.contains(&w.code) && w.tier >= Tier::Attention)
 }
@@ -269,5 +346,40 @@ mod tests {
         let again = evaluate(&r, derive::active_build(&r).as_ref(), &ws, t, Some(&prev));
         assert_eq!(state(&again, "mohajer"), State::Warn);
         assert_eq!(config_mode(&[("data.file".to_string(), "/x".to_string())].into_iter().collect()), "dataset");
+    }
+
+    #[test]
+    fn a_logger_board_is_judged_as_a_logger() {
+        let mut r = fixture("probe_vns_full.json");
+        let t = r.identity.as_ref().unwrap().time_unix.unwrap();
+        for u in r.services.as_mut().unwrap().units.iter_mut() {
+            match u.name.as_deref().unwrap_or("") {
+                "basir-hil.service" | "basir-bridge.service" => {
+                    u.active = Some("inactive".into());
+                    u.enabled = Some("disabled".into());
+                    u.main_pid = 0;
+                }
+                "camera_logger.service" => {
+                    u.active = Some("active".into());
+                    u.enabled = Some("enabled".into());
+                    u.load = Some("loaded".into());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(derive::board_mode(&r), "logger");
+        r.logger = Some(crate::model::LoggerRuntime { active: true, serial_age_s: Some(0.4), rgb_age_s: Some(0.2), ir_age_s: Some(9.0), ..Default::default() });
+        let rd = ready(&r, t);
+        assert_eq!(state(&rd, "logger_service"), State::Ok);
+        assert_eq!(state(&rd, "logger_rgb"), State::Ok);
+        assert_eq!(state(&rd, "logger_ir"), State::Warn, "thermal camera stopped writing");
+        assert!(rd.checks.iter().all(|c| c.id != "software"), "BASIR checks do not apply");
+        let ws = warn(&r, &Ctx { station_unix: t, prev: None });
+        assert!(ws.iter().all(|w| w.code != "service.stopped"), "a logger board's stopped BASIR is not a fault");
+        // MOHAJER silent: the logger waits, the cameras are not judged
+        r.logger.as_mut().unwrap().serial_age_s = Some(60.0);
+        let rd = ready(&r, t);
+        assert_eq!(state(&rd, "mohajer_serial"), State::Warn);
+        assert_eq!(state(&rd, "logger_rgb"), State::Unknown);
     }
 }

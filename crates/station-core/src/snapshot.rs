@@ -19,6 +19,8 @@ pub struct Snapshot {
     /// The answer to "is this board ready for a test?", with the checks behind it.
     pub readiness: Readiness,
     pub clock_skew_s: Option<f64>,
+    /// `hil` (BASIR), `logger` (camera logger only) or `none`.
+    pub mode: &'static str,
     /// The builds on the board compared with each other (needs a deep probe).
     pub comparison: Option<Comparison>,
 }
@@ -37,5 +39,6 @@ pub fn build(report: ProbeReport, prev: Option<&ProbeReport>, station_mid_unix: 
         report.builds().iter().filter(|b| b.alias_of.is_none() && !b.truncated).collect();
     let comparison = (!real.is_empty() && real.iter().any(|b| b.main_binary().map(|x| x.scanned()).unwrap_or(false)))
         .then(|| features::compare(&real));
-    Snapshot { at_unix: station_mid_unix, report, health, active, warnings, worst, readiness, clock_skew_s, comparison }
+    let mode = derive::board_mode(&report);
+    Snapshot { at_unix: station_mid_unix, report, health, active, warnings, worst, readiness, clock_skew_s, mode, comparison }
 }

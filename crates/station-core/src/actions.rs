@@ -57,6 +57,9 @@ pub enum Action {
     ApplyCalibration { config: String, label: String, calibration: Calibration },
     /// start basir-hil and basir-bridge at boot
     EnableServices,
+    /// switch the board between BASIR (`hil`) and the camera logger alone (`logger`); the two share
+    /// MOHAJER's UART and the camera, so only one runs, also after a reboot
+    SetMode { mode: String },
     /// free the 40-pin UART (ttyTHS1) for MOHAJER: no console on it, the user in dialout
     PrepareUart,
 }
@@ -725,6 +728,39 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
         Action::DisableLegacyAgent => {
             p.steps.push(Step::Sudo { what: "disable_agent", command: "systemctl disable --now basir-agent.service".into() });
         }
+        Action::SetMode { mode } => {
+            let now = derive::board_mode(r);
+            if now == mode.as_str() {
+                return Err(Error::Other(format!("the board is already in {mode} mode")));
+            }
+            let installed = |u: &str| r.unit(u).map(|x| x.installed()).unwrap_or(false);
+            match mode.as_str() {
+                "logger" => {
+                    if !installed("camera_logger.service") {
+                        return Err(Error::Other("camera_logger is not installed on this board".into()));
+                    }
+                    p.notes.push(note("mode.logger", json!({})));
+                    let ir = if installed("ir-camera-up.service") { " && systemctl enable ir-camera-up.service" } else { "" };
+                    p.steps.push(Step::Sudo {
+                        what: "mode",
+                        command: format!("systemctl disable --now basir-hil.service basir-bridge.service; systemctl enable --now camera_logger.service{ir}"),
+                    });
+                }
+                "hil" => {
+                    if !installed(SERVICE) {
+                        return Err(Error::Other("basir-hil is not installed on this board".into()));
+                    }
+                    let cfg = derive::active_build(r).and_then(|a| a.config_name);
+                    p.notes.push(note("mode.hil", json!({"config": cfg})));
+                    let bridge = if installed("basir-bridge.service") { "basir-bridge.service " } else { "" };
+                    p.steps.push(Step::Sudo {
+                        what: "mode",
+                        command: format!("systemctl disable --now camera_logger.service; systemctl enable --now {bridge}basir-hil.service"),
+                    });
+                }
+                other => return Err(Error::Other(format!("unknown mode {other}"))),
+            }
+        }
         Action::EnableServices => {
             p.steps.push(Step::Sudo { what: "enable", command: "systemctl daemon-reload && systemctl enable basir-bridge.service basir-hil.service".into() });
         }
@@ -1134,6 +1170,17 @@ mod tests {
         let bad = Calibration { cx: 5000.0, ..c };
         assert!(plan(&r, &Action::ApplyCalibration { config: cfg.into(), label: "TAKI_2026-10-27_HADI2".into(), calibration: bad }, &[ft(cfg, text)], 0.0).is_err());
         assert!(valid_label("2PORT_2026-10-18_HADI1") && !valid_label("TAKI_2026-1-18_HADI1"));
+    }
+
+    #[test]
+    fn mode_switch_one_way_or_the_other() {
+        let r = fixture("probe_vns_full.json");
+        assert_eq!(derive::board_mode(&r), "hil");
+        let p = plan(&r, &Action::SetMode { mode: "logger".into() }, &[], 0.0).unwrap();
+        let Step::Sudo { command, .. } = &p.steps[0] else { panic!() };
+        assert!(command.starts_with("systemctl disable --now basir-hil.service basir-bridge.service; systemctl enable --now camera_logger.service"), "{command}");
+        assert!(plan(&r, &Action::SetMode { mode: "hil".into() }, &[], 0.0).is_err(), "already HIL");
+        assert!(plan(&r, &Action::SetMode { mode: "fly".into() }, &[], 0.0).is_err());
     }
 
     #[test]

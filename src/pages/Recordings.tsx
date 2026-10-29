@@ -100,6 +100,7 @@ function Card({
           </div>
           <div className="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 sm:grid-cols-3 lg:grid-cols-5">
             <Stat label={t.recordings.images} value={f.int(e.images)} sub={a && rows > 0 && e.images < rows ? `${f.int(rows)} ${t.recordings.frames}` : undefined} />
+            {(e.ir_images ?? 0) > 0 && <Stat label={t.recordings.irImages} value={f.int(e.ir_images ?? 0)} />}
             {a && <Stat label={t.recordings.duration} value={f.minutes(a.minutes * 60)} sub={a.t0 ? <span className={clsx(clockBad && "line-through decoration-warn/50")} title={t.recordings.dateTip}>{f.date(a.t0)}</span> : undefined} />}
             {w && <Stat label={t.recordings.takeoff} value={<span>{approx && "≈ "}{f.hms(w.takeoff_s)}</span>} sub={fill("{a} {b}", { a: t.recordings.flight, b: f.minutes(w.flight_s) })} />}
             {w && a && <Stat label={t.recordings.after} value={f.minutes(Math.max(0, a.minutes * 60 - w.takeoff_s))} />}
