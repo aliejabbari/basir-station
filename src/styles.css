@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("./assets/fonts/Vazirmatn-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("./assets/fonts/Vazirmatn-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("./assets/fonts/Vazirmatn-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("./assets/fonts/Vazirmatn-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
+@theme inline {
+  --font-sans: "Vazirmatn", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --color-bg: var(--c-bg);
+  --color-panel: var(--c-panel);
+  --color-card: var(--c-card);
+  --color-raised: var(--c-raised);
+  --color-line: var(--c-line);
+  --color-line-strong: var(--c-line-strong);
+  --color-fg: var(--c-fg);
+  --color-muted: var(--c-muted);
+  --color-dim: var(--c-dim);
+  --color-accent: var(--c-accent);
+  --color-accent-fg: var(--c-accent-fg);
+  --color-accent-soft: var(--c-accent-soft);
+  --color-ok: var(--c-ok);
+  --color-ok-soft: var(--c-ok-soft);
+  --color-warn: var(--c-warn);
+  --color-warn-soft: var(--c-warn-soft);
+  --color-crit: var(--c-crit);
+  --color-crit-soft: var(--c-crit-soft);
+  --color-info: var(--c-info);
+  --color-info-soft: var(--c-info-soft);
+}
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --c-bg: #0a0e13;
+  --c-panel: #0d1218;
+  --c-card: #121922;
+  --c-raised: #19222e;
+  --c-line: #1f2a37;
+  --c-line-strong: #2c3a4c;
+  --c-fg: #e6edf5;
+  --c-muted: #9aabbd;
+  --c-dim: #64758a;
+  --c-accent: #22d3ee;
+  --c-accent-fg: #03222a;
+  --c-accent-soft: rgb(34 211 238 / 0.12);
+  --c-ok: #34d399;
+  --c-ok-soft: rgb(52 211 153 / 0.12);
+  --c-warn: #fbbf24;
+  --c-warn-soft: rgb(251 191 36 / 0.12);
+  --c-crit: #fb7185;
+  --c-crit-soft: rgb(251 113 133 / 0.13);
+  --c-info: #60a5fa;
+  --c-info-soft: rgb(96 165 250 / 0.12);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --c-bg: #f3f5f8;
+  --c-panel: #ffffff;
+  --c-card: #ffffff;
+  --c-raised: #eef2f6;
+  --c-line: #dfe5ec;
+  --c-line-strong: #c9d2dd;
+  --c-fg: #0f1720;
+  --c-muted: #4a5a6c;
+  --c-dim: #7b8898;
+  --c-accent: #0891b2;
+  --c-accent-fg: #ffffff;
+  --c-accent-soft: rgb(8 145 178 / 0.1);
+  --c-ok: #059669;
+  --c-ok-soft: rgb(5 150 105 / 0.1);
+  --c-warn: #b45309;
+  --c-warn-soft: rgb(180 83 9 / 0.1);
+  --c-crit: #e11d48;
+  --c-crit-soft: rgb(225 29 72 / 0.09);
+  --c-info: #2563eb;
+  --c-info-soft: rgb(37 99 235 / 0.09);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--c-bg);
+  color: var(--c-fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* technical strings: always left to right, Latin digits, wrap anywhere */
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+::selection {
+  background: var(--c-accent-soft);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.pulse {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--c-raised) 0%, var(--c-line) 50%, var(--c-raised) 100%);
+  background-size: 800px 100%;
+  animation: shimmer 1.3s linear infinite;
+  border-radius: 8px;
+}
+
+@keyframes slide-in {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+.enter {
+  animation: slide-in 0.18s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse,
+  .skeleton,
+  .enter {
+    animation: none;
+  }
+}
+
+/* config viewer */
+.cfg-line:hover {
+  background: var(--c-raised);
+}

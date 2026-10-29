@@ -1,0 +1,616 @@
+import clsx from "clsx";
+import { ChevronDown, CircleAlert, Cpu, KeyRound, Loader2, Lock, Network, Pencil, Plug, PlugZap, Plus, ScanSearch, Server, Unplug, Usb } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { useI18n } from "../i18n";
+import { api, asError } from "../lib/api";
+import { acceptNewKey, connectProfile } from "../lib/connect";
+import { useBoard, useStore } from "../lib/store";
+import type { AuthKind, Found, KnownBoard, LocalNet, Profile, ProfileView } from "../lib/types";
+import { AboutDialog } from "./About";
+import { FlashDialog } from "./Setup";
+import { Badge, Button, Dialog, Dot, EmptyState, Field, IconButton, inputCls, Mono, sevTone, Td, Th } from "./ui";
+
+export function emptyProfile(host = ""): Profile {
+  return {
+    id: "",
+    name: "",
+    host,
+    port: 22,
+    user: "vns",
+    auth: "password",
+    key_path: null,
+    expected_serial: null,
+    notes: "",
+    created_unix: 0,
+    last_serial: null,
+    last_hostname: null,
+    last_seen_unix: null,
+  };
+}
+
+// ─────────────────────────── add or edit a board ───────────────────────────
+
+function ProfileDialog({ initial, onClose }: { initial: Profile; onClose: () => void }) {
+  const { t, fill } = useI18n();
+  const loadProfiles = useStore((s) => s.loadProfiles);
+  const toast = useStore((s) => s.toast);
+  const [p, setP] = useState<Profile>(initial);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const [more, setMore] = useState(initial.auth !== "password" || initial.port !== 22 || (initial.name !== "" && initial.name !== initial.host));
+  const isNew = !initial.id;
+  const set = <K extends keyof Profile>(k: K, v: Profile[K]) => setP((x) => ({ ...x, [k]: v }));
+  const errHost = !p.host.trim() ? t.board.required : null;
+  const errUser = !p.user.trim() ? t.board.required : null;
+  const errPort = p.port < 1 || p.port > 65535 ? t.board.badPort : null;
+  const valid = !errHost && !errUser && !errPort;
+  const save = async () => {
+    setTouched(true);
+    if (!valid) return;
+    setBusy(true);
+    try {
+      await api.saveProfile({ ...p, name: p.name.trim(), host: p.host.trim(), user: p.user.trim() }, password || null);
+      await loadProfiles();
+      onClose();
+    } catch (e) {
+      toast({ kind: "error", title: asError(e).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    if (!window.confirm(fill(t.board.confirmDelete, { name: p.name || p.host }))) return;
+    try {
+      await api.deleteProfile(p.id);
+      await loadProfiles();
+      onClose();
+    } catch (e) {
+      toast({ kind: "error", title: asError(e).message });
+    }
+  };
+  const authOpts: { v: AuthKind; label: string; icon: React.ReactNode }[] = [
+    { v: "password", label: t.board.password, icon: <Lock className="size-3.5" /> },
+    { v: "key", label: t.board.key, icon: <KeyRound className="size-3.5" /> },
+    { v: "agent", label: t.board.agent, icon: <PlugZap className="size-3.5" /> },
+  ];
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={isNew ? t.board.addTitle : t.board.editTitle}
+      footer={
+        <>
+          {!isNew && (
+            <Button variant="danger" className="me-auto" onClick={() => void remove()}>
+              {t.board.delete}
+            </Button>
+          )}
+          <Button variant="ghost" onClick={onClose}>
+            {t.common.cancel}
+          </Button>
+          <Button variant="primary" onClick={() => void save()} busy={busy}>
+            {t.common.save}
+          </Button>
+        </>
+      }
+    >
+      <form
+        className="grid grid-cols-6 gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <div className="col-span-4">
+          <Field label={t.board.host} error={touched ? errHost : null}>
+            <input className={clsx(inputCls, "mono")} dir="ltr" value={p.host} placeholder="10.0.0.3" autoFocus={isNew} onChange={(e) => set("host", e.target.value)} />
+          </Field>
+        </div>
+        <div className="col-span-2">
+          <Field label={t.board.user} error={touched ? errUser : null}>
+            <input className={clsx(inputCls, "mono")} dir="ltr" value={p.user} onChange={(e) => set("user", e.target.value)} />
+          </Field>
+        </div>
+        {p.auth === "password" && (
+          <div className="col-span-6">
+            <Field label={t.board.password} hint={isNew ? t.board.passwordNote : t.board.passwordKeep}>
+              <input className={clsx(inputCls, "mono")} dir="ltr" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            </Field>
+          </div>
+        )}
+        <div className="col-span-6">
+          <button type="button" className="flex items-center gap-1 text-[12.5px] text-muted hover:text-fg" onClick={() => setMore(!more)} aria-expanded={more}>
+            <ChevronDown className={clsx("size-4 transition-transform", more && "rotate-180")} />
+            {t.board.advanced}
+          </button>
+        </div>
+        {more && (
+          <>
+            <div className="col-span-4">
+              <Field label={t.board.name}>
+                <input className={inputCls} value={p.name} placeholder={t.board.namePh} onChange={(e) => set("name", e.target.value)} />
+              </Field>
+            </div>
+            <div className="col-span-2">
+              <Field label={t.board.port} error={touched ? errPort : null}>
+                <input className={clsx(inputCls, "mono")} dir="ltr" type="number" value={p.port} onChange={(e) => set("port", Number(e.target.value))} />
+              </Field>
+            </div>
+            <div className="col-span-6">
+              <span className="mb-1 block text-[12.5px] font-medium text-muted">{t.board.auth}</span>
+              <div className="flex gap-2">
+                {authOpts.map((o) => (
+                  <button
+                    type="button"
+                    key={o.v}
+                    onClick={() => set("auth", o.v)}
+                    className={clsx(
+                      "flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border text-[13px] transition-colors",
+                      p.auth === o.v ? "border-accent bg-accent-soft text-accent" : "border-line bg-raised text-muted hover:text-fg",
+                    )}
+                  >
+                    {o.icon}
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {p.auth === "key" && (
+              <div className="col-span-6">
+                <Field label={t.board.keyPath}>
+                  <div className="flex gap-2">
+                    <input className={clsx(inputCls, "mono")} dir="ltr" value={p.key_path ?? ""} placeholder="~/.ssh/id_ed25519" onChange={(e) => set("key_path", e.target.value || null)} />
+                    {api.kind === "tauri" && (
+                      <Button
+                        type="button"
+                        onClick={async () => {
+                          const f = await api.pickKeyFile(t.board.keyPath);
+                          if (f) set("key_path", f);
+                        }}
+                      >
+                        {t.board.browse}
+                      </Button>
+                    )}
+                  </div>
+                </Field>
+              </div>
+            )}
+          </>
+        )}
+        <button type="submit" className="hidden" />
+      </form>
+    </Dialog>
+  );
+}
+
+// ─────────────────────────── password ───────────────────────────
+
+function PasswordPrompt({ view, onClose }: { view: ProfileView; onClose: () => void }) {
+  const { t, fill } = useI18n();
+  const [pw, setPw] = useState("");
+  const [remember, setRemember] = useState(true);
+  const submit = () => {
+    if (!pw) return;
+    onClose();
+    void connectProfile(view, pw, remember);
+  };
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={fill(t.board.askPassword, { user: view.profile.user, host: view.profile.host })}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            {t.common.cancel}
+          </Button>
+          <Button variant="primary" disabled={!pw} onClick={submit}>
+            {t.common.connect}
+          </Button>
+        </>
+      }
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        className="space-y-3"
+      >
+        <input className={clsx(inputCls, "mono")} dir="ltr" type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} />
+        <label className="flex items-center gap-2 text-[13px] text-muted">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          {t.board.passwordNote}
+        </label>
+      </form>
+    </Dialog>
+  );
+}
+
+// ─────────────────────────── find boards ───────────────────────────
+
+function ScanDialog({ onClose }: { onClose: () => void }) {
+  const { t, f } = useI18n();
+  const toast = useStore((s) => s.toast);
+  const setBoardUi = useStore((s) => s.setBoardUi);
+  const [nets, setNets] = useState<LocalNet[] | null>(null);
+  const [found, setFound] = useState<Found[] | null>(null);
+  const [known, setKnown] = useState<KnownBoard[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [prog, setProg] = useState<[number, number]>([0, 0]);
+  const run = async () => {
+    setBusy(true);
+    setFound(null);
+    setProg([0, 0]);
+    try {
+      setFound(await api.scan(22));
+    } catch (e) {
+      toast({ kind: "error", title: asError(e).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    void api.localNetworks().then(setNets).catch(() => setNets([]));
+    void api.knownBoards().then(setKnown).catch(() => setKnown([]));
+    let off: (() => void) | undefined;
+    void api.onScanProgress((d, tot) => setProg([d, tot])).then((u) => (off = u));
+    void run();
+    return () => off?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const knownAt = (ip: string) => known.find((k) => k.last_address?.startsWith(`${ip}:`));
+  return (
+    <Dialog
+      open
+      wide
+      onClose={onClose}
+      title={t.board.scanTitle}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            {t.common.close}
+          </Button>
+          <Button variant="primary" busy={busy} onClick={() => void run()} disabled={!nets?.length} icon={<Network className="size-4" />}>
+            {t.board.find}
+          </Button>
+        </>
+      }
+    >
+      <p className="mb-3 text-[12.5px] text-muted">{t.board.scanNote}</p>
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px]">
+        <span className="text-dim">{t.board.networks}:</span>
+        {nets === null ? (
+          <Loader2 className="size-4 animate-spin text-dim" />
+        ) : nets.length === 0 ? (
+          <span className="text-warn">{t.board.noNetworks}</span>
+        ) : (
+          nets.map((n) => (
+            <Badge key={`${n.iface}${n.addr}`}>
+              <Mono>{`${n.iface} ${n.addr}/${n.prefix}`}</Mono>
+            </Badge>
+          ))
+        )}
+      </div>
+      {busy && (
+        <div className="mb-3">
+          <div className="h-1.5 overflow-hidden rounded-full bg-raised">
+            <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${prog[1] ? (100 * prog[0]) / prog[1] : 5}%` }} />
+          </div>
+          <div className="mt-1 text-[12px] text-dim">
+            {t.board.scanning} {prog[1] ? `${f.int(prog[0])} / ${f.int(prog[1])}` : ""}
+          </div>
+        </div>
+      )}
+      {found && found.length === 0 && <div className="text-[13px] text-muted">{t.board.scanNone}</div>}
+      {found && found.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead className="border-b border-line">
+              <tr>
+                <Th>{t.board.address}</Th>
+                <Th>SSH</Th>
+                <Th />
+                <Th />
+              </tr>
+            </thead>
+            <tbody>
+              {found.map((x) => {
+                const k = knownAt(x.ip);
+                return (
+                  <tr key={x.ip} className="border-b border-line/60 last:border-0">
+                    <Td>
+                      <Mono>{x.ip}</Mono>
+                    </Td>
+                    <Td className="text-[12px] text-muted">
+                      <Mono>{x.banner?.replace(/^SSH-2\.0-/, "") ?? "—"}</Mono>
+                    </Td>
+                    <Td>
+                      {k ? (
+                        <Badge tone="accent">
+                          {t.board.knownAs}: {k.hostname} <bdi className="mono">…{k.serial.slice(-4)}</bdi>
+                        </Badge>
+                      ) : x.likely_board ? (
+                        <Badge tone="ok">{t.board.likely}</Badge>
+                      ) : null}
+                    </Td>
+                    <Td className="text-end">
+                      <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => setBoardUi({ kind: "edit", profile: emptyProfile(x.ip) })}>
+                        {t.board.addThis}
+                      </Button>
+                    </Td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+// ─────────────────────────── a host key that changed ───────────────────────────
+
+function SecurityDialog({ result, previous, onClose }: { result: import("../lib/types").ConnectResult; previous: string; onClose: () => void }) {
+  const { t, fill } = useI18n();
+  return (
+    <Dialog
+      open
+      tone="crit"
+      onClose={onClose}
+      title={t.security.changedTitle}
+      footer={
+        <>
+          <Button
+            variant="danger"
+            onClick={async () => {
+              onClose();
+              await useStore.getState().disconnect(result.board_key);
+            }}
+          >
+            {t.security.reject}
+          </Button>
+          <Button onClick={() => acceptNewKey(result)}>{t.security.accept}</Button>
+        </>
+      }
+    >
+      <div className="space-y-3 text-[13.5px]">
+        <p>{fill(t.security.changed, { serial: result.snapshot.report.identity?.serial ?? "—" })}</p>
+        <div className="rounded-lg border border-line bg-raised p-3 text-[12.5px]">
+          <div className="text-dim">{t.security.previous}</div>
+          <Mono>{previous}</Mono>
+          <div className="mt-2 text-dim">{t.security.current}</div>
+          <Mono>{result.host_key?.fingerprint}</Mono>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+/** The board dialog that is open (rendered once, in the app). */
+export function BoardDialogs() {
+  const ui = useStore((s) => s.boardUi);
+  const setBoardUi = useStore((s) => s.setBoardUi);
+  const loadProfiles = useStore((s) => s.loadProfiles);
+  if (!ui) return null;
+  const close = () => {
+    setBoardUi(null);
+    void loadProfiles();
+  };
+  if (ui.kind === "edit") return <ProfileDialog initial={ui.profile} onClose={close} />;
+  if (ui.kind === "scan") return <ScanDialog onClose={close} />;
+  if (ui.kind === "password") return <PasswordPrompt view={ui.view} onClose={close} />;
+  if (ui.kind === "security") return <SecurityDialog result={ui.result} previous={ui.previous} onClose={close} />;
+  if (ui.kind === "about") return <AboutDialog onClose={close} />;
+  return null;
+}
+
+// ─────────────────────────── the board picker (top bar) ───────────────────────────
+
+function useProfiles() {
+  const profiles = useStore((s) => s.profiles);
+  const demo = useStore((s) => s.appInfo?.demo ?? false);
+  return profiles.filter((p) => demo || !p.demo);
+}
+
+export function BoardPicker() {
+  const { t } = useI18n();
+  const board = useBoard();
+  const boards = useStore((s) => s.boards);
+  const select = useStore((s) => s.select);
+  const disconnect = useStore((s) => s.disconnect);
+  const setBoardUi = useStore((s) => s.setBoardUi);
+  const go = useStore((s) => s.go);
+  const profiles = useProfiles();
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("mousedown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("mousedown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const id = board?.snapshot?.report.identity;
+  const cur = profiles.find((p) => p.profile.id === board?.key);
+  const label = cur?.profile.name || id?.hostname || t.board.pick;
+  const tone = !board ? "neutral" : board.state === "error" || board.state === "lost" ? "crit" : board.state === "connecting" ? "accent" : board.snapshot?.readiness.state === "blocked" ? "crit" : board.snapshot?.readiness.state === "attention" ? "warn" : "ok";
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        className={clsx("flex h-9 max-w-[320px] items-center gap-2 rounded-lg border px-3 text-[13.5px] transition-colors", board ? "border-accent/40 bg-accent-soft" : "border-line bg-raised hover:border-line-strong")}
+      >
+        <Dot tone={tone} pulse={board?.state === "connecting" || board?.state === "refreshing"} />
+        <span className="truncate font-semibold">{label}</span>
+        {id?.serial && <bdi className="mono text-[11px] text-dim">…{id.serial.slice(-4)}</bdi>}
+        <ChevronDown className={clsx("size-4 shrink-0 text-muted transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <div className="enter absolute start-0 top-11 z-40 w-[340px] overflow-hidden rounded-xl border border-line bg-card shadow-2xl">
+          <div className="max-h-[320px] overflow-y-auto p-1.5">
+            {profiles.length === 0 && <div className="px-3 py-4 text-center text-[12.5px] text-muted">{t.board.empty}</div>}
+            {profiles.map((v) => {
+              const b = boards[v.profile.id];
+              const connected = b?.state === "connected" || b?.state === "refreshing";
+              const bid = b?.snapshot?.report.identity;
+              const dot = b?.state === "error" || b?.state === "lost" ? "crit" : b?.state === "connecting" ? "accent" : connected ? sevTone(b?.snapshot?.worst) : "neutral";
+              return (
+                <div key={v.profile.id} className={clsx("group flex items-center gap-1 rounded-lg px-1", board?.key === v.profile.id && "bg-accent-soft")}>
+                  <button
+                    className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-2 text-start"
+                    onClick={() => {
+                      setOpen(false);
+                      if (connected) {
+                        select(v.profile.id);
+                        go("status");
+                      } else void connectProfile(v);
+                    }}
+                  >
+                    <Dot tone={dot} pulse={b?.state === "connecting"} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13.5px] font-medium">{v.profile.name || v.profile.host}</span>
+                      <span className="block truncate text-[11.5px] text-dim">
+                        <bdi className="mono">{`${v.profile.user}@${v.profile.host}`}</bdi>
+                        {(bid?.serial ?? v.profile.last_serial) && <bdi className="mono"> · …{(bid?.serial ?? v.profile.last_serial)!.slice(-4)}</bdi>}
+                      </span>
+                    </span>
+                    {!connected && b?.state !== "connecting" && <Plug className="size-4 text-dim group-hover:text-accent" />}
+                  </button>
+                  {!v.demo && (
+                    <IconButton label={t.common.edit} className="opacity-0 group-hover:opacity-100 focus:opacity-100" onClick={() => { setOpen(false); setBoardUi({ kind: "edit", profile: v.profile }); }}>
+                      <Pencil className="size-3.5" />
+                    </IconButton>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <div className="border-t border-line p-1.5">
+            <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] hover:bg-raised" onClick={() => { setOpen(false); setBoardUi({ kind: "edit", profile: emptyProfile() }); }}>
+              <Plus className="size-4 text-muted" />
+              {t.board.add}
+            </button>
+            <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] hover:bg-raised" onClick={() => { setOpen(false); setBoardUi({ kind: "scan" }); }}>
+              <ScanSearch className="size-4 text-muted" />
+              {t.board.find}
+            </button>
+            {board && (
+              <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] text-crit hover:bg-crit-soft" onClick={() => { setOpen(false); void disconnect(board.key); }}>
+                <Unplug className="size-4" />
+                {t.common.disconnect}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────── shown in place of a page when no board is connected ───────────────────────────
+
+export function BoardsHome() {
+  const { t, f } = useI18n();
+  const [flash, setFlash] = useState(false);
+  const boards = useStore((s) => s.boards);
+  const setBoardUi = useStore((s) => s.setBoardUi);
+  const profiles = useProfiles();
+  return (
+    <div className="mx-auto max-w-[920px] pt-6">
+      <FlashDialog open={flash} onClose={() => setFlash(false)} />
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="flex items-center gap-2 text-[22px] font-bold">
+            <Server className="size-5 text-accent" />
+            {t.board.landingTitle}
+          </h1>
+          <p className="mt-1 max-w-xl text-[13px] text-muted">{t.board.landingHint}</p>
+        </div>
+        <div className="flex gap-2">
+          <Button icon={<Usb className="size-4" />} onClick={() => setFlash(true)}>
+            {t.setup.flash}
+          </Button>
+          <Button icon={<ScanSearch className="size-4" />} onClick={() => setBoardUi({ kind: "scan" })}>
+            {t.board.find}
+          </Button>
+          <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setBoardUi({ kind: "edit", profile: emptyProfile() })}>
+            {t.board.add}
+          </Button>
+        </div>
+      </div>
+      {profiles.length === 0 ? (
+        <EmptyState icon={<Cpu className="size-9" />} title={t.board.empty} />
+      ) : (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {profiles.map((v) => {
+            const b = boards[v.profile.id];
+            const connecting = b?.state === "connecting";
+            const err = b?.state === "error" ? b.error : null;
+            return (
+              <div key={v.profile.id} className="flex flex-col rounded-xl border border-line bg-card p-4">
+                <div className="flex items-start gap-3">
+                  <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-raised text-muted">
+                    <Cpu className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[15px] font-semibold">{v.profile.name || v.profile.host}</span>
+                      {v.demo && <Badge tone="info">demo</Badge>}
+                    </div>
+                    <div className="mt-0.5 text-[12.5px] text-muted">
+                      <Mono>{`${v.profile.user}@${v.profile.host}${v.profile.port !== 22 ? `:${v.profile.port}` : ""}`}</Mono>
+                    </div>
+                    <div className="mt-1 text-[12px] text-dim">
+                      {v.profile.last_serial && (
+                        <>
+                          {t.board.serial} <bdi className="mono">…{v.profile.last_serial.slice(-4)}</bdi> ·{" "}
+                        </>
+                      )}
+                      {t.board.lastSeen}: {v.profile.last_seen_unix ? f.ago(v.profile.last_seen_unix) : t.board.never}
+                    </div>
+                  </div>
+                  {!v.demo && (
+                    <IconButton label={t.common.edit} onClick={() => setBoardUi({ kind: "edit", profile: v.profile })}>
+                      <Pencil className="size-4" />
+                    </IconButton>
+                  )}
+                </div>
+                {err && <ConnectError err={err} />}
+                <Button className="mt-4" variant="primary" busy={connecting} icon={<Plug className="size-4" />} onClick={() => void connectProfile(v)}>
+                  {connecting ? t.board.connecting : err ? t.common.reconnect : t.common.connect}
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConnectError({ err }: { err: { code: string; message: string } }) {
+  const i18n = useI18n();
+  const e = i18n.error(err.code);
+  return (
+    <div className="mt-3 rounded-lg border border-crit/30 bg-crit-soft px-3 py-2 text-[12.5px]">
+      <div className="flex items-center gap-1.5 font-semibold text-crit">
+        <CircleAlert className="size-4" />
+        {e.title}
+      </div>
+      {e.hint && <div className="mt-0.5 text-muted">{e.hint}</div>}
+      <details className="mt-1 text-dim">
+        <summary className="cursor-pointer select-none">{i18n.t.common.details}</summary>
+        <Mono>{err.message}</Mono>
+      </details>
+    </div>
+  );
+}

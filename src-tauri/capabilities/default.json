@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window: dialogs (key file picker), opening the log folder, window state.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default", "opener:default", "window-state:default"]
+}

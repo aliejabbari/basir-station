@@ -1,0 +1,36 @@
+//! BASIR Station core.
+//!
+//! Everything the station knows about a board comes from one read-only probe, run over SSH
+//! (`probe`). The rest of the crate turns that document into answers: which build and
+//! config the service really runs (`derive`), what each build can do (`features`), how a
+//! config fits a build (`cfg`), and what is wrong (`warnings`). `fleet` remembers boards by
+//! serial number; `discovery` finds them on the LAN. No UI code lives here.
+
+pub mod actions;
+pub mod cfg;
+pub mod demo;
+pub mod derive;
+pub mod discovery;
+pub mod download;
+pub mod error;
+pub mod features;
+pub mod flash;
+pub mod fleet;
+pub mod live;
+pub mod maps;
+pub mod maptransfer;
+pub mod model;
+pub mod probe;
+pub mod readiness;
+pub mod recordings;
+pub mod setup;
+pub mod snapshot;
+pub mod ssh;
+pub mod station;
+pub mod warnings;
+
+pub use error::{Error, ErrorInfo, Result};
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}

@@ -1,0 +1,236 @@
+// The station's backend: the Rust core through Tauri. In a plain browser (UI development, screenshots)
+// the demo backend answers from snapshots the core computed ahead of time; it is a separate chunk that
+// the installed app never loads.
+
+import type {
+  Action,
+  ActionOutcome,
+  AppInfo,
+  CfgDiff,
+  Compatibility,
+  ConfigSummary,
+  ConnectResult,
+  CopyPreset,
+  DownloadProgress,
+  ErrorInfo,
+  CameraOptions,
+  FlashInfo,
+  FlashPlan,
+  FlashRequest,
+  Setup,
+  SoftwarePlan,
+  CameraReady,
+  Coverage,
+  Found,
+  MapCopy,
+  MapCopyProgress,
+  MapSide,
+  Region,
+  ZoomCompare,
+  HilPreflight,
+  HilVerification,
+  KnownBoard,
+  LiveView,
+  LocalNet,
+  LogTail,
+  Plan,
+  Profile,
+  ProfileView,
+  RecordingRoot,
+  Snapshot,
+} from "./types";
+
+export type Unlisten = () => void;
+
+export interface BoardEvent {
+  board_key: string;
+  state: "connected" | "refreshing" | "lost" | "error" | "closed";
+  error?: ErrorInfo;
+}
+
+export interface Backend {
+  readonly kind: "tauri" | "browser";
+  appInfo(): Promise<AppInfo>;
+  listProfiles(): Promise<ProfileView[]>;
+  saveProfile(p: Profile, password?: string | null): Promise<Profile>;
+  deleteProfile(id: string): Promise<void>;
+  knownBoards(): Promise<KnownBoard[]>;
+  localNetworks(): Promise<LocalNet[]>;
+  scan(port: number): Promise<Found[]>;
+  connect(profileId: string, password?: string | null): Promise<ConnectResult>;
+  disconnect(boardKey: string): Promise<void>;
+  refresh(boardKey: string, full: boolean): Promise<Snapshot>;
+  readConfig(boardKey: string, path: string): Promise<ConfigSummary>;
+  compat(boardKey: string, configPath: string, build: string): Promise<Compatibility>;
+  diff(boardKey: string, a: string, b: string): Promise<CfgDiff>;
+  tailLog(boardKey: string, path: string, lines: number): Promise<LogTail>;
+  listRecordings(boardKey: string): Promise<RecordingRoot[]>;
+  analyzeRecording(boardKey: string, path: string): Promise<RecordingRoot[]>;
+  hilPreflight(boardKey: string, recording: string): Promise<HilPreflight>;
+  verifyHil(boardKey: string, configPath: string): Promise<HilVerification>;
+  acceptHostKey(serial: string, fingerprint: string): Promise<void>;
+  openLogDir(): Promise<void>;
+  pickKeyFile(title: string): Promise<string | null>;
+  startLive(boardKey: string): Promise<void>;
+  stopLive(boardKey: string): Promise<void>;
+  onLive(cb: (boardKey: string, view: LiveView) => void): Promise<Unlisten>;
+  /** Leaflet URL template of the board's own map tiles, or null without a desktop backend. */
+  tileUrl(boardKey: string, platform: string): string | null;
+  startDownload(boardKey: string, sources: string[], dest: string, preset: CopyPreset, maxRate: number): Promise<string>;
+  cancelDownload(id: string): Promise<void>;
+  defaultDownloadDir(boardKey: string): Promise<string>;
+  pickFolder(title: string, start?: string): Promise<string | null>;
+  openPath(path: string): Promise<void>;
+  onDownload(cb: (p: DownloadProgress) => void): Promise<Unlisten>;
+  mapCopy(side: MapSide, fresh: boolean): Promise<MapCopy>;
+  mapCompare(source: MapSide, target: MapSide | null, region: Region): Promise<ZoomCompare[]>;
+  mapRoute(boardKey: string, recording: string): Promise<Coverage>;
+  startMapCopy(from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean): Promise<string>;
+  cancelMapCopy(id: string): Promise<void>;
+  fixMapMeta(side: MapSide): Promise<string>;
+  onMapCopy(cb: (p: MapCopyProgress) => void): Promise<Unlisten>;
+  /** Satellite imagery (Google, cached on this computer), as a Leaflet URL template. */
+  basemapUrl(platform: string): string;
+  /** URL template of a map copy's imagery (`MapCopy.id`). */
+  imageryUrl(id: string, platform: string): string | null;
+  setupChecklist(boardKey: string): Promise<Setup>;
+  softwarePlan(from: string, to: string): Promise<SoftwarePlan>;
+  startSoftwareCopy(plan: SoftwarePlan, sudoPassword: string | null, useLoginPassword: boolean): Promise<string>;
+  flashInfo(extra: string[]): Promise<FlashInfo>;
+  flashPlan(req: FlashRequest): Promise<FlashPlan>;
+  flashRun(req: FlashRequest): Promise<string>;
+  cameraStart(boardKey: string, options: CameraOptions, sudoPassword: string | null, useLoginPassword: boolean): Promise<CameraReady>;
+  cameraStop(boardKey: string): Promise<void>;
+  cameraRunning(boardKey: string): Promise<CameraReady | null>;
+  /** GET (no body) or POST (a body) on the board's camera server. */
+  cameraCall<T>(boardKey: string, path: string, body?: unknown): Promise<T>;
+  /** URL of an image from the camera server (`/preview.jpg?w=960`). */
+  cameraUrl(boardKey: string, path: string, platform: string): string;
+  planAction(boardKey: string, action: Action): Promise<Plan>;
+  runAction(boardKey: string, planId: string, sudoPassword: string | null, useLoginPassword: boolean): Promise<ActionOutcome>;
+  onSnapshot(cb: (boardKey: string, snap: Snapshot) => void): Promise<Unlisten>;
+  onBoardEvent(cb: (e: BoardEvent) => void): Promise<Unlisten>;
+  onScanProgress(cb: (done: number, total: number) => void): Promise<Unlisten>;
+}
+
+export function asError(e: unknown): ErrorInfo {
+  if (e && typeof e === "object" && "code" in e && "message" in e) return e as ErrorInfo;
+  return { code: "other", message: String(e) };
+}
+
+/** JSON with sorted keys: the same text serde_json writes for a `Value` (the demo plans are keyed by it). */
+export function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
+class TauriBackend implements Backend {
+  readonly kind = "tauri" as const;
+  private async call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+    const { invoke } = await import("@tauri-apps/api/core");
+    try {
+      return await invoke<T>(cmd, args);
+    } catch (e) {
+      throw asError(e);
+    }
+  }
+  private async on<T>(event: string, cb: (payload: T) => void): Promise<Unlisten> {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<T>(event, (e) => cb(e.payload));
+  }
+  appInfo = () => this.call<AppInfo>("app_info");
+  listProfiles = () => this.call<ProfileView[]>("list_profiles");
+  saveProfile = (profile: Profile, password?: string | null) => this.call<Profile>("save_profile", { profile, password: password ?? null });
+  deleteProfile = (id: string) => this.call<void>("delete_profile", { id });
+  knownBoards = () => this.call<KnownBoard[]>("known_boards");
+  localNetworks = () => this.call<LocalNet[]>("local_networks");
+  scan = (port: number) => this.call<Found[]>("scan_network", { port });
+  connect = (profileId: string, password?: string | null) => this.call<ConnectResult>("connect", { profileId, password: password ?? null });
+  disconnect = (boardKey: string) => this.call<void>("disconnect", { boardKey });
+  refresh = (boardKey: string, full: boolean) => this.call<Snapshot>("refresh", { boardKey, full });
+  readConfig = (boardKey: string, path: string) => this.call<ConfigSummary>("read_config", { boardKey, path });
+  compat = (boardKey: string, configPath: string, build: string) => this.call<Compatibility>("config_compat", { boardKey, configPath, build });
+  diff = (boardKey: string, a: string, b: string) => this.call<CfgDiff>("config_diff", { boardKey, a, b });
+  tailLog = (boardKey: string, path: string, lines: number) => this.call<LogTail>("tail_log", { boardKey, path, lines });
+  listRecordings = (boardKey: string) => this.call<RecordingRoot[]>("list_recordings", { boardKey });
+  analyzeRecording = (boardKey: string, path: string) => this.call<RecordingRoot[]>("analyze_recording", { boardKey, path });
+  hilPreflight = (boardKey: string, recording: string) => this.call<HilPreflight>("hil_preflight", { boardKey, recording });
+  verifyHil = (boardKey: string, configPath: string) => this.call<HilVerification>("verify_hil", { boardKey, configPath });
+  acceptHostKey = (serial: string, fingerprint: string) => this.call<void>("accept_host_key", { serial, fingerprint });
+  openLogDir = () => this.call<void>("open_log_dir");
+  pickKeyFile = async (title: string): Promise<string | null> => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ multiple: false, directory: false, title });
+    return typeof r === "string" ? r : null;
+  };
+  startDownload = (boardKey: string, sources: string[], dest: string, preset: CopyPreset, maxRate: number) =>
+    this.call<string>("start_download", { boardKey, sources, dest, preset, maxRate });
+  cancelDownload = (id: string) => this.call<void>("cancel_download", { id });
+  defaultDownloadDir = (boardKey: string) => this.call<string>("default_download_dir", { boardKey });
+  pickFolder = async (title: string, start?: string): Promise<string | null> => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ multiple: false, directory: true, title, defaultPath: start });
+    return typeof r === "string" ? r : null;
+  };
+  openPath = (path: string) => this.call<void>("open_path", { path });
+  onDownload = (cb: (p: DownloadProgress) => void) => this.on<DownloadProgress>("download-progress", cb);
+  mapCopy = (side: MapSide, fresh: boolean) => this.call<MapCopy>("map_copy", { side, fresh });
+  mapCompare = (source: MapSide, target: MapSide | null, region: Region) => this.call<ZoomCompare[]>("map_compare", { source, target, region });
+  mapRoute = (boardKey: string, recording: string) => this.call<Coverage>("map_route", { boardKey, recording });
+  startMapCopy = (from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean) => this.call<string>("start_map_copy", { from, to, region, zooms, dem });
+  cancelMapCopy = (id: string) => this.call<void>("cancel_map_copy", { id });
+  fixMapMeta = (side: MapSide) => this.call<string>("fix_map_meta", { side });
+  onMapCopy = (cb: (p: MapCopyProgress) => void) => this.on<MapCopyProgress>("map-copy", cb);
+  imageryUrl = (id: string, platform: string) => this.tileUrl(id, platform);
+  basemapUrl = (platform: string) => (platform.startsWith("windows") ? "http://basemap.localhost/{z}/{x}/{y}" : "basemap://localhost/{z}/{x}/{y}");
+  setupChecklist = (boardKey: string) => this.call<Setup>("setup_checklist", { boardKey });
+  softwarePlan = (from: string, to: string) => this.call<SoftwarePlan>("software_plan", { from, to });
+  startSoftwareCopy = (plan: SoftwarePlan, sudoPassword: string | null, useLoginPassword: boolean) => this.call<string>("start_software_copy", { plan, sudoPassword, useLoginPassword });
+  flashInfo = (extra: string[]) => this.call<FlashInfo>("flash_info", { extra });
+  flashPlan = (req: FlashRequest) => this.call<FlashPlan>("flash_plan", { req });
+  flashRun = (req: FlashRequest) => this.call<string>("flash_run", { req });
+  cameraStart = (boardKey: string, options: CameraOptions, sudoPassword: string | null, useLoginPassword: boolean) =>
+    this.call<CameraReady>("camera_start", { boardKey, options, sudoPassword, useLoginPassword });
+  cameraStop = (boardKey: string) => this.call<void>("camera_stop", { boardKey });
+  cameraRunning = (boardKey: string) => this.call<CameraReady | null>("camera_running", { boardKey });
+  cameraCall = <T,>(boardKey: string, path: string, body?: unknown) => this.call<T>("camera_call", { boardKey, path, body: body ?? null });
+  cameraUrl = (boardKey: string, path: string, platform: string) => {
+    const key = encodeURIComponent(boardKey);
+    const p = path.replace(/^\//, "");
+    return platform.startsWith("windows") ? `http://camera.localhost/${key}/${p}` : `camera://localhost/${key}/${p}`;
+  };
+  planAction = (boardKey: string, action: Action) => this.call<Plan>("plan_action", { boardKey, action });
+  runAction = (boardKey: string, planId: string, sudoPassword: string | null, useLoginPassword: boolean) =>
+    this.call<ActionOutcome>("run_action", { boardKey, planId, sudoPassword, useLoginPassword });
+  startLive = (boardKey: string) => this.call<void>("start_live", { boardKey });
+  stopLive = (boardKey: string) => this.call<void>("stop_live", { boardKey });
+  onLive = (cb: (k: string, v: LiveView) => void) => this.on<{ board_key: string; view: LiveView }>("board-live", (p) => cb(p.board_key, p.view));
+  tileUrl = (boardKey: string, platform: string) => {
+    const key = encodeURIComponent(boardKey);
+    return platform.startsWith("windows") ? `http://tiles.localhost/${key}/{z}/{x}/{y}` : `tiles://localhost/${key}/{z}/{x}/{y}`;
+  };
+  onSnapshot = (cb: (k: string, s: Snapshot) => void) => this.on<{ board_key: string; snapshot: Snapshot }>("board-snapshot", (p) => cb(p.board_key, p.snapshot));
+  onBoardEvent = (cb: (e: BoardEvent) => void) => this.on<BoardEvent>("board-event", cb);
+  onScanProgress = (cb: (d: number, t: number) => void) => this.on<{ done: number; total: number }>("scan-progress", (p) => cb(p.done, p.total));
+}
+
+export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** The backend in use. Assigned by `initApi()` before the first render; modules read it when they act. */
+export let api: Backend = new TauriBackend();
+
+export async function initApi(): Promise<void> {
+  if (isTauri) {
+    api = new TauriBackend();
+  } else {
+    const m = await import("./demoBackend");
+    api = new m.BrowserBackend();
+  }
+}

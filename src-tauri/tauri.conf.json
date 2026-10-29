@@ -1,0 +1,69 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BASIR Station",
+  "mainBinaryName": "basir-station",
+  "version": "0.2.0",
+  "identifier": "ir.basir.station",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "BASIR Station",
+        "width": 1380,
+        "height": 880,
+        "minWidth": 1040,
+        "minHeight": 660,
+        "center": true,
+        "resizable": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: tiles: camera: basemap: http://tiles.localhost http://camera.localhost http://basemap.localhost; font-src 'self' data:; connect-src ipc: http://ipc.localhost camera: http://camera.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb",
+      "nsis"
+    ],
+    "publisher": "BASIR",
+    "category": "Utility",
+    "shortDescription": "Manage and monitor BASIR boards",
+    "longDescription": "BASIR Station connects to BASIR Jetson boards over SSH: whether a board is ready for a test, which recordings flew and are whole, copying them and preparing a HIL, the map a board carries and sending what it lacks, focusing and calibrating its camera, and setting up a new board.",
+    "copyright": "BASIR team",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": {
+        "section": "utils"
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English"
+        ]
+      }
+    },
+    "resources": {
+      "resources/camera/*": "camera/"
+    }
+  }
+}

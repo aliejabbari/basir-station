@@ -1,0 +1,10 @@
+/target
+/node_modules
+/dist
+/src-tauri/target
+/src-tauri/gen/schemas
+*.log
+.DS_Store
+/old_installers_*/
+/src-tauri/resources/camera/*.whl
+tsconfig.tsbuildinfo

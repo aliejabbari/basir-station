@@ -1,0 +1,514 @@
+// The demo backend for UI development in a plain browser: boards whose snapshots the Rust core computed
+// ahead of time (src/demo/snapshots.json, from `cargo run --example demo_snapshots`). It never ships in
+// the installed app (api.ts loads it only when there is no Tauri).
+
+import { type Backend, type BoardEvent, canonical } from "./api";
+import { compare, rlSub, tile2lat, tile2lon } from "./maps";
+import type {
+  Action,
+  ActionOutcome,
+  AppInfo,
+  CfgDiff,
+  Compatibility,
+  ConfigSummary,
+  ConnectResult,
+  CameraReady,
+  FlashInfo,
+  FlashPlan,
+  Setup,
+  SetupFix,
+  SoftwarePlan,
+  CopyPreset,
+  Coverage,
+  MapCopy,
+  MapCopyProgress,
+  MapSide,
+  Region,
+  TileIndex,
+  ZoomCompare,
+  ZoomIndex,
+  DownloadProgress,
+  ErrorInfo,
+  Found,
+  HilPreflight,
+  HilVerification,
+  KnownBoard,
+  LiveView,
+  LocalNet,
+  LogTail,
+  Plan,
+  Profile,
+  ProfileView,
+  RecordingRoot,
+  Snapshot,
+} from "./types";
+
+interface DemoBoardData {
+  id: string;
+  name: string;
+  host: string;
+  snapshot: Snapshot;
+  compat: Record<string, Compatibility>;
+  plans: Record<string, Plan>;
+  preflights: Record<string, HilPreflight>;
+  recordings_first: RecordingRoot[];
+  recordings_full: RecordingRoot[];
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export class BrowserBackend implements Backend {
+  readonly kind = "browser" as const;
+  private data: Promise<{ boards: DemoBoardData[] }> = import("../demo/snapshots.json").then((m) => m.default as unknown as { boards: DemoBoardData[] });
+  private snapCbs = new Set<(k: string, s: Snapshot) => void>();
+  private timers = new Map<string, number>();
+  private analyzed = new Map<string, Set<string>>();
+  private tick = 0;
+
+  private async board(key: string): Promise<DemoBoardData> {
+    const b = (await this.data).boards.find((x) => x.id === key);
+    if (!b) throw { code: "session.not_connected", message: key } as ErrorInfo;
+    return b;
+  }
+
+  private live(s: Snapshot): Snapshot {
+    // keep the demo moving: CPU, GPU and temperature drift like a working board
+    this.tick += 1;
+    const t = this.tick;
+    const w = (base: number | null, amp: number, period: number, lo = 0, hi = 100) =>
+      base == null ? null : Math.min(hi, Math.max(lo, base + amp * Math.sin((t / period) * Math.PI * 2)));
+    const h = { ...s.health };
+    h.cpu_pct = w(s.health.cpu_pct, 14, 9);
+    h.gpu_load_pct = w(s.health.gpu_load_pct, 18, 7);
+    h.max_temp_c = w(s.health.max_temp_c, 1.6, 13, 0, 120);
+    h.power_w = w(s.health.power_w, 1.1, 5, 0, 60);
+    h.cpu_cores_pct = s.health.cpu_cores_pct.map((c, i) => w(c, 18, 6 + i) ?? 0);
+    const report = { ...s.report };
+    if (report.identity) {
+      report.identity = { ...report.identity, uptime_s: (report.identity.uptime_s ?? 0) + t * 3, time_unix: (report.identity.time_unix ?? 0) + t * 3 };
+    }
+    return { ...s, at_unix: Date.now() / 1000, health: h, report };
+  }
+
+  appInfo = async (): Promise<AppInfo> => ({
+    version: "0.2.0",
+    probe_version: "1.1.0",
+    platform: "browser",
+    data_dir: "—",
+    log_dir: "—",
+    demo_only: true,
+    demo: true,
+  });
+
+  listProfiles = async (): Promise<ProfileView[]> =>
+    (await this.data).boards.map((b) => ({
+      demo: true,
+      has_password: false,
+      profile: {
+        id: b.id,
+        name: b.name,
+        host: b.host,
+        port: 22,
+        user: "vns",
+        auth: "password",
+        key_path: null,
+        expected_serial: null,
+        notes: "",
+        created_unix: 0,
+        last_serial: b.snapshot.report.identity?.serial ?? null,
+        last_hostname: b.snapshot.report.identity?.hostname ?? null,
+        last_seen_unix: null,
+      },
+    }));
+
+  saveProfile = async (p: Profile) => p;
+  deleteProfile = async () => {};
+  knownBoards = async (): Promise<KnownBoard[]> =>
+    (await this.data).boards.map((b) => ({
+      serial: b.snapshot.report.identity?.serial ?? "",
+      hostname: b.snapshot.report.identity?.hostname ?? null,
+      model: null,
+      fingerprints: ["SHA256:demo"],
+      first_seen_unix: Date.now() / 1000 - 86400 * 9,
+      last_seen_unix: Date.now() / 1000,
+      last_address: `${b.host}:22`,
+      label: null,
+    }));
+  localNetworks = async (): Promise<LocalNet[]> => [{ iface: "eth0", addr: "10.0.0.10", prefix: 24 }];
+
+  private scanCbs = new Set<(d: number, t: number) => void>();
+  scan = async (): Promise<Found[]> => {
+    for (let i = 1; i <= 10; i++) {
+      await sleep(120);
+      this.scanCbs.forEach((cb) => cb(i * 25, 253));
+    }
+    return [
+      { ip: "10.0.0.2", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "eth0", likely_board: true },
+      { ip: "10.0.0.3", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "eth0", likely_board: true, known_serial: "1423125011012", known_hostname: "vns" },
+    ];
+  };
+
+  connect = async (profileId: string): Promise<ConnectResult> => {
+    const b = await this.board(profileId);
+    await sleep(650);
+    const snap = this.live(b.snapshot);
+    if (!this.timers.has(profileId)) {
+      const id = window.setInterval(() => {
+        const s = this.live(b.snapshot);
+        this.snapCbs.forEach((cb) => cb(profileId, s));
+      }, 3000);
+      this.timers.set(profileId, id);
+    }
+    return {
+      board_key: profileId,
+      host_key: { algorithm: "ssh-ed25519", fingerprint: "SHA256:demo", openssh: "" },
+      observation: { key: { kind: "known" }, slot: { kind: "same" }, pin_mismatch: null },
+      snapshot: snap,
+    };
+  };
+
+  disconnect = async (boardKey: string) => {
+    const id = this.timers.get(boardKey);
+    if (id) window.clearInterval(id);
+    this.timers.delete(boardKey);
+  };
+
+  refresh = async (boardKey: string) => {
+    await sleep(300);
+    return this.live((await this.board(boardKey)).snapshot);
+  };
+
+  readConfig = async (boardKey: string, path: string): Promise<ConfigSummary> => {
+    const b = await this.board(boardKey);
+    const r = b.snapshot.report;
+    const all = [...(r.configs ?? []), ...(r.builds?.builds ?? []).flatMap((x) => x.configs)];
+    const full = all.find((c) => c.path === path && c.text);
+    if (full) return full;
+    const summary = all.find((c) => c.path === path);
+    if (summary) return { ...summary, text: null };
+    throw { code: "other", message: path } as ErrorInfo;
+  };
+
+  compat = async (boardKey: string, _configPath: string, build: string): Promise<Compatibility> => {
+    const b = await this.board(boardKey);
+    return b.compat[build] ?? { unknown_keys: [], unknown_sections: [], defaulted_keys: [] };
+  };
+
+  diff = async (boardKey: string, a: string, b: string): Promise<CfgDiff> => {
+    const ca = await this.readConfig(boardKey, a);
+    const cb = await this.readConfig(boardKey, b);
+    const ka = ca.kv ?? {};
+    const kb = cb.kv ?? {};
+    const d: CfgDiff = { changed: [], added: [], removed: [] };
+    for (const [k, v] of Object.entries(ka)) {
+      if (!(k in kb)) d.removed.push([k, v]);
+      else if (kb[k] !== v) d.changed.push([k, v, kb[k]]);
+    }
+    for (const [k, v] of Object.entries(kb)) if (!(k in ka)) d.added.push([k, v]);
+    return d;
+  };
+
+  tailLog = async (boardKey: string, path: string): Promise<LogTail> => {
+    const b = await this.board(boardKey);
+    const l = b.snapshot.report.logs?.find((x) => x.path === path) ?? b.snapshot.report.logs?.[0];
+    return l ?? { path, size: 0, lines: [], error: null };
+  };
+
+  // ── recordings: listed unread, then read one by one, as on a real board
+  private merged(b: DemoBoardData): RecordingRoot[] {
+    const done = this.analyzed.get(b.id) ?? new Set<string>();
+    const full = new Map(b.recordings_full.flatMap((r) => r.items.map((i) => [i.entry.path, i] as const)));
+    const recPath = b.recordings_full.flatMap((r) => r.items).find((i) => i.recommended)?.entry.path;
+    return b.recordings_first.map((root) => ({
+      ...root,
+      items: root.items.map((it) => {
+        const f = done.has(it.entry.path) ? full.get(it.entry.path) : null;
+        return f ? { ...f, recommended: f.entry.path === recPath } : it;
+      }),
+    }));
+  }
+  listRecordings = async (boardKey: string) => this.merged(await this.board(boardKey));
+  analyzeRecording = async (boardKey: string, path: string) => {
+    const b = await this.board(boardKey);
+    await sleep(700 + Math.random() * 500);
+    const set = this.analyzed.get(b.id) ?? new Set<string>();
+    set.add(path);
+    this.analyzed.set(b.id, set);
+    return this.merged(b);
+  };
+  hilPreflight = async (boardKey: string, recording: string): Promise<HilPreflight> => {
+    const b = await this.board(boardKey);
+    await sleep(500);
+    const p = b.preflights?.[recording];
+    if (p) return p;
+    throw { code: "not_found", message: recording } as ErrorInfo;
+  };
+  verifyHil = async (): Promise<HilVerification> => {
+    await sleep(2200);
+    const c = (id: string, state: "ok" | "warn", params: Record<string, unknown> = {}) => ({ id, state, params });
+    return {
+      ok: true,
+      checks: [c("service_running", "ok"), c("config_loaded", "ok"), c("dataset_loaded", "ok", { frames: 79860 }), c("no_errors", "ok"), c("mohajer_waiting", "warn", { packets: 0 })],
+    };
+  };
+
+  acceptHostKey = async () => {};
+  private liveCbs = new Set<(k: string, v: LiveView) => void>();
+  private liveTimers = new Map<string, number>();
+  startLive = async (boardKey: string) => {
+    if (this.liveTimers.has(boardKey)) return;
+    const track: [number, number, number][] = (await import("../../fixtures/demo_track.json")).default as [number, number, number][];
+    let i = 0;
+    let packets = 0;
+    let bytes = 0;
+    const tel: { t: number; m: boolean }[] = [];
+    const since = Date.now() / 1000;
+    const id = window.setInterval(() => {
+      const now = Date.now() / 1000;
+      const pts = [];
+      for (let k = 0; k < 2; k++) {
+        i = (i + 1) % track.length;
+        const [lat, lon] = track[i];
+        const m = i % 10 < 7;
+        tel.push({ t: now, m });
+        const e = 0.00004 * Math.sin(i / 7);
+        pts.push({ t: now, lat: lat + e, lon: lon - e, kind: 0 });
+        if (m) pts.push({ t: now, lat, lon, kind: 1 });
+      }
+      while (tel.length && now - tel[0].t > 30) tel.shift();
+      packets += 25 + Math.round(Math.random() * 2 - 1);
+      bytes += 1700;
+      const [lat, lon, agl] = track[i];
+      const matched = i % 10 < 7;
+      const view: LiveView = {
+        streaming: true,
+        since_unix: since,
+        status: { type: "status", state: "MOHAJER rx", frame: 162000 + packets, mohajer_packets_rx: packets, serial_bytes_rx: bytes, link_invalid_frames: 0, camera_error: "" },
+        telemetry: {
+          type: "telemetry", state: matched ? "TRACKING" : "LOST_WAIT", match: matched, matcher: "loma_trt",
+          ins_lat: lat, ins_lon: lon, corrected_lat: lat, corrected_lon: lon, agl_m: agl,
+          seconds_since_match: matched ? 0.3 : 2.1, stable_matches: matched ? 12 : 0, camera_serial_dt_ms: 4.6, ins_jumps: 0,
+          offset_n: 4.4 * Math.sin(i / 7), offset_e: -3.7 * Math.sin(i / 7),
+        },
+        status_age_s: 0.05,
+        telemetry_age_s: 0.05,
+        mohajer_hz: 99 + Math.random() * 2,
+        serial_kbps: 54.4,
+        invalid_per_s: 0,
+        telemetry_hz: 8,
+        match_ratio: tel.filter((x) => x.m).length / Math.max(tel.length, 1),
+        phases: { "MOHAJER rx": 1000 },
+        new_points: pts,
+        messages: packets,
+        error: null,
+      };
+      this.liveCbs.forEach((cb) => cb(boardKey, view));
+    }, 250);
+    this.liveTimers.set(boardKey, id);
+  };
+  stopLive = async (boardKey: string) => {
+    const id = this.liveTimers.get(boardKey);
+    if (id) window.clearInterval(id);
+    this.liveTimers.delete(boardKey);
+  };
+  onLive = async (cb: (k: string, v: LiveView) => void) => {
+    this.liveCbs.add(cb);
+    return () => this.liveCbs.delete(cb);
+  };
+  tileUrl = () => null;
+
+  // ── a copy that behaves like a real one: listing, copying, verifying, done
+  private dlCbs = new Set<(p: DownloadProgress) => void>();
+  startDownload = async (_b: string, sources: string[], dest: string, preset: CopyPreset): Promise<string> => {
+    const id = `demo-dl-${Date.now()}`;
+    const imgs = preset === "all" ? 64800 : 0;
+    const files = (preset === "mohajer" ? 5 : 5) + imgs;
+    const bytesTotal = preset === "mohajer" ? 198_000_000 : preset === "no_images" ? 224_000_000 : 21_400_000_000;
+    const base: DownloadProgress = {
+      id, state: "listing", files_total: 0, files_done: 0, files_skipped: 0, bytes_total: 0, bytes_done: 0, current: null,
+      rate_bps: 0, eta_s: null, dest: `${dest}/${sources[0]?.split("/").pop() ?? ""}`, error: null, verify_done: 0, verify_total: 0, verified: null, mismatches: [],
+    };
+    const emit = (p: Partial<DownloadProgress>) => this.dlCbs.forEach((cb) => cb({ ...base, ...p }));
+    emit({});
+    void (async () => {
+      await sleep(900);
+      const rate = 62_000_000;
+      const steps = 40;
+      for (let i = 1; i <= steps; i++) {
+        await sleep(120);
+        const f = i / steps;
+        emit({ state: "copying", files_total: files, files_done: Math.round(files * f), bytes_total: bytesTotal, bytes_done: Math.round(bytesTotal * f), rate_bps: rate, eta_s: (bytesTotal * (1 - f)) / rate, current: sources[0] });
+      }
+      const vt = 5;
+      for (let i = 0; i <= vt; i++) {
+        await sleep(300);
+        emit({ state: "verifying", files_total: files, files_done: files, bytes_total: bytesTotal, bytes_done: bytesTotal, verify_total: vt, verify_done: i });
+      }
+      emit({ state: "done", files_total: files, files_done: files, bytes_total: bytesTotal, bytes_done: bytesTotal, rate_bps: rate, eta_s: 0, verify_total: vt, verify_done: vt, verified: true });
+    })();
+    return id;
+  };
+  cancelDownload = async () => {};
+  defaultDownloadDir = async () => "~/BASIR_logs/vns-03_1423125010459";
+  pickFolder = async () => "/media/jabbari/Zagros_Basir/map";
+  openPath = async () => {};
+  onDownload = async (cb: (p: DownloadProgress) => void) => {
+    this.dlCbs.add(cb);
+    return () => this.dlCbs.delete(cb);
+  };
+
+  // ── maps: the real Isfahan index of a PC folder; the board carries it minus a strip in the south-east
+  private maps: Promise<{ pc: { root: string; zoom: ZoomIndex; meta: Record<string, unknown>; dem: { name: string; bbox: [number, number, number, number]; size: number }[] } }> = import("../demo/maps.json").then(
+    (m) => m.default as never,
+  );
+  private async demoCopy(side: MapSide): Promise<MapCopy> {
+    const d = (await this.maps).pc;
+    let zi = d.zoom;
+    if (side.kind === "board") {
+      // a hole the size of an unfinished download
+      const cut = Math.round(zi.x0 + (zi.x1 - zi.x0) * 0.62);
+      const cols: Record<string, [number, number][]> = {};
+      let n = 0;
+      for (const [x, rs] of Object.entries(zi.cols)) {
+        const runs = Number(x) > cut ? rlSub(rs, [[zi.y0 + Math.round((zi.y1 - zi.y0) * 0.55), zi.y1]]) : rs;
+        if (runs.length) {
+          cols[x] = runs;
+          n += runs.reduce((a, r) => a + r[1] - r[0] + 1, 0);
+        }
+      }
+      zi = { ...zi, cols, n, bytes: Math.round((zi.bytes / zi.n) * n) };
+    }
+    const index: TileIndex = { root: side.kind === "board" ? "/home/vns/Desktop/moj/data/map/Sattlite/merged_all" : d.root, ok: true, error: "", zooms: { "18": zi }, n: zi.n, bytes: zi.bytes, meta: side.kind === "board" ? { ...d.meta, minzoom: 16, maxzoom: 19 } : d.meta, meta_error: "", free: { total: 470e9, free: side.kind === "board" ? 38e9 : 812e9 } };
+    const faults = side.kind === "board" ? [{ code: "ghost", z: "16,17,19" }] : [];
+    return {
+      id: side.kind === "board" ? side.key : "local-demo",
+      side,
+      tiles_root: index.root,
+      dem_dir: "/home/vns/Desktop/moj/data/map/DEM",
+      dem_path: side.kind === "board" ? "/home/vns/Desktop/moj/data/map/DEM/esfahan.tif" : null,
+      min_zoom: side.kind === "board" ? 18 : null,
+      max_zoom: side.kind === "board" ? 18 : null,
+      inventory: { format: 1, index, meta_faults: faults, derived_meta: null, dem: d.dem.map((x) => ({ path: `/DEM/${x.name}`, name: x.name, ok: true, error: "", size: x.size, width: 10800, height: 21600, epsg: 4326, bbox: x.bbox })) },
+      config_faults: [],
+      scan_ms: 900,
+      error: null,
+    };
+  }
+  mapCopy = async (side: MapSide): Promise<MapCopy> => {
+    await sleep(side.kind === "local" ? 1200 : 700);
+    return this.demoCopy(side);
+  };
+  mapCompare = async (source: MapSide, target: MapSide | null, region: Region): Promise<ZoomCompare[]> => {
+    const s = await this.demoCopy(source);
+    const t = target ? await this.demoCopy(target) : null;
+    return compare(s.inventory.index, t?.inventory.index ?? null, region);
+  };
+  mapRoute = async (_b: string, recording: string): Promise<Coverage> => {
+    await sleep(900);
+    const z = (await this.maps).pc.zoom;
+    const lat = (y: number) => tile2lat(y, 18);
+    const lon = (x: number) => tile2lon(x, 18);
+    const track: [number, number][] = [];
+    for (let i = 0; i <= 120; i++) {
+      const f = i / 120;
+      track.push([lat(z.y0 + (z.y1 - z.y0) * (0.2 + 0.6 * f)), lon(z.x0 + (z.x1 - z.x0) * (0.3 + 0.5 * f + 0.06 * Math.sin(f * 9)))]);
+    }
+    return { path: recording, tiles_root: "", zoom: 18, has_position: true, points: 400, under: 371, ring_samples: 100, ring_complete: 88, ring_worst_pct: 41, dem_path: "esfahan.tif", dem_points: 100, dem_valid: 100, dem_box: null, track, error: null };
+  };
+  private mapCbs = new Set<(p: MapCopyProgress) => void>();
+  startMapCopy = async (from: MapSide, to: MapSide, region: Region): Promise<string> => {
+    const c = (await this.mapCompare(from, to, region)).find((x) => x.z === 18);
+    if (!c?.missing) throw { code: "other", message: "nothing_missing" } as ErrorInfo;
+    const id = `demo-map-${Date.now()}`;
+    void (async () => {
+      const total = c.missing;
+      for (let i = 0; i <= 30; i++) {
+        await sleep(150);
+        const f = i / 30;
+        this.mapCbs.forEach((cb) => cb({ id, state: i === 30 ? "done" : "running", files_total: total, files_done: Math.round(total * f), bytes: Math.round(c.missing_bytes * f), bytes_total: c.missing_bytes, rate_bps: 48e6, eta_s: (c.missing_bytes * (1 - f)) / 48e6, error: null, meta: i === 30 ? "metadata.json: minzoom=18 maxzoom=18" : null, source: "pc", target: "board" }));
+      }
+    })();
+    return id;
+  };
+  cancelMapCopy = async () => {};
+  fixMapMeta = async () => "metadata.json: minzoom=18 maxzoom=18 (demo)";
+  onMapCopy = async (cb: (p: MapCopyProgress) => void) => {
+    this.mapCbs.add(cb);
+    return () => this.mapCbs.delete(cb);
+  };
+  imageryUrl = () => null;
+  basemapUrl = () => "https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}";
+
+  // ── setting up: the demo shows a half-done board; flashing needs Ubuntu and a real board
+  setupChecklist = async (): Promise<Setup> => {
+    await sleep(300);
+    const c = (id: string, state: Setup["items"][number]["state"], params: Record<string, unknown>, fix: SetupFix | null) => ({ id, state, params, fix });
+    const items = [
+      c("l4t", "ok", { l4t: "36.4.3", model: "Jetson Orin Nano Super" }, null),
+      c("camera_driver", "fail", { video: [] }, { kind: "flash" }),
+      c("basir", "fail", { build: null, runtime_libs: false, engines: 0 }, { kind: "software" }),
+      c("services", "fail", {}, { kind: "software" }),
+      c("uart_setup", "warn", { port: "/dev/ttyTHS1", exists: true, getty: true, dialout: false }, { kind: "action", action: { kind: "prepare_uart" } }),
+      c("power", "warn", { mode: "25W", best: "MAXN_SUPER" }, { kind: "action", action: { kind: "set_power_mode", mode: "MAXN_SUPER" } }),
+      c("clock", "ok", { skew_s: 1 }, null),
+      c("maps", "fail", { zoom18_columns: 0 }, { kind: "page", page: "map" }),
+      c("calibration", "warn", { label: null }, { kind: "page", page: "camera" }),
+      c("legacy_agent", "ok", {}, null),
+    ];
+    return { done: items.filter((i) => i.state === "ok").length, items } as Setup;
+  };
+  softwarePlan = async (): Promise<SoftwarePlan> => {
+    throw { code: "other", message: "demo" } as ErrorInfo;
+  };
+  startSoftwareCopy = async (): Promise<string> => {
+    throw { code: "other", message: "demo" } as ErrorInfo;
+  };
+  flashInfo = async (): Promise<FlashInfo> => ({ supported: false, devices: [], kits: [] });
+  flashPlan = async (): Promise<FlashPlan> => {
+    throw { code: "flash.unsupported", message: "demo" } as ErrorInfo;
+  };
+  flashRun = async (): Promise<string> => {
+    throw { code: "flash.unsupported", message: "demo" } as ErrorInfo;
+  };
+
+  // ── the camera needs a real board
+  cameraStart = async (): Promise<CameraReady> => {
+    await sleep(500);
+    throw { code: "other", message: "demo" } as ErrorInfo;
+  };
+  cameraStop = async () => {};
+  cameraRunning = async () => null;
+  cameraCall = async <T,>(): Promise<T> => {
+    throw { code: "other", message: "demo" } as ErrorInfo;
+  };
+  cameraUrl = () => "";
+
+  planAction = async (boardKey: string, action: Action): Promise<Plan> => {
+    const b = await this.board(boardKey);
+    await sleep(350);
+    if (action.kind === "prepare_hil") {
+      // the demo holds one plan per recording, made with a placeholder name
+      const key = canonical({ ...action, name: "HIL_demo_name", base_config: null });
+      const p = b.plans?.[key];
+      if (p) return JSON.parse(JSON.stringify(p).split("HIL_demo_name").join(action.name)) as Plan;
+    }
+    const p = b.plans?.[canonical(action)];
+    if (!p) throw { code: "demo.plan", message: canonical(action) } as ErrorInfo;
+    return p;
+  };
+  runAction = async (): Promise<ActionOutcome> => {
+    await sleep(900);
+    return { ok: true, results: [], error: null };
+  };
+  openLogDir = async () => {};
+  pickKeyFile = async () => null;
+  onSnapshot = async (cb: (k: string, s: Snapshot) => void) => {
+    this.snapCbs.add(cb);
+    return () => this.snapCbs.delete(cb);
+  };
+  onBoardEvent = async (_cb: (e: BoardEvent) => void) => () => {};
+  onScanProgress = async (cb: (d: number, t: number) => void) => {
+    this.scanCbs.add(cb);
+    return () => this.scanCbs.delete(cb);
+  };
+}

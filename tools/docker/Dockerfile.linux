@@ -1,0 +1,12 @@
+# The Ubuntu 22.04 packages Tauri needs to compile and bundle BASIR Station (.deb and AppImage).
+# The Rust toolchain, cargo cache and Node come from the host through volumes (see build-linux.sh),
+# so this image holds only system libraries.
+FROM ubuntu:22.04
+ARG http_proxy
+ARG https_proxy
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential pkg-config file ca-certificates curl \
+      libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev libayatana-appindicator3-dev \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*

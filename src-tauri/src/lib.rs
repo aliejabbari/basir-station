@@ -1,0 +1,659 @@
+//! BASIR Station desktop app: a native window (Tauri 2) over `station_core::station`.
+//!
+//! This layer only wires things together: the commands the UI calls, events back to the UI,
+//! the OS keyring for passwords, and the station's own log file. All behaviour lives in
+//! station-core, where it is tested without a window.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::json;
+use station_core::actions::{Action, Outcome, Plan};
+use station_core::cfg::{Compatibility, Diff};
+use station_core::discovery::LocalNet;
+use station_core::fleet::{KnownBoard, Profile};
+use station_core::download::Progress;
+use station_core::live::LiveView;
+use station_core::model::{ConfigSummary, LogTail};
+use station_core::snapshot::Snapshot;
+use station_core::recordings::RecordingRoot;
+use station_core::maps::{Region, ZoomCompare};
+use station_core::flash;
+use station_core::station::{CameraOptions, CameraReady, MapCopy, MapSide, SoftwarePlan};
+use station_core::station::{BoardEvent, ConnectResult, Events, FoundView, HilPreflight, HilVerification, ProfileView, Secrets, Station};
+use station_core::{ErrorInfo, probe};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+type Res<T> = Result<T, ErrorInfo>;
+
+struct AppState {
+    station: Arc<Station>,
+    data_dir: PathBuf,
+    log_dir: PathBuf,
+}
+
+// ───────────────────────────── bridges ─────────────────────────────
+
+struct UiEvents(AppHandle);
+
+impl Events for UiEvents {
+    fn snapshot(&self, board_key: &str, snap: &Snapshot) {
+        let _ = self.0.emit("board-snapshot", json!({ "board_key": board_key, "snapshot": snap }));
+    }
+    fn board_event(&self, ev: &BoardEvent) {
+        let _ = self.0.emit("board-event", ev.clone());
+    }
+    fn scan_progress(&self, done: usize, total: usize) {
+        let _ = self.0.emit("scan-progress", json!({ "done": done, "total": total }));
+    }
+    fn live(&self, board_key: &str, view: &LiveView) {
+        let _ = self.0.emit("board-live", json!({ "board_key": board_key, "view": view }));
+    }
+    fn download(&self, progress: &Progress) {
+        let _ = self.0.emit("download-progress", progress.clone());
+    }
+    fn map_copy(&self, progress: &station_core::maptransfer::Progress) {
+        let _ = self.0.emit("map-copy", progress.clone());
+    }
+}
+
+/// Passwords live in the OS store: Windows Credential Manager, the Secret Service on Linux.
+struct Keyring;
+
+const KEYRING_SERVICE: &str = "basir-station";
+
+impl Secrets for Keyring {
+    fn get(&self, id: &str) -> Option<String> {
+        keyring::Entry::new(KEYRING_SERVICE, id).ok()?.get_password().ok()
+    }
+    fn set(&self, id: &str, secret: &str) -> Result<(), String> {
+        keyring::Entry::new(KEYRING_SERVICE, id)
+            .map_err(|e| e.to_string())?
+            .set_password(secret)
+            .map_err(|e| e.to_string())
+    }
+    fn delete(&self, id: &str) {
+        if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, id) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
+// ───────────────────────────── commands ─────────────────────────────
+
+#[derive(Serialize)]
+struct AppInfo {
+    version: &'static str,
+    probe_version: &'static str,
+    platform: String,
+    data_dir: String,
+    log_dir: String,
+    demo_only: bool,
+    /// Demo boards are listed (`BASIR_STATION_DEMO` or the tour); never in normal use.
+    demo: bool,
+    /// `BASIR_STATION_TOUR` set: the UI walks through its pages on the demo boards by itself
+    /// (for screenshots and smoke tests); never set in normal use.
+    tour: bool,
+    /// A map folder the tour compares the demo board with (`BASIR_STATION_TOUR_MAP`).
+    tour_map: Option<String>,
+    /// A real board the tour connects to (`BASIR_STATION_TOUR_HOST`).
+    tour_host: Option<String>,
+}
+
+fn demo_wanted() -> bool {
+    std::env::var_os("BASIR_STATION_DEMO").is_some() || std::env::var_os("BASIR_STATION_TOUR").is_some()
+}
+
+#[tauri::command]
+fn app_info(s: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        probe_version: probe::script_version(),
+        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        data_dir: s.data_dir.display().to_string(),
+        log_dir: s.log_dir.display().to_string(),
+        demo_only: false,
+        demo: demo_wanted(),
+        tour: std::env::var_os("BASIR_STATION_TOUR").is_some(),
+        tour_map: std::env::var("BASIR_STATION_TOUR_MAP").ok(),
+        tour_host: std::env::var("BASIR_STATION_TOUR_HOST").ok(),
+    }
+}
+
+#[tauri::command]
+async fn list_profiles(s: State<'_, AppState>) -> Res<Vec<ProfileView>> {
+    Ok(s.station.list_profiles().await)
+}
+
+#[tauri::command]
+async fn save_profile(s: State<'_, AppState>, profile: Profile, password: Option<String>) -> Res<Profile> {
+    s.station.save_profile(profile, password).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn delete_profile(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.delete_profile(&id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn known_boards(s: State<'_, AppState>) -> Res<Vec<KnownBoard>> {
+    Ok(s.station.known_boards().await)
+}
+
+#[tauri::command]
+fn local_networks(s: State<'_, AppState>) -> Vec<LocalNet> {
+    s.station.local_networks()
+}
+
+#[tauri::command]
+async fn scan_network(s: State<'_, AppState>, port: u16) -> Res<Vec<FoundView>> {
+    Ok(s.station.scan(if port == 0 { 22 } else { port }).await)
+}
+
+#[tauri::command]
+async fn connect(s: State<'_, AppState>, profile_id: String, password: Option<String>) -> Res<ConnectResult> {
+    s.station.connect(&profile_id, password).await.map_err(|e| {
+        tracing::warn!(profile = %profile_id, "connect failed: {e}");
+        e.into()
+    })
+}
+
+#[tauri::command]
+async fn disconnect(s: State<'_, AppState>, board_key: String) -> Res<()> {
+    s.station.disconnect(&board_key).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh(s: State<'_, AppState>, board_key: String, full: bool) -> Res<Snapshot> {
+    s.station.refresh(&board_key, full).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn read_config(s: State<'_, AppState>, board_key: String, path: String) -> Res<ConfigSummary> {
+    s.station.read_config(&board_key, &path).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn config_compat(s: State<'_, AppState>, board_key: String, config_path: String, build: String) -> Res<Compatibility> {
+    s.station.config_compat(&board_key, &config_path, &build).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn config_diff(s: State<'_, AppState>, board_key: String, a: String, b: String) -> Res<Diff> {
+    s.station.config_diff(&board_key, &a, &b).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn tail_log(s: State<'_, AppState>, board_key: String, path: String, lines: u32) -> Res<LogTail> {
+    s.station.tail_log(&board_key, &path, lines).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn list_recordings(s: State<'_, AppState>, board_key: String) -> Res<Vec<RecordingRoot>> {
+    s.station.recordings(&board_key).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn analyze_recording(s: State<'_, AppState>, board_key: String, path: String) -> Res<Vec<RecordingRoot>> {
+    s.station.analyze_recording(&board_key, &path).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn hil_preflight(s: State<'_, AppState>, board_key: String, recording: String) -> Res<HilPreflight> {
+    s.station.hil_preflight(&board_key, &recording).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn verify_hil(s: State<'_, AppState>, board_key: String, config_path: String) -> Res<HilVerification> {
+    s.station.verify_hil(&board_key, &config_path, Duration::from_secs(75)).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn accept_host_key(s: State<'_, AppState>, serial: String, fingerprint: String) -> Res<()> {
+    s.station.accept_host_key(&serial, &fingerprint).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn start_live(s: State<'_, AppState>, board_key: String) -> Res<()> {
+    s.station.start_live(&board_key).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn stop_live(s: State<'_, AppState>, board_key: String) -> Res<()> {
+    s.station.stop_live(&board_key).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn plan_action(s: State<'_, AppState>, board_key: String, action: Action) -> Res<Plan> {
+    s.station.plan_action(&board_key, action).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn run_action(
+    s: State<'_, AppState>,
+    board_key: String,
+    plan_id: String,
+    sudo_password: Option<String>,
+    use_login_password: bool,
+) -> Res<Outcome> {
+    s.station.run_action(&board_key, &plan_id, sudo_password, use_login_password).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn start_download(
+    s: State<'_, AppState>,
+    board_key: String,
+    sources: Vec<String>,
+    dest: String,
+    preset: String,
+    max_rate: u64,
+) -> Res<String> {
+    s.station.start_download(&board_key, sources, PathBuf::from(dest), &preset, max_rate).await.map_err(Into::into)
+}
+
+// ───── maps ─────
+
+#[tauri::command]
+async fn map_copy(s: State<'_, AppState>, side: MapSide, fresh: bool) -> Res<MapCopy> {
+    s.station.map_copy(side, fresh).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn map_compare(s: State<'_, AppState>, source: MapSide, target: Option<MapSide>, region: Region) -> Res<Vec<ZoomCompare>> {
+    s.station.map_compare(source, target, region).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn map_route(s: State<'_, AppState>, board_key: String, recording: String) -> Res<station_core::model::Coverage> {
+    s.station.map_route(&board_key, &recording).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn start_map_copy(s: State<'_, AppState>, from: MapSide, to: MapSide, region: Region, zooms: Vec<u32>, dem: bool) -> Res<String> {
+    s.station.start_map_copy(from, to, region, zooms, dem).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn cancel_map_copy(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.cancel_map_copy(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn fix_map_meta(s: State<'_, AppState>, side: MapSide) -> Res<String> {
+    s.station.fix_map_meta(side).await.map_err(Into::into)
+}
+
+// ───── setting up a board ─────
+
+#[tauri::command]
+async fn setup_checklist(s: State<'_, AppState>, board_key: String) -> Res<station_core::setup::Setup> {
+    s.station.setup(&board_key).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn software_plan(s: State<'_, AppState>, from: String, to: String) -> Res<SoftwarePlan> {
+    s.station.software_plan(&from, &to).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn start_software_copy(s: State<'_, AppState>, plan: SoftwarePlan, sudo_password: Option<String>, use_login_password: bool) -> Res<String> {
+    s.station.start_software_copy(plan, sudo_password, use_login_password).await.map_err(Into::into)
+}
+
+#[derive(Serialize)]
+struct FlashInfo {
+    supported: bool,
+    devices: Vec<flash::RecoveryDevice>,
+    kits: Vec<flash::L4tDir>,
+}
+
+#[tauri::command]
+async fn flash_info(extra: Vec<String>) -> Res<FlashInfo> {
+    let extra: Vec<PathBuf> = extra.into_iter().map(PathBuf::from).collect();
+    let r = tauri::async_runtime::spawn_blocking(move || FlashInfo { supported: flash::supported(), devices: flash::find_recovery_devices(), kits: flash::find_l4t_dirs(&extra) }).await;
+    r.map_err(|e| ErrorInfo { code: "other", message: e.to_string() })
+}
+
+fn flash_plan_of(req: &flash::FlashRequest) -> Res<flash::FlashPlan> {
+    let kit = flash::inspect_l4t(&req.l4t_dir).ok_or_else(|| ErrorInfo { code: "other", message: format!("not a Linux_for_Tegra folder: {}", req.l4t_dir.display()) })?;
+    flash::plan(req, &kit).map_err(|e| ErrorInfo { code: "flash.invalid", message: e })
+}
+
+#[tauri::command]
+async fn flash_plan(req: flash::FlashRequest) -> Res<flash::FlashPlan> {
+    flash_plan_of(&req)
+}
+
+/// Write the flash script and open it in a terminal, where the operator gives sudo and watches.
+#[tauri::command]
+async fn flash_run(s: State<'_, AppState>, req: flash::FlashRequest) -> Res<String> {
+    if !flash::supported() {
+        return Err(ErrorInfo { code: "flash.unsupported", message: "flashing needs an Ubuntu PC".into() });
+    }
+    let mut plan = flash_plan_of(&req)?;
+    plan.set_password(req.password.clone());
+    let dir = s.data_dir.join("flash");
+    let script = flash::write_script(&plan, &dir).map_err(|e| ErrorInfo { code: "io", message: e.to_string() })?;
+    let cmd = flash::terminal_command(&script).ok_or_else(|| ErrorInfo { code: "flash.no_terminal", message: script.display().to_string() })?;
+    std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn().map_err(|e| ErrorInfo { code: "io", message: e.to_string() })?;
+    tracing::info!(script = %script.display(), host = %plan.hostname, ip = %plan.ip, "flash started in a terminal");
+    Ok(script.display().to_string())
+}
+
+// ───── camera ─────
+
+#[tauri::command]
+async fn camera_start(
+    app: AppHandle,
+    s: State<'_, AppState>,
+    board_key: String,
+    options: CameraOptions,
+    sudo_password: Option<String>,
+    use_login_password: bool,
+) -> Res<CameraReady> {
+    let wheels = app.path().resource_dir().ok().map(|d| d.join("camera"));
+    s.station.camera_start(&board_key, options, sudo_password, use_login_password, wheels).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn camera_stop(s: State<'_, AppState>, board_key: String) -> Res<()> {
+    s.station.camera_stop(&board_key).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn camera_running(s: State<'_, AppState>, board_key: String) -> Res<Option<CameraReady>> {
+    Ok(s.station.camera_running(&board_key).await)
+}
+
+/// JSON from the camera server: GET without a body, POST with one. Non-2xx replies come back as
+/// `{"http_status": n, ...body}` so the page can show the server's reason.
+#[tauri::command]
+async fn camera_call(s: State<'_, AppState>, board_key: String, path: String, body: Option<serde_json::Value>) -> Res<serde_json::Value> {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let data = body.map(|b| serde_json::to_vec(&b).unwrap_or_default());
+    let r = s.station.camera_http(&board_key, method, &path, data).await.map_err(ErrorInfo::from)?;
+    let mut v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
+    if !(200..300).contains(&r.status) {
+        if !v.is_object() {
+            v = json!({});
+        }
+        v["http_status"] = json!(r.status);
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+async fn cancel_download(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.cancel_download(&id).await;
+    Ok(())
+}
+
+/// `~/BASIR_logs/<hostname>_<serial>`: where downloads go unless the operator picks a folder.
+#[tauri::command]
+async fn default_download_dir(app: AppHandle, s: State<'_, AppState>, board_key: String) -> Res<String> {
+    let home = app.path().home_dir().map_err(|e| ErrorInfo { code: "other", message: e.to_string() })?;
+    let name = match s.station.snapshot(&board_key).await.and_then(|snap| snap.report.identity) {
+        Some(id) => format!("{}_{}", id.hostname.unwrap_or_else(|| "board".into()), id.serial.unwrap_or_default()),
+        None => board_key,
+    };
+    Ok(home.join("BASIR_logs").join(name.trim_end_matches('_')).display().to_string())
+}
+
+#[tauri::command]
+fn open_path(app: AppHandle, path: String) -> Res<()> {
+    app.opener().open_path(path, None::<&str>).map_err(|e| ErrorInfo { code: "other", message: e.to_string() })
+}
+
+#[tauri::command]
+fn open_log_dir(app: AppHandle, s: State<'_, AppState>) -> Res<()> {
+    app.opener()
+        .open_path(s.log_dir.display().to_string(), None::<&str>)
+        .map_err(|e| ErrorInfo { code: "other", message: e.to_string() })
+}
+
+// ───────────────────────────── start ─────────────────────────────
+
+static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+
+fn init_logging(dir: &Path) {
+    use tracing_subscriber::EnvFilter;
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(appender) = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("station")
+        .filename_suffix("log")
+        .max_log_files(14)
+        .build(dir)
+    else {
+        return;
+    };
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let filter = EnvFilter::try_from_env("BASIR_STATION_LOG")
+        .unwrap_or_else(|_| EnvFilter::new("info,russh=warn,tao=warn,wry=warn"));
+    if tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_target(false).with_env_filter(filter).try_init().is_ok() {
+        let _ = LOG_GUARD.set(guard);
+    }
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default(info);
+    }));
+}
+
+/// Satellite imagery under the map page: Google's tiles, fetched once and kept on this computer so
+/// the same area shows again without internet (in the field).
+async fn basemap_tile(cache: &Path, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
+    if z > 21 || x >= (1u32 << z) || y >= (1u32 << z) {
+        return None;
+    }
+    let file = cache.join(format!("{z}/{x}/{y}.jpg"));
+    if let Ok(b) = tokio::fs::read(&file).await {
+        return Some(b);
+    }
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("BASIR-Station/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_default()
+    });
+    let url = format!("https://mt{}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", (x + y) % 4);
+    let r = client.get(url).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let b = r.bytes().await.ok()?.to_vec();
+    if b.len() > 100 {
+        if let Some(d) = file.parent() {
+            let _ = tokio::fs::create_dir_all(d).await;
+        }
+        let tmp = file.with_extension("part");
+        if tokio::fs::write(&tmp, &b).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, &file).await;
+        }
+    }
+    Some(b)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol("tiles", |ctx, request, responder| {
+            let station = ctx.app_handle().state::<AppState>().station.clone();
+            let path = request.uri().path().trim_start_matches('/').to_string();
+            tauri::async_runtime::spawn(async move {
+                let parts: Vec<&str> = path.split('/').collect();
+                let tile = match parts.as_slice() {
+                    [key, z, x, y] => match (z.parse(), x.parse(), y.trim_end_matches(".png").parse()) {
+                        (Ok(z), Ok(x), Ok(y)) => station.tile(key, z, x, y).await.ok().flatten(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let response = match tile {
+                    Some((bytes, ctype)) => tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", ctype)
+                        .header("Cache-Control", "max-age=86400")
+                        .body(bytes),
+                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
+                };
+                if let Ok(r) = response {
+                    responder.respond(r);
+                }
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("basemap", |ctx, request, responder| {
+            // basemap://localhost/<z>/<x>/<y>
+            let cache = ctx.app_handle().state::<AppState>().data_dir.join("basemap").join("google");
+            let path = request.uri().path().trim_start_matches('/').to_string();
+            tauri::async_runtime::spawn(async move {
+                let p: Vec<u32> = path.trim_end_matches(".jpg").split('/').filter_map(|v| v.parse().ok()).collect();
+                let tile = if p.len() == 3 { basemap_tile(&cache, p[0], p[1], p[2]).await } else { None };
+                let response = match tile {
+                    Some(b) => tauri::http::Response::builder().status(200).header("Content-Type", "image/jpeg").header("Cache-Control", "max-age=604800").body(b),
+                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
+                };
+                if let Ok(r) = response {
+                    responder.respond(r);
+                }
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("camera", |ctx, request, responder| {
+            // camera://localhost/<board key>/<path>?<query>: images from the board's camera server
+            let station = ctx.app_handle().state::<AppState>().station.clone();
+            let uri = request.uri().clone();
+            tauri::async_runtime::spawn(async move {
+                let path = uri.path().trim_start_matches('/');
+                let (key, rest) = path.split_once('/').unwrap_or((path, ""));
+                let key = percent_decode(key);
+                let target = match uri.query() {
+                    Some(q) => format!("/{rest}?{q}"),
+                    None => format!("/{rest}"),
+                };
+                let r = station.camera_http(&key, "GET", &target, None).await;
+                let response = match r {
+                    Ok(r) => tauri::http::Response::builder()
+                        .status(r.status)
+                        .header("Content-Type", r.content_type)
+                        .header("Cache-Control", "no-store")
+                        .body(r.body),
+                    Err(_) => tauri::http::Response::builder().status(503).body(Vec::new()),
+                };
+                if let Ok(r) = response {
+                    responder.respond(r);
+                }
+            });
+        })
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let log_dir = app.path().app_log_dir().unwrap_or_else(|_| data_dir.join("logs"));
+            init_logging(&log_dir);
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %data_dir.display(), "BASIR Station starting");
+            let station = Station::new(&data_dir, Arc::new(UiEvents(app.handle().clone())), Arc::new(Keyring));
+            station.set_demo(demo_wanted());
+            // the tour takes screenshots of the window: keep it in front while it runs
+            if std::env::var_os("BASIR_STATION_TOUR").is_some() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.set_always_on_top(true);
+                }
+            }
+            // a password the tour (or a fresh install) may try on every board; never logged
+            if let Ok(pw) = std::env::var("BASIR_STATION_KNOWN_PW") {
+                station.add_known_password(&pw);
+            }
+            app.manage(AppState { station, data_dir, log_dir });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            list_profiles,
+            save_profile,
+            delete_profile,
+            known_boards,
+            local_networks,
+            scan_network,
+            connect,
+            disconnect,
+            refresh,
+            read_config,
+            config_compat,
+            config_diff,
+            tail_log,
+            list_recordings,
+            analyze_recording,
+            hil_preflight,
+            verify_hil,
+            accept_host_key,
+            open_log_dir,
+            start_live,
+            stop_live,
+            start_download,
+            cancel_download,
+            default_download_dir,
+            map_copy,
+            map_compare,
+            map_route,
+            start_map_copy,
+            cancel_map_copy,
+            fix_map_meta,
+            setup_checklist,
+            software_plan,
+            start_software_copy,
+            flash_info,
+            flash_plan,
+            flash_run,
+            camera_start,
+            camera_stop,
+            camera_running,
+            camera_call,
+            open_path,
+            plan_action,
+            run_action,
+        ])
+        .build(tauri::generate_context!())
+        .expect("BASIR Station failed to start");
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let station = handle.state::<AppState>().station.clone();
+            tauri::async_runtime::block_on(station.disconnect_all());
+            tracing::info!("BASIR Station closed");
+        }
+    });
+}
