@@ -8,3 +8,4 @@
 /old_installers_*/
 /src-tauri/resources/camera/*.whl
 tsconfig.tsbuildinfo
+__pycache__/
