@@ -28,7 +28,7 @@ Options:
   --file PATH         the full text (up to 1 MB), md5, mode and owner of a small file (repeatable)
   --root DIR          read the filesystem under DIR (tests); commands from DIR/_cmd/*.txt
   --selftest          run the parser tests and exit
-Python 3.8 or newer, standard library only.
+Python 3.6 or newer (JetPack 4 to 7), standard library only.
 """
 
 import argparse

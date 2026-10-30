@@ -20,7 +20,7 @@ failed ({"ready": false, "error": "camera_busy"|"pipeline_failed"|"no_numpy"|"po
 library prints goes to stderr. Exits within ~1 s of stdin EOF (the SSH channel closed), SIGTERM, SIGINT or
 SIGHUP, after setting the pipeline to NULL so Argus gets the sensor back. stdin is the lifeline: do not feed the
 script itself through stdin (python3 - < file) - copy it and run it, or pass --ignore-stdin.
-Needs Python 3.8+, numpy; OpenCV (cv2, e.g. an unzipped opencv-python-headless wheel given as --pydir) for
+Needs Python 3.6+, numpy; OpenCV (cv2, e.g. an unzipped opencv-python-headless wheel given as --pydir) for
 detection, capture and solve - without it focus mode still works and "opencv" is false; gi/GStreamer for the
 real camera only.
 
