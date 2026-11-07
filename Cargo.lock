@@ -299,7 +299,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "basir-station"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "directories",
  "keyring",
@@ -4706,7 +4706,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "station-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "futures",
