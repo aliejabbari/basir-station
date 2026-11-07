@@ -219,6 +219,31 @@ async fn script(session: &Session, args: &str, timeout: Duration) -> Result<Valu
     serde_json::from_slice::<Value>(&out.stdout).map_err(|_| Error::Other(format!("basir_restore.py {}: {}", args.split_whitespace().next().unwrap_or(""), out.stderr_text().trim())))
 }
 
+/// The folders above the archive's entries in the user's home are the user's: tar, run as root, makes missing
+/// ones root's (a fresh board has no ~/Desktop/moj; a folder just moved aside, e.g. ~/Desktop/moj/libs, is
+/// missing again), and the user could then not move or write in them.
+async fn own_parents(session: &Session, spec: &Spec, rq: &str, root_q: &str, root: &str) -> Result<()> {
+    if !spec.user.is_empty() && spec.user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        let par = script(session, &format!("parents {rq} {root_q} {}", shell_quote(&spec.user)), Duration::from_secs(1800)).await?;
+        if par["ok"].as_bool() != Some(true) {
+            return Err(Error::Other(format!("parents: {}", par["error"].as_str().unwrap_or("failed"))));
+        }
+        let dirs: Vec<String> = par["dirs"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        if !dirs.is_empty() {
+            let mut cmd = String::from("set -e; ");
+            for d in &dirs {
+                let f = shell_quote(&format!("{root}/{d}"));
+                cmd.push_str(&format!("mkdir -p {f}; "));
+                if matches!(spec.root_access, Root::Sudo(_)) {
+                    cmd.push_str(&format!("chown {}: {f}; ", spec.user));
+                }
+            }
+            as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn as_root(session: &Session, access: &Root, command: &str, timeout: Duration) -> Result<String> {
     let out = match access {
         Root::Sudo(pw) => {
@@ -427,29 +452,13 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     set_phase(p, "extract", total);
     report(p);
     let stamp = &spec.stamp;
-    // the folders above the archive's entries in the user's home are the user's (tar would make missing ones root's)
-    if !spec.user.is_empty() && spec.user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
-        let par = script(session, &format!("parents {rq} {root_q} {}", shell_quote(&spec.user)), Duration::from_secs(1800)).await?;
-        if par["ok"].as_bool() != Some(true) {
-            return Err(Error::Other(format!("parents: {}", par["error"].as_str().unwrap_or("failed"))));
-        }
-        let dirs: Vec<String> = par["dirs"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        if !dirs.is_empty() {
-            let mut cmd = String::from("set -e; ");
-            for d in &dirs {
-                let f = shell_quote(&format!("{root}/{d}"));
-                cmd.push_str(&format!("mkdir -p {f}; "));
-                if matches!(spec.root_access, Root::Sudo(_)) {
-                    cmd.push_str(&format!("chown {}: {f}; ", spec.user));
-                }
-            }
-            as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
-        }
-    }
-    let aside =script(session, &format!("aside {rq} {root_q} {}", shell_quote(stamp)), Duration::from_secs(1800)).await?;
+    // the user's folders before the moves (an earlier copy may have left ~/Desktop/moj root's) and after them
+    own_parents(session, spec, &rq, &root_q, &root).await?;
+    let aside = script(session, &format!("aside {rq} {root_q} {}", shell_quote(stamp)), Duration::from_secs(1800)).await?;
     if aside["ok"].as_bool() != Some(true) {
         return Err(Error::Other(format!("aside: {}", aside["error"].as_str().unwrap_or("failed"))));
     }
+    own_parents(session, spec, &rq, &root_q, &root).await?;
     let mut cmd = String::from("set -e; ");
     for u in units.iter().filter(|u| u.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))) {
         let f = shell_quote(&format!("{}/etc/systemd/system/{u}", root));
