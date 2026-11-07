@@ -50,6 +50,8 @@ pub struct TileIndex {
     pub bytes: u64,
     pub meta: Option<Value>,
     pub meta_error: String,
+    /// metadata.json as text (BASIR searches the text, it does not parse JSON).
+    pub meta_raw: Option<String>,
     pub format: u32,
     /// The disk that holds the tree.
     pub free: Option<DiskSpace>,
@@ -222,8 +224,10 @@ pub fn region_tiles(region: &Region, z: u32) -> Option<BTreeMap<u32, Runs>> {
             let mut last: Option<(i64, i64)> = None;
             for p in points {
                 let (tx, ty) = (i64::from(lon2tile(p[1], z)), i64::from(lat2tile(p[0], z)));
-                // fill between samples so a sparse track still makes a continuous corridor
-                let steps = last.map(|(lx, ly)| (tx - lx).abs().max((ty - ly).abs())).unwrap_or(0).min(4096);
+                // fill between samples so a sparse track still makes a continuous corridor: one step
+                // per tile along the longer axis, however long the leg (a 100 km leg at z18 is
+                // ~800 tiles, the whole world 2^18)
+                let steps = last.map(|(lx, ly)| (tx - lx).abs().max((ty - ly).abs())).unwrap_or(0);
                 for s in 0..=steps {
                     let (cx, cy) = match last {
                         Some((lx, ly)) if steps > 0 => (lx + (tx - lx) * s / steps, ly + (ty - ly) * s / steps),
@@ -403,9 +407,11 @@ pub fn derive_meta(idx: &TileIndex) -> Option<Value> {
     let (lo, hi) = (*zs.first()?, *zs.last()?);
     let mut m: Map<String, Value> = idx.meta.as_ref().and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let fmt = idx.zooms[&lo].ext.trim_start_matches('.').to_string();
-    for (k, v) in [("name", "merged-map"), ("format", fmt.as_str()), ("profile", "mercator"), ("tilesize", "256"), ("scheme", "xyz"), ("type", "overlay")] {
+    for (k, v) in [("name", "merged-map"), ("format", fmt.as_str()), ("profile", "mercator"), ("scheme", "xyz"), ("type", "overlay")] {
         m.entry(k.to_string()).or_insert_with(|| Value::String(v.to_string()));
     }
+    // an integer: BASIR reads the number after `"tilesize":`, and a quoted "256" reads as none
+    m.insert("tilesize".into(), Value::from(crate::tilecheck::TILE));
     m.insert("minzoom".into(), Value::from(lo));
     m.insert("maxzoom".into(), Value::from(hi));
     if let Some([w, s, e, n]) = extent(idx) {
@@ -468,6 +474,247 @@ pub fn config_faults(idx: &TileIndex, min_zoom: Option<u32>, max_zoom: Option<u3
         }
     }
     out
+}
+
+// ───────────────────────────── after a copy ─────────────────────────────
+
+/// What BASIR's TilesetMetadata::load reads for `key` (map_tiles.cpp): the first `"key"` in the
+/// text, then the next `:`, then std::stoi of what follows (leading blanks, a sign, digits); -1
+/// when any of that fails. Not JSON: a quoted number, or the key appearing first inside another
+/// value, reads differently from what a JSON parser sees, and this is what the board will see.
+pub fn basir_meta_int(text: &str, key: &str) -> i64 {
+    let Some(at) = text.find(&format!("\"{key}\"")) else { return -1 };
+    let Some(colon) = text[at..].find(':') else { return -1 };
+    let rest = text[at + colon + 1..].trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (sign, digits) = match rest.as_bytes().first() {
+        Some(b'-') => (-1i64, &rest[1..]),
+        Some(b'+') => (1, &rest[1..]),
+        _ => (1, rest),
+    };
+    let n: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    match n.parse::<i64>() {
+        Ok(v) if v <= i64::from(i32::MAX) => sign * v,
+        _ => -1,
+    }
+}
+
+/// The zoom keys of the board's active config (BASIR's defaults when a key is absent).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CfgZoom {
+    pub min_zoom: Option<u32>,
+    pub max_zoom: Option<u32>,
+    pub default_zoom: Option<u32>,
+}
+
+/// BASIR's MapTilesLoader zoom range for a tree and a config: the config range narrowed by
+/// metadata.json (or metadata.json's when they do not overlap), then by the zoom folders present.
+/// Returns (lo, hi, disjoint).
+pub fn basir_zoom_range(idx: &TileIndex, cfg: &CfgZoom) -> (i64, i64, bool) {
+    let raw = idx.meta_raw.as_deref().unwrap_or("");
+    let (cmin, cmax) = (cfg.min_zoom.map(i64::from).unwrap_or(0), cfg.max_zoom.map(i64::from).unwrap_or(23));
+    let (mmin, mmax) = if idx.meta_raw.is_some() { (basir_meta_int(raw, "minzoom"), basir_meta_int(raw, "maxzoom")) } else { (-1, -1) };
+    let (mmin, mmax) = (if mmin >= 0 { mmin } else { -1 }, if mmax >= 0 { mmax } else { -1 });
+    let mut disjoint = false;
+    let (mut lo, mut hi);
+    if mmin >= 0 && mmax >= 0 {
+        lo = cmin.max(mmin);
+        hi = cmax.min(mmax);
+        if lo > hi {
+            disjoint = true;
+            lo = mmin;
+            hi = mmax;
+        }
+    } else {
+        lo = if cmin >= 0 { cmin } else { 0 };
+        hi = if cmax >= 0 { cmax } else { 23 };
+    }
+    if lo == hi || mmin < 0 {
+        let dirs: Vec<i64> = idx.zooms.keys().map(|z| i64::from(*z)).collect();
+        if let (Some(&dmin), Some(&dmax)) = (dirs.iter().min(), dirs.iter().max()) {
+            lo = lo.max(dmin);
+            hi = hi.min(dmax);
+            if lo > hi {
+                lo = dmin;
+                hi = dmax;
+            }
+        }
+    }
+    (lo, hi, disjoint)
+}
+
+/// The verdict on a target after a copy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Verification {
+    /// Nothing in `problems`.
+    pub ok: bool,
+    /// What would make BASIR miss tiles or misread the map (codes, see `verify_target`).
+    pub problems: Vec<MapFault>,
+    /// Worth knowing, not wrong.
+    pub warnings: Vec<MapFault>,
+    pub zooms: Vec<u32>,
+    pub meta_minzoom: Option<i64>,
+    pub meta_maxzoom: Option<i64>,
+    pub meta_tilesize: Option<i64>,
+    /// BASIR's zoom range with this metadata.json and the board's config.
+    pub basir_zoom: Option<[i64; 2]>,
+    /// The zoom BASIR falls back to (default_zoom clamped to that range).
+    pub basir_default: Option<i64>,
+    /// Region tiles the source holds (at the copied zooms), how many of them the target holds now,
+    /// and how many it lacks that were good on the source.
+    pub wanted: u64,
+    pub present: u64,
+    pub missing: u64,
+    /// Lacking because the source's file was bad (refused at the source).
+    pub missing_bad_source: u64,
+}
+
+fn fault(code: &str, z: Option<String>, text: Option<String>) -> MapFault {
+    MapFault { code: code.into(), z, text }
+}
+
+/// Check a target after a copy, the way BASIR will read it:
+///  - metadata.json: valid JSON; `minzoom`/`maxzoom` integers that BASIR's text search reads the
+///    same, equal to the lowest and highest zoom on disk (`meta_*`); `tilesize` 256; `bounds`
+///    covering every tile of the copied region;
+///  - completeness: every region tile the source holds at the copied zooms is on the target now
+///    (`incomplete`), except those the source's own file was bad for (a warning);
+///  - names: BASIR opens `<y>.png` only (`ext`);
+///  - with the board's active config: BASIR's zoom range (config narrowed by metadata.json) is not
+///    empty (`cfg_meta_disjoint`), holds every copied zoom (`basir_ignores`) and every zoom in it is
+///    on disk for the region (`basir_zoom_missing`).
+pub fn verify_target(source: &TileIndex, target: &TileIndex, region: &Region, zooms: &[u32], cfg: Option<&CfgZoom>, bad_source: &BTreeSet<String>) -> Verification {
+    let mut v = Verification { zooms: target.zooms.iter().filter(|(_, z)| z.n > 0).map(|(z, _)| *z).collect(), ..Default::default() };
+    let copied: Vec<u32> = if zooms.is_empty() { source.zooms.keys().copied().collect() } else { zooms.to_vec() };
+    // metadata.json
+    match (&target.meta, &target.meta_raw) {
+        (None, _) => v.problems.push(fault("meta_unreadable", None, Some(target.meta_error.clone()))),
+        (Some(m), raw) => {
+            let raw = raw.as_deref().unwrap_or("");
+            let lo = v.zooms.first().map(|z| i64::from(*z));
+            let hi = v.zooms.last().map(|z| i64::from(*z));
+            for (key, want) in [("minzoom", lo), ("maxzoom", hi)] {
+                let json = m.get(key);
+                let basir = basir_meta_int(raw, key);
+                if key == "minzoom" {
+                    v.meta_minzoom = Some(basir);
+                } else {
+                    v.meta_maxzoom = Some(basir);
+                }
+                match json.and_then(Value::as_i64) {
+                    None => v.problems.push(fault("meta_not_int", None, Some(format!("{key}: {}", json.map(|j| j.to_string()).unwrap_or_else(|| "—".into()))))),
+                    Some(j) if j != basir => v.problems.push(fault("meta_basir_reads", None, Some(format!("{key}: {j} / {basir}")))),
+                    Some(j) if Some(j) != want => v.problems.push(fault("meta_range", None, Some(format!("{key}: {j} / {}", want.map(|w| w.to_string()).unwrap_or_default())))),
+                    _ => {}
+                }
+            }
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                let ghost: Vec<u32> = (lo..=hi).map(|z| z as u32).filter(|z| !v.zooms.contains(z)).collect();
+                if !ghost.is_empty() {
+                    v.warnings.push(fault("ghost", Some(zlist(ghost)), None));
+                }
+            }
+            let ts = basir_meta_int(raw, "tilesize");
+            v.meta_tilesize = Some(ts);
+            if ts != i64::from(crate::tilecheck::TILE) {
+                if ts < 0 {
+                    v.warnings.push(fault("meta_tilesize", None, Some(m.get("tilesize").map(|j| j.to_string()).unwrap_or_else(|| "—".into()))));
+                } else {
+                    v.problems.push(fault("meta_tilesize", None, Some(ts.to_string())));
+                }
+            }
+            // bounds cover the region's tiles on the target
+            let bounds: Option<[f64; 4]> = match m.get("bounds") {
+                Some(Value::String(s)) => {
+                    let f: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                    (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
+                }
+                Some(Value::Array(a)) => {
+                    let f: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                    (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
+                }
+                _ => None,
+            };
+            let mut reg_ext: Option<[f64; 4]> = None;
+            for z in &copied {
+                let Some(zi) = target.zooms.get(z) else { continue };
+                let cols = clip_cols(&zi.cols, region_tiles(region, *z).as_ref());
+                for (x, rs) in &cols {
+                    let b = [tile2lon(f64::from(*x), *z), tile2lat(f64::from(rs[rs.len() - 1][1]) + 1.0, *z), tile2lon(f64::from(*x) + 1.0, *z), tile2lat(f64::from(rs[0][0]), *z)];
+                    reg_ext = Some(match reg_ext {
+                        None => b,
+                        Some(o) => [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])],
+                    });
+                }
+            }
+            match (bounds, reg_ext) {
+                (None, _) => v.warnings.push(fault("meta_no_bounds", None, None)),
+                (Some(b), Some(r)) => {
+                    let eps = 1e-9;
+                    if r[0] < b[0] - eps || r[1] < b[1] - eps || r[2] > b[2] + eps || r[3] > b[3] + eps {
+                        v.problems.push(fault("meta_bounds", None, Some(format!("{:.5},{:.5},{:.5},{:.5}", b[0], b[1], b[2], b[3]))));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // completeness and names
+    let empty = ZoomIndex::default();
+    for z in &copied {
+        let s = source.zooms.get(z).unwrap_or(&empty);
+        let t = target.zooms.get(z).unwrap_or(&empty);
+        let reg = region_tiles(region, *z);
+        let want = clip_cols(&s.cols, reg.as_ref());
+        let miss = sub_cols(&want, &t.cols);
+        v.wanted += count(&want);
+        v.present += count(&want) - count(&miss);
+        let ext = if s.ext.is_empty() { ".png" } else { s.ext.as_str() };
+        let mut bad = 0u64;
+        for (x, runs) in &miss {
+            for r in runs {
+                for y in r[0]..=r[1] {
+                    if bad_source.contains(&format!("{z}/{x}/{y}{ext}")) {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        v.missing_bad_source += bad;
+        v.missing += count(&miss) - bad;
+        if t.n > 0 && !t.ext.is_empty() && t.ext != ".png" {
+            v.problems.push(fault("ext", Some(z.to_string()), Some(t.ext.clone())));
+        }
+    }
+    if v.missing > 0 {
+        v.problems.push(fault("incomplete", None, Some(v.missing.to_string())));
+    }
+    if v.missing_bad_source > 0 {
+        v.warnings.push(fault("bad_source", None, Some(v.missing_bad_source.to_string())));
+    }
+    // the board's config
+    if let Some(cfg) = cfg {
+        let (lo, hi, disjoint) = basir_zoom_range(target, cfg);
+        v.basir_zoom = Some([lo, hi]);
+        v.basir_default = Some(i64::from(cfg.default_zoom.unwrap_or(20)).clamp(lo, hi.max(lo)));
+        if disjoint {
+            v.problems.push(fault("cfg_meta_disjoint", Some(format!("{lo}-{hi}")), None));
+        }
+        let ignored: Vec<u32> = copied.iter().copied().filter(|z| i64::from(*z) < lo || i64::from(*z) > hi).collect();
+        if !ignored.is_empty() {
+            v.problems.push(fault("basir_ignores", Some(zlist(ignored)), Some(format!("{lo}-{hi}"))));
+        }
+        let absent: Vec<u32> = (lo.max(0)..=hi.min(30)).map(|z| z as u32).filter(|z| {
+            let reg = region_tiles(region, *z);
+            target.zooms.get(z).map(|zi| clip_cols(&zi.cols, reg.as_ref()).is_empty()).unwrap_or(true)
+        }).collect();
+        if !absent.is_empty() {
+            v.problems.push(fault("basir_zoom_missing", Some(zlist(absent)), None));
+        }
+    }
+    v.ok = v.problems.is_empty();
+    v
 }
 
 // ───────────────────────────── scanning this computer ─────────────────────────────
@@ -550,16 +797,31 @@ pub fn scan_local(root: &Path, progress: &dyn Fn(u64, u64)) -> TileIndex {
         idx.bytes += zi.bytes;
         idx.zooms.insert(z, zi);
     }
-    match std::fs::read_to_string(root.join("metadata.json")) {
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(v) => idx.meta = Some(v),
-            Err(e) => idx.meta_error = format!("metadata.json is unreadable: {}", e.to_string().chars().take(80).collect::<String>()),
-        },
-        Err(_) => idx.meta_error = "metadata.json is missing".into(),
-    }
+    read_meta(root, &mut idx);
     idx.ok = true;
     progress(cols_total, cols_total);
     idx
+}
+
+/// metadata.json as JSON and as text (`basir_maps.read_meta`).
+pub fn read_meta(root: &Path, idx: &mut TileIndex) {
+    idx.meta = None;
+    idx.meta_raw = None;
+    idx.meta_error.clear();
+    match std::fs::read(root.join("metadata.json")) {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(s) => {
+                idx.meta_raw = Some(s.chars().take(65536).collect());
+                match serde_json::from_str(&s) {
+                    Ok(v) => idx.meta = Some(v),
+                    Err(e) => idx.meta_error = format!("metadata.json is unreadable: {}", e.to_string().chars().take(80).collect::<String>()),
+                }
+            }
+            Err(e) => idx.meta_error = format!("metadata.json is unreadable: {}", e.to_string().chars().take(80).collect::<String>()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => idx.meta_error = "metadata.json is missing".into(),
+        Err(e) => idx.meta_error = format!("metadata.json is unreadable: {e}"),
+    }
 }
 
 /// The tile root a user picked: the folder that holds `merged_all` is as good as `merged_all`.
@@ -744,6 +1006,8 @@ mod tests {
         }
         zi.x0 = cols.first().map(|c| c.0).unwrap_or(0);
         zi.x1 = cols.last().map(|c| c.0).unwrap_or(0);
+        zi.y0 = cols.iter().map(|c| c.1[0][0]).min().unwrap_or(0);
+        zi.y1 = cols.iter().map(|c| c.1[c.1.len() - 1][1]).max().unwrap_or(0);
         TileIndex { ok: true, zooms: [(z, zi)].into(), ..Default::default() }
     }
 
@@ -798,6 +1062,94 @@ mod tests {
         assert_eq!(config_faults(&i, Some(17), Some(18))[1].code, "cfg_meta");
     }
 
+    #[test]
+    fn long_legs_stay_continuous() {
+        // 100 km and 1000 km legs at z18 (~127 m tiles at 33°): every column between the ends, each
+        // a run of 2*ring+1 tiles, no gap
+        for km in [100.0, 1000.0] {
+            let z = 18;
+            let a = [33.0, 51.0];
+            let b = [33.0 + km / 111.32 * 0.6, 51.0 + km / 111.32 * 0.8 / 33f64.to_radians().cos()];
+            let reg = region_tiles(&Region::Route { points: vec![a, b], ring: 2 }, z).unwrap();
+            let (x0, x1) = (lon2tile(a[1], z), lon2tile(b[1], z));
+            assert_eq!(reg.len() as u32, x1 - x0 + 5, "{km} km: every column");
+            assert!(reg.values().all(|r| r.len() == 1 && r[0][1] - r[0][0] >= 4), "{km} km: one unbroken run per column");
+            let mut prev: Option<[u32; 2]> = None;
+            for r in reg.values() {
+                if let Some(p) = prev {
+                    assert!(r[0][0] <= p[1] + 1 && p[0] <= r[0][1] + 1, "{km} km: neighbouring columns touch");
+                }
+                prev = Some(r[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn basir_reads_metadata_like_this() {
+        assert_eq!(basir_meta_int(r#"{"minzoom": 18, "maxzoom":19}"#, "minzoom"), 18);
+        assert_eq!(basir_meta_int(r#"{"minzoom": 18, "maxzoom":19}"#, "maxzoom"), 19);
+        assert_eq!(basir_meta_int(r#"{"minzoom": "18"}"#, "minzoom"), -1, "a quoted number is no number to stoi");
+        assert_eq!(basir_meta_int(r#"{"tilesize": "256"}"#, "tilesize"), -1);
+        assert_eq!(basir_meta_int(r#"{"note": ""minzoom": 3", "minzoom": 18}"#, "minzoom"), 3, "the first occurrence wins");
+        assert_eq!(basir_meta_int(r#"{"maxzoom":-1}"#, "maxzoom"), -1);
+        assert_eq!(basir_meta_int("{}", "minzoom"), -1);
+    }
+
+    fn verified(meta: &str, cfg: Option<CfgZoom>) -> Verification {
+        let mut t = idx(18, &[(100, &[[10, 19]]), (101, &[[10, 19]])]);
+        t.meta_raw = Some(meta.to_string());
+        t.meta = serde_json::from_str(meta).ok();
+        let s = idx(18, &[(100, &[[10, 19]]), (101, &[[10, 19]])]);
+        verify_target(&s, &t, &Region::All, &[18], cfg.as_ref(), &BTreeSet::new())
+    }
+
+    #[test]
+    fn verification_of_metadata_and_config() {
+        let t = idx(18, &[(100, &[[10, 19]]), (101, &[[10, 19]])]);
+        let good = derive_meta(&t).unwrap().to_string();
+        let flight = CfgZoom { min_zoom: Some(18), max_zoom: Some(18), default_zoom: Some(18) };
+        let v = verified(&good, Some(flight));
+        assert!(v.ok, "{v:?}");
+        assert_eq!((v.basir_zoom, v.basir_default, v.meta_tilesize), (Some([18, 18]), Some(18), Some(256)));
+        assert_eq!((v.wanted, v.present, v.missing), (20, 20, 0));
+        let codes = |v: &Verification| v.problems.iter().map(|p| p.code.clone()).collect::<Vec<_>>();
+        assert_eq!(codes(&verified("{not json", None)), vec!["meta_unreadable"]);
+        let with = |k: &str, val: serde_json::Value| {
+            let mut m: serde_json::Value = serde_json::from_str(&good).unwrap();
+            m[k] = val;
+            m.to_string()
+        };
+        assert_eq!(codes(&verified(&with("minzoom", serde_json::json!("18")), None)), vec!["meta_not_int"]);
+        assert_eq!(codes(&verified(&with("minzoom", serde_json::json!(16)), None)), vec!["meta_range"]);
+        // a nested "maxzoom" (TileJSON vector_layers) before the real one: BASIR reads the first
+        let first = format!("{{\"vector_layers\": [{{\"id\": \"x\", \"maxzoom\": 12}}], {}", &good[1..]);
+        assert!(codes(&verified(&first, None)).contains(&"meta_basir_reads".to_string()), "{first}");
+        assert_eq!(codes(&verified(&with("bounds", serde_json::json!("0,0,1,1")), None)), vec!["meta_bounds"]);
+        assert_eq!(verified(&with("tilesize", serde_json::json!("256")), None).warnings[0].code, "meta_tilesize");
+        // the config: a range that misses metadata.json, and one that leaves out zoom 18
+        let v = verified(&good, Some(CfgZoom { min_zoom: Some(19), max_zoom: Some(19), default_zoom: Some(19) }));
+        assert_eq!(codes(&v), vec!["cfg_meta_disjoint"], "BASIR falls back to metadata's 18..18 and says so in its log only");
+        // a config that keeps BASIR off zoom 18: 17..17 on a tree with 17 and 18
+        let mut two = idx(18, &[(100, &[[10, 19]]), (101, &[[10, 19]])]);
+        two.zooms.insert(17, idx(17, &[(50, &[[5, 9]])]).zooms[&17].clone());
+        two.meta = derive_meta(&two);
+        two.meta_raw = two.meta.as_ref().map(|m| m.to_string());
+        let v = verify_target(&two, &two, &Region::All, &[18], Some(&CfgZoom { min_zoom: Some(17), max_zoom: Some(17), default_zoom: Some(18) }), &BTreeSet::new());
+        assert_eq!((codes(&v), v.basir_zoom, v.basir_default), (vec!["basir_ignores".to_string()], Some([17, 17]), Some(17)));
+        // ... and one BASIR's folder fallback rescues (config 19..20 on an 18-only tree reads 18)
+        let v = verified(&with("maxzoom", serde_json::json!(19)), Some(CfgZoom { min_zoom: Some(19), max_zoom: Some(20), default_zoom: Some(19) }));
+        assert_eq!((codes(&v), v.basir_zoom), (vec!["meta_range".to_string()], Some([18, 18])));
+        // a tile missing on the target, once because the source's file was bad
+        let s = idx(18, &[(100, &[[10, 20]])]);
+        let mut t2 = idx(18, &[(100, &[[10, 19]])]);
+        t2.meta = derive_meta(&t2);
+        t2.meta_raw = t2.meta.as_ref().map(|m| m.to_string());
+        let v = verify_target(&s, &t2, &Region::All, &[18], None, &BTreeSet::new());
+        assert_eq!((codes(&v), v.missing), (vec!["incomplete".to_string()], 1));
+        let v = verify_target(&s, &t2, &Region::All, &[18], None, &["18/100/20.png".to_string()].into());
+        assert!(v.ok && v.missing_bad_source == 1 && v.warnings.iter().any(|w| w.code == "bad_source"), "{v:?}");
+    }
+
     /// The Rust scan must give exactly the index the board's Python scan gives.
     // compares with the board script run by python3, as on a board
     #[cfg(unix)]
@@ -823,6 +1175,7 @@ mod tests {
         assert_eq!(rust.bytes, py.bytes);
         assert_eq!(rust.zooms, py.zooms);
         assert_eq!(rust.meta, py.meta);
+        assert_eq!(rust.meta_raw, py.meta_raw);
         assert_eq!(meta_faults(&rust), inv.meta_faults);
         assert_eq!(derive_meta(&rust).map(|m| m["maxzoom"].clone()), inv.derived_meta.map(|m| m["maxzoom"].clone()));
     }

@@ -39,6 +39,7 @@ export function CoverageMap({
   basemap,
   dems,
   route,
+  corridor,
   box,
   onBox,
   labels,
@@ -50,9 +51,11 @@ export function CoverageMap({
   basemap: string | null;
   dems: DemBox[];
   route: [number, number][] | null;
+  /** The corridor around the route that a copy covers, as [lat, lon] rings (`corridorRings`). */
+  corridor?: [number, number][][] | null;
   box: [number, number, number, number] | null;
   onBox: (bbox: [number, number, number, number] | null) => void;
-  labels: { both: string; a: string; b: string; onlyA: string; imagery: string; satellite: string; select: string; fit: string; dem: string; route: string };
+  labels: { both: string; a: string; b: string; onlyA: string; imagery: string; satellite: string; select: string; fit: string; dem: string; route: string; corridor?: string };
 }) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
@@ -106,6 +109,15 @@ export function CoverageMap({
       fitted.current = true;
     }
   });
+  // a route that appears (a file, a recording) is shown whole, with its corridor
+  const routeKey = route?.length ? `${route.length}:${route[0].join(",")}:${route[route.length - 1].join(",")}` : "";
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !route?.length) return;
+    const pts = corridor?.length ? corridor.flat() : route;
+    m.fitBounds(L.latLngBounds(pts.map((p) => L.latLng(p[0], p[1]))), { padding: [24, 24] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeKey]);
 
   // satellite imagery: the ground everyone recognises, under the coverage
   useEffect(() => {
@@ -237,8 +249,10 @@ export function CoverageMap({
         .bindTooltip(`${labels.dem}: ${d.name}`)
         .addTo(g);
     }
+    // one path for all legs, filled nonzero: the overlaps of the legs do not show darker
+    if (corridor?.length) L.polygon(corridor.map((r) => [r]), { color: "#f472b6", weight: 1, opacity: 0.7, fillOpacity: 0.12, fillRule: "nonzero", interactive: false }).addTo(g);
     if (route?.length) L.polyline(route, { color: "#f472b6", weight: 3, opacity: 0.95 }).bindTooltip(labels.route).addTo(g);
-  }, [dems, route, labels.dem, labels.route]);
+  }, [dems, route, corridor, labels.dem, labels.route]);
 
   // the selected box
   useEffect(() => {
@@ -327,6 +341,7 @@ export function CoverageMap({
           <span className="flex items-center gap-1.5">{chip(COL.both)}{labels.a}</span>
         )}
         {route && <span className="flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 rounded bg-[#f472b6]" />{labels.route}</span>}
+        {corridor?.length && labels.corridor ? <span className="flex items-center gap-1.5"><span className="inline-block size-2.5 rounded-sm border border-[#f472b6] bg-[#f472b6]/20" />{labels.corridor}</span> : null}
       </div>
     </div>
   );

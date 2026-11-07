@@ -26,6 +26,8 @@ import type {
   MapCopy,
   MapCopyProgress,
   MapSide,
+  Verification,
+  Waypoints,
   Region,
   ZoomCompare,
   HilPreflight,
@@ -92,6 +94,10 @@ export interface Backend {
   startMapCopy(from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean): Promise<string>;
   cancelMapCopy(id: string): Promise<void>;
   fixMapMeta(side: MapSide): Promise<string>;
+  mapVerify(source: MapSide, target: MapSide, region: Region, zooms: number[]): Promise<Verification>;
+  /** A route file on this computer: QGC .plan, Mission Planner .waypoints, KML, GPX, CSV. */
+  readRouteFile(path: string): Promise<Waypoints>;
+  pickRouteFile(title: string): Promise<string | null>;
   onMapCopy(cb: (p: MapCopyProgress) => void): Promise<Unlisten>;
   /** Satellite imagery (Google, cached on this computer), as a Leaflet URL template. */
   basemapUrl(platform: string): string;
@@ -192,6 +198,21 @@ class TauriBackend implements Backend {
   startMapCopy = (from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean) => this.call<string>("start_map_copy", { from, to, region, zooms, dem });
   cancelMapCopy = (id: string) => this.call<void>("cancel_map_copy", { id });
   fixMapMeta = (side: MapSide) => this.call<string>("fix_map_meta", { side });
+  mapVerify = (source: MapSide, target: MapSide, region: Region, zooms: number[]) => this.call<Verification>("map_verify", { source, target, region, zooms });
+  readRouteFile = (path: string) => this.call<Waypoints>("read_route_file", { path });
+  pickRouteFile = async (title: string): Promise<string | null> => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({
+      multiple: false,
+      directory: false,
+      title,
+      filters: [
+        { name: "Route", extensions: ["plan", "waypoints", "mission", "txt", "kml", "gpx", "csv"] },
+        { name: "*", extensions: ["*"] },
+      ],
+    });
+    return typeof r === "string" ? r : null;
+  };
   onMapCopy = (cb: (p: MapCopyProgress) => void) => this.on<MapCopyProgress>("map-copy", cb);
   imageryUrl = (id: string, platform: string) => this.tileUrl(id, platform);
   basemapUrl = (platform: string) => (platform.startsWith("windows") ? "http://basemap.localhost/{z}/{x}/{y}" : "basemap://localhost/{z}/{x}/{y}");

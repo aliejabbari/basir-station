@@ -26,6 +26,8 @@ import type {
   MapCopyProgress,
   MapSide,
   Region,
+  Verification,
+  Waypoints,
   TileIndex,
   ZoomCompare,
   ZoomIndex,
@@ -462,13 +464,78 @@ export class BrowserBackend implements Backend {
       for (let i = 0; i <= 30; i++) {
         await sleep(150);
         const f = i / 30;
-        this.mapCbs.forEach((cb) => cb({ id, state: i === 30 ? "done" : "running", files_total: total, files_done: Math.round(total * f), bytes: Math.round(c.missing_bytes * f), bytes_total: c.missing_bytes, rate_bps: 48e6, eta_s: (c.missing_bytes * (1 - f)) / 48e6, error: null, meta: i === 30 ? "metadata.json: minzoom=18 maxzoom=18" : null, source: "pc", target: "board" }));
+        const done = Math.round(total * f);
+        const last = i === 30;
+        this.mapCbs.forEach((cb) =>
+          cb({
+            id,
+            state: last ? "done" : "running",
+            phase: last ? "verify" : "copy",
+            files_total: total,
+            files_done: done,
+            bytes: Math.round(c.missing_bytes * f),
+            bytes_total: c.missing_bytes,
+            rate_bps: 48e6,
+            eta_s: (c.missing_bytes * (1 - f)) / 48e6,
+            error: null,
+            meta: last ? "metadata.json: minzoom=18 maxzoom=18" : null,
+            source: "pc",
+            target: "board",
+            sent: done - (last ? 2 : 0),
+            verified: done - (last ? 2 : 0),
+            kept: 0,
+            rejected_source: last ? 2 : 0,
+            rejected_target: 0,
+            mismatched: 0,
+            lost: 0,
+            vanished: 0,
+            problems: last
+              ? [
+                  { rel: "18/167655/105601.png", side: "source", reason: "html" },
+                  { rel: "18/167660/105640.png", side: "source", reason: "truncated" },
+                ]
+              : [],
+            verify: last ? { ...this.demoVerification(), present: total - 2, wanted: total, missing_bad_source: 2, warnings: [{ code: "bad_source", text: "2" }] } : null,
+          }),
+        );
       }
     })();
     return id;
   };
   cancelMapCopy = async () => {};
   fixMapMeta = async () => "metadata.json: minzoom=18 maxzoom=18 (demo)";
+  private demoVerification(): Verification {
+    return { ok: true, problems: [], warnings: [], zooms: [18], meta_minzoom: 18, meta_maxzoom: 18, meta_tilesize: 256, basir_zoom: [18, 18], basir_default: 18, wanted: 0, present: 0, missing: 0, missing_bad_source: 0 };
+  }
+  mapVerify = async (source: MapSide, target: MapSide, region: Region): Promise<Verification> => {
+    await sleep(500);
+    const c = (await this.mapCompare(source, target, region)).find((x) => x.z === 18);
+    const v = this.demoVerification();
+    v.wanted = c?.source ?? 0;
+    v.present = c?.both ?? 0;
+    v.missing = c?.missing ?? 0;
+    // the demo board's metadata.json says 16..19
+    v.meta_minzoom = 16;
+    v.meta_maxzoom = 19;
+    v.problems = [
+      { code: "meta_range", text: "minzoom: 16 / 18" },
+      { code: "meta_range", text: "maxzoom: 19 / 18" },
+      ...(v.missing ? [{ code: "incomplete", text: String(v.missing) }] : []),
+    ];
+    v.warnings = [{ code: "ghost", z: "16,17,19" }];
+    v.ok = false;
+    return v;
+  };
+  pickRouteFile = async () => "/home/jabbari/Documents/isfahan_survey.plan";
+  readRouteFile = async (path: string): Promise<Waypoints> => {
+    await sleep(300);
+    const z = (await this.maps).pc.zoom;
+    const at = (fx: number, fy: number): [number, number] => [tile2lat(z.y0 + (z.y1 - z.y0) * fy, 18), tile2lon(z.x0 + (z.x1 - z.x0) * fx, 18)];
+    const points = [at(0.15, 0.2), at(0.35, 0.3), at(0.5, 0.25), at(0.62, 0.55), at(0.8, 0.7), at(0.7, 0.9)];
+    const lats = points.map((p) => p[0]);
+    const lons = points.map((p) => p[1]);
+    return { format: "plan", name: path.split("/").pop() ?? path, points, skipped: 3, length_km: 61.4, longest_leg_km: 18.2, bbox: [Math.min(...lons), Math.min(...lats), Math.max(...lons), Math.max(...lats)], notes: ["home"] };
+  };
   onMapCopy = async (cb: (p: MapCopyProgress) => void) => {
     this.mapCbs.add(cb);
     return () => this.mapCbs.delete(cb);

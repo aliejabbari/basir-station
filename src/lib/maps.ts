@@ -194,14 +194,22 @@ function regionCols(region: Region, z: number): Cols | null {
     return m;
   }
   const r = region.ring;
+  let last: [number, number] | null = null;
   for (const [lat, lon] of region.points) {
     const tx = lon2tile(lon, z);
     const ty = lat2tile(lat, z);
-    for (let x = tx - r; x <= tx + r; x++) {
-      const rs = m.get(x) ?? [];
-      rs.push([ty - r, ty + r]);
-      m.set(x, rs);
+    // filled between points, one step per tile, as the core does
+    const steps = last ? Math.max(Math.abs(tx - last[0]), Math.abs(ty - last[1])) : 0;
+    for (let s = 0; s <= steps; s++) {
+      const cx = last && steps ? last[0] + Math.trunc(((tx - last[0]) * s) / steps) : tx;
+      const cy = last && steps ? last[1] + Math.trunc(((ty - last[1]) * s) / steps) : ty;
+      for (let x = cx - r; x <= cx + r; x++) {
+        const rs = m.get(x) ?? [];
+        rs.push([cy - r, cy + r]);
+        m.set(x, rs);
+      }
     }
+    last = [tx, ty];
   }
   for (const [x, rs] of m) {
     rs.sort((p, q) => p[0] - q[0]);
@@ -270,4 +278,53 @@ export function compare(source: TileIndex, target: TileIndex | null, region: Reg
         nowhere: reg ? Math.max(0, (wanted ?? 0) - count(sc) - count(sub(tc, sc))) : null,
       };
     });
+}
+
+/** The ground width of one tile at a zoom and latitude, metres. */
+export const tileMeters = (z: number, lat: number) => 256 * gsd(z, lat);
+
+/** `Region::Route`'s ring for a corridor reaching `km` from the route on each side (whole tiles, up). */
+export const ringFor = (km: number, z: number, lat: number) => Math.max(1, Math.ceil((km * 1000) / tileMeters(z, lat)));
+
+/**
+ * The outline of a route corridor exactly as the core counts it (`maps::region_tiles`): every tile
+ * within `ring` tiles of the route, in tile space. One convex polygon per leg (the hull of the two
+ * end squares), as [lat, lon] rings; drawn together they are the corridor.
+ */
+export function corridorRings(points: [number, number][], ring: number, z: number): [number, number][][] {
+  const n = 2 ** z;
+  const sq = (p: [number, number]): [number, number][] => {
+    const tx = Math.floor(((p[1] + 180) / 360) * n);
+    const r = (p[0] * Math.PI) / 180;
+    const ty = Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
+    const [x0, x1, y0, y1] = [tx - ring, tx + ring + 1, ty - ring, ty + ring + 1];
+    return [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+    ];
+  };
+  const toLatLon = (q: [number, number]): [number, number] => [tile2lat(Math.min(n, Math.max(0, q[1])), z), tile2lon(Math.min(n, Math.max(0, q[0])), z)];
+  const out: [number, number][][] = [];
+  if (points.length === 1) out.push(sq(points[0]).map(toLatLon));
+  for (let i = 1; i < points.length; i++) out.push(hull([...sq(points[i - 1]), ...sq(points[i])]).map(toLatLon));
+  return out;
+}
+
+/** Convex hull (monotone chain), counter-clockwise. */
+function hull(pts: [number, number][]): [number, number][] {
+  const p = [...pts].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: [number, number], a: [number, number], b: [number, number]) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: [number, number][] = [];
+  for (const q of p) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop();
+    lower.push(q);
+  }
+  const upper: [number, number][] = [];
+  for (const q of p.reverse()) {
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop();
+    upper.push(q);
+  }
+  return [...lower.slice(0, -1), ...upper.slice(0, -1)];
 }

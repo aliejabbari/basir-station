@@ -763,6 +763,8 @@ export interface TileIndex {
   bytes: number;
   meta: Record<string, unknown> | null;
   meta_error: string;
+  /** metadata.json as text (BASIR searches the text). */
+  meta_raw?: string | null;
   free: { total: number; free: number } | null;
 }
 
@@ -801,6 +803,7 @@ export interface MapCopy {
   dem_path: string | null;
   min_zoom: number | null;
   max_zoom: number | null;
+  default_zoom?: number | null;
   inventory: Inventory;
   config_faults: MapFault[];
   scan_ms: number;
@@ -837,6 +840,54 @@ export interface MapCopyProgress {
   meta: string | null;
   source: string;
   target: string;
+  /** copy | meta | verify */
+  phase?: string;
+  sent?: number;
+  verified?: number;
+  kept?: number;
+  rejected_source?: number;
+  rejected_target?: number;
+  mismatched?: number;
+  lost?: number;
+  vanished?: number;
+  problems?: FileProblem[];
+  verify?: Verification | null;
+}
+
+export interface FileProblem {
+  rel: string;
+  side: "source" | "target";
+  reason: string;
+}
+
+/** A target checked after a copy, the way BASIR reads it. */
+export interface Verification {
+  ok: boolean;
+  problems: MapFault[];
+  warnings: MapFault[];
+  zooms: number[];
+  meta_minzoom: number | null;
+  meta_maxzoom: number | null;
+  meta_tilesize: number | null;
+  basir_zoom: [number, number] | null;
+  basir_default: number | null;
+  wanted: number;
+  present: number;
+  missing: number;
+  missing_bad_source: number;
+}
+
+/** A route read from a file (mission plan, KML, GPX, CSV). */
+export interface Waypoints {
+  format: string;
+  name: string;
+  /** [lat, lon] */
+  points: [number, number][];
+  skipped: number;
+  length_km: number;
+  longest_leg_km: number;
+  bbox: [number, number, number, number] | null;
+  notes: string[];
 }
 
 // ───────────────────────────── camera ─────────────────────────────

@@ -610,12 +610,26 @@ mod actions_e2e {
     }
 }
 
-/// Tiles from this computer to a board, board to board, and back, each over one tar stream; the
-/// board's own script reads the result, and the comparison then finds nothing missing.
+/// A real 256x256 JPEG tile (fixtures/tiles), made unique by a comment segment after SOI.
+fn tile(x: u32, y: u32) -> Vec<u8> {
+    let base = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/tiles/18_ok_jpeg.png")).unwrap();
+    let text = format!("tile {x} {y}");
+    let mut v = base[..2].to_vec();
+    v.extend_from_slice(&[0xFF, 0xFE]);
+    v.extend_from_slice(&((text.len() + 2) as u16).to_be_bytes());
+    v.extend_from_slice(text.as_bytes());
+    v.extend_from_slice(&base[2..]);
+    v
+}
+
+/// Tiles from this computer to a board, board to board, and back, each the safe way (checked at
+/// both ends, md5-verified, renamed into place whole); bad tiles at the source are refused with
+/// their reason and never arrive; the board's own script reads the result, the derived
+/// metadata.json passes the BASIR-style check, and the comparison then finds nothing missing.
 #[tokio::test]
 async fn map_tiles_travel_both_ways() {
-    use station_core::maps::{self, Region};
-    use station_core::maptransfer::{self, Side, Spec, MAPS_SCRIPT};
+    use station_core::maps::{self, CfgZoom, Region};
+    use station_core::maptransfer::{self, Mode, Side, Spec, MAPS_SCRIPT};
 
     let port = start_server().await;
     let s = Arc::new(ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap());
@@ -626,10 +640,15 @@ async fn map_tiles_travel_both_ways() {
         for y in 7..(7 + x % 9) {
             let d = pc.join(format!("18/{x}"));
             std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(format!("{y}.png")), format!("tile {x} {y} {}", "#".repeat((x * y % 900) as usize))).unwrap();
+            std::fs::write(d.join(format!("{y}.png")), tile(x, y)).unwrap();
         }
     }
-    std::fs::write(pc.join("metadata.json"), br#"{"minzoom": 16, "maxzoom": 19, "attribution": "kept"}"#).unwrap();
+    // what a downloader leaves behind: an error page and a cut-off tile, both named like tiles
+    std::fs::create_dir_all(pc.join("18/140")).unwrap();
+    std::fs::write(pc.join("18/140/7.png"), b"<!DOCTYPE html><html><body>429 Too Many Requests</body></html>").unwrap();
+    let t = tile(140, 8);
+    std::fs::write(pc.join("18/140/8.png"), &t[..t.len() / 2]).unwrap();
+    std::fs::write(pc.join("metadata.json"), br#"{"minzoom": 16, "maxzoom": 19, "attribution": "kept", "tilesize": "256"}"#).unwrap();
     let board_a = base.join("board_a/merged_all");
     let board_b = base.join("board_b/merged_all");
     let back = base.join("back/merged_all");
@@ -647,34 +666,132 @@ async fn map_tiles_travel_both_ways() {
     assert!(!empty.index.ok);
     let files = maps::missing_paths(&local, None, &[], &Region::All);
     assert_eq!(files.len() as u64, local.n);
+    let good = local.n - 2;
 
     let (_c, rx) = tokio::sync::watch::channel(false);
-    let send = |src: Side, dst: Side, files: Vec<String>| Spec { id: "m".into(), src, dst, files, est_bytes: 0, fix_meta: true };
+    let send = |src: Side, dst: Side, files: Vec<String>| Spec { id: "m".into(), src, dst, files, est_bytes: 0, fix_meta: true, mode: Mode::Tiles, overwrite: false };
     let board = |root: &std::path::Path| Side::Board { session: s.clone(), root: root.display().to_string() };
 
-    let p = maptransfer::run(send(Side::Local(pc.clone()), board(&board_a), files), rx.clone(), &|_| {}).await;
+    let p = maptransfer::run(send(Side::Local(pc.clone()), board(&board_a), files.clone()), rx.clone(), &|_| {}).await;
     assert_eq!((p.state.as_str(), p.files_done), ("done", local.n), "{:?}", p.error);
+    assert_eq!((p.sent, p.verified, p.rejected_source, p.rejected_target, p.mismatched, p.lost), (good, good, 2, 0, 0, 0), "{:?}", p.problems);
+    let reasons: Vec<&str> = p.problems.iter().map(|x| x.reason.as_str()).collect();
+    assert_eq!(reasons, vec!["html", "truncated"]);
     let a = inventory(&board_a).await;
-    assert_eq!(a.index.zooms, local.zooms);
+    assert_eq!(a.index.n, good);
     assert!(a.meta_faults.is_empty(), "derived metadata must match the tiles: {:?}", a.meta_faults);
     assert_eq!(a.index.meta.as_ref().unwrap()["minzoom"], 18, "metadata is derived on the board, never copied");
-    assert_eq!(maps::compare(&local, Some(&a.index), &Region::All)[0].missing, 0);
+    assert_eq!(a.index.meta.as_ref().unwrap()["tilesize"], 256, "an integer BASIR can read");
+    let bad: std::collections::BTreeSet<String> = p.refused_source.iter().cloned().collect();
+    let flight = CfgZoom { min_zoom: Some(18), max_zoom: Some(18), default_zoom: Some(18) };
+    let v = maps::verify_target(&local, &a.index, &Region::All, &[18], Some(&flight), &bad);
+    assert!(v.ok, "{v:?}");
+    assert_eq!((v.present, v.missing, v.missing_bad_source, v.basir_zoom), (good, 0, 2, Some([18, 18])));
+    // the same copy again: nothing new, the two bad ones are refused again and nothing breaks
+    let again = maps::missing_paths(&local, Some(&a.index), &[], &Region::All);
+    assert_eq!(again.len(), 2);
+    for f in &files {
+        if !again.contains(f) {
+            assert_eq!(std::fs::read(pc.join(f)).unwrap(), std::fs::read(board_a.join(f)).unwrap(), "{f}");
+        }
+    }
 
-    // board to board, only a box of it
+    // board to board, only a box of it, through the board's own sender; a tile that went bad on
+    // board A meanwhile is refused there
     let bbox = [maps::tile2lon(110.0, 18), maps::tile2lat(12.0, 18), maps::tile2lon(120.0, 18), maps::tile2lat(7.0, 18)];
     let part = maps::missing_paths(&a.index, None, &[], &Region::Box { bbox });
-    assert!(!part.is_empty() && (part.len() as u64) < local.n);
+    assert!(!part.is_empty() && (part.len() as u64) < good);
+    std::fs::write(board_a.join(&part[0]), b"").unwrap();
     let p = maptransfer::run(send(board(&board_a), board(&board_b), part.clone()), rx.clone(), &|_| {}).await;
     assert_eq!(p.state, "done", "{:?}", p.error);
+    let n = part.len() as u64 - 1;
+    assert_eq!((p.sent, p.verified, p.rejected_source, p.mismatched, p.lost), (n, n, 1, 0, 0), "{:?}", p.problems);
+    assert_eq!(p.problems[0].reason, "empty");
     let b = inventory(&board_b).await;
-    assert_eq!(b.index.n, part.len() as u64);
+    assert_eq!(b.index.n, n);
+    let v = maps::verify_target(&a.index, &b.index, &Region::Box { bbox }, &[18], Some(&flight), &p.refused_source.iter().cloned().collect());
+    assert!(v.ok && v.missing == 0 && v.missing_bad_source == 1, "{v:?}");
+    std::fs::write(board_a.join(&part[0]), std::fs::read(pc.join(&part[0])).unwrap()).unwrap();
 
     // board to this computer, byte for byte
     let all = maps::missing_paths(&a.index, None, &[], &Region::All);
     let p = maptransfer::run(send(board(&board_a), Side::Local(back.clone()), all.clone()), rx.clone(), &|_| {}).await;
     assert_eq!(p.state, "done", "{:?}", p.error);
+    assert_eq!((p.verified, p.rejected_source), (all.len() as u64, 0), "{:?}", p.problems);
     for f in &all {
         assert_eq!(std::fs::read(pc.join(f)).unwrap(), std::fs::read(back.join(f)).unwrap(), "{f}");
+    }
+
+    // a copy cut in the middle (the station killed, the cable pulled): the board's receiver keeps
+    // the whole verified tiles and nothing of the tile it was receiving
+    let board_c = base.join("board_c/merged_all");
+    let mut stream = Vec::new();
+    let names: Vec<String> = (0..4).map(|i| format!("18/300/{i}.png")).collect();
+    for (i, n) in names.iter().enumerate() {
+        let d = tile(300, i as u32);
+        let mut member = |name: &str, data: &[u8]| {
+            stream.extend_from_slice(&maptransfer::tar_header(name, data.len() as u64));
+            stream.extend_from_slice(data);
+            stream.resize(stream.len() + (512 - data.len() % 512) % 512, 0);
+        };
+        member(n, &d);
+        member(".basir-md5", format!("{:x}", md5::compute(&d)).as_bytes());
+    }
+    let cut = stream.len() - 3000; // inside the last tile
+    let cmd = format!("python3 -c {} --recv {}", ssh::shell_quote(maptransfer::TILES_IO), ssh::shell_quote(&board_c.display().to_string()));
+    let mut proc = s.spawn(&cmd).await.unwrap();
+    let mut w = proc.stdin();
+    w.write_all(&stream[..cut]).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    proc.close_stdin().await.unwrap(); // the stream ends there, as when the link goes
+    let mut out = Vec::new();
+    while let Some(c) = proc.next_stdout().await {
+        out.extend(c);
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(proc.exit, Some(3), "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("ok\t")).count(), 3, "{text}");
+    let mut left: Vec<String> = std::fs::read_dir(board_c.join("18/300")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, vec!["0.png", "1.png", "2.png"], "no partial tile and no .part under the cut");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Speed of a copy to a board over SSH (loopback here), the old way (tar -x) against the safe way
+/// (checked, md5-verified, synced, renamed): `cargo test -p station-core --test ssh_loopback
+/// copy_speed -- --ignored --nocapture` (BASIR_SPEED_DIR picks the disk, BASIR_SPEED_N the count).
+#[tokio::test]
+#[ignore]
+async fn copy_speed() {
+    use station_core::maptransfer::{self, Mode, Side, Spec};
+    let n: u32 = std::env::var("BASIR_SPEED_N").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let port = start_server().await;
+    let s = Arc::new(ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap());
+    let base = std::path::PathBuf::from(std::env::var("BASIR_SPEED_DIR").unwrap_or_else(|_| std::env::temp_dir().display().to_string())).join(format!("copy_speed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let pc = base.join("pc");
+    let mut files = Vec::new();
+    for i in 0..n {
+        let (x, y) = (160_000 + i / 300, 100_000 + i % 300);
+        let rel = format!("18/{x}/{y}.png");
+        std::fs::create_dir_all(pc.join(format!("18/{x}"))).unwrap();
+        std::fs::write(pc.join(&rel), tile(x, y)).unwrap();
+        files.push(rel);
+    }
+    let bytes: u64 = files.iter().map(|f| std::fs::metadata(pc.join(f)).unwrap().len()).sum();
+    println!("{n} tiles, {:.1} MB, mean {} B", bytes as f64 / 1e6, bytes / u64::from(n));
+    for (name, mode, board) in [("board, old: tar -x", Mode::Raw, true), ("board, safe: checked+md5+sync+rename", Mode::Tiles, true), ("folder here, safe", Mode::Tiles, false)] {
+        let dst = base.join(format!("board_{mode:?}_{board}"));
+        let (_c, rx) = tokio::sync::watch::channel(false);
+        let dst = if board { Side::Board { session: s.clone(), root: dst.display().to_string() } } else { Side::Local(dst) };
+        let spec = Spec { id: "s".into(), src: Side::Local(pc.clone()), dst, files: files.clone(), est_bytes: bytes, fix_meta: false, mode, overwrite: false };
+        let t0 = std::time::Instant::now();
+        let p = maptransfer::run(spec, rx, &|_| {}).await;
+        let dt = t0.elapsed().as_secs_f64();
+        assert_eq!(p.state, "done", "{:?}", p.error);
+        println!("{name:40} {dt:6.2} s  {:7.0} tiles/s  {:6.1} MB/s  verified {}", f64::from(n) / dt, bytes as f64 / 1e6 / dt, p.verified);
     }
     let _ = std::fs::remove_dir_all(&base);
 }
