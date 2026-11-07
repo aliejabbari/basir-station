@@ -201,6 +201,9 @@ pub struct Station {
     map_copies: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Tile folders on this computer the map page has opened, by their `tiles://` id.
     local_tiles: Mutex<HashMap<String, PathBuf>>,
+    /// The config the settings form last read, per board and path: re-checking pending changes reuses it
+    /// instead of reading the board again on every keystroke.
+    settings_read: Mutex<HashMap<(String, String), ConfigSummary>>,
     events: Arc<dyn Events>,
     secrets: Arc<dyn Secrets>,
     ssh_options: ssh::Options,
@@ -257,6 +260,7 @@ impl Station {
             map_cache: Mutex::new(HashMap::new()),
             map_copies: Mutex::new(HashMap::new()),
             local_tiles: Mutex::new(HashMap::new()),
+            settings_read: Mutex::new(HashMap::new()),
             events,
             secrets,
             ssh_options: ssh::Options::default(),
@@ -999,6 +1003,33 @@ impl Station {
         Ok(cfg::compatibility(&kv, bin))
     }
 
+    /// The settings form of a config with the checks of the settings as they would be after `changes`.
+    /// Without changes the config is read fresh from the board; with them, the last reading is reused (the
+    /// plan reads the file again and refuses it if it changed). The map page's scan of this board, when
+    /// there is one, adds the tile tree's zooms and extent and the DEM files' boxes.
+    pub async fn config_settings(&self, key: &str, config_path: &str, changes: &[actions::KeyChange]) -> Result<crate::cfg_settings::Settings> {
+        let slot = (key.to_string(), config_path.to_string());
+        let cached = if changes.is_empty() { None } else { self.settings_read.lock().await.get(&slot).cloned() };
+        let c = match cached {
+            Some(c) => c,
+            None => {
+                let c = self.read_config(key, config_path).await?;
+                self.settings_read.lock().await.insert(slot, c.clone());
+                c
+            }
+        };
+        if c.text.is_none() && c.kv.is_none() {
+            return Err(Error::NotFound(config_path.to_string()));
+        }
+        let report = {
+            let b = self.board(key).await?;
+            let d = b.data.lock().await;
+            d.merged.clone().or_else(|| d.full.clone()).ok_or_else(|| Error::NotConnected(key.into()))?
+        };
+        let inv = self.map_cache.lock().await.get(&MapSide::Board { key: key.to_string() }).map(|m| m.inventory.clone());
+        Ok(crate::cfg_settings::evaluate(&report, &c, inv.as_ref(), changes))
+    }
+
     pub async fn config_diff(&self, key: &str, a: &str, b: &str) -> Result<Diff> {
         let mut req = Request::extras();
         req.configs = vec![a.to_string(), b.to_string()];
@@ -1198,6 +1229,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(compat.unknown_keys, vec!["classical.mosaic_source"]);
+        // the settings form of the running config, and of it with pending changes; a demo plan of them
+        let form = st.config_settings("demo-vns", &c.path, &[]).await.unwrap();
+        assert!(form.active && form.changes.is_empty() && form.groups.len() == 7, "{:?}", form.groups.iter().map(|g| g.id).collect::<Vec<_>>());
+        let ch = vec![actions::KeyChange { key: "masih.enabled".into(), value: "off".into() }, actions::KeyChange { key: "map.max_zoom".into(), value: "17".into() }];
+        let form = st.config_settings("demo-vns", &c.path, &ch).await.unwrap();
+        assert_eq!(form.changes, vec![actions::KeyChange { key: "masih.enabled".into(), value: "false".into() }, ch[1].clone()]);
+        assert!(form.checks.iter().any(|k| k.code == "zoom_order"));
+        let plan = st.plan_action("demo-vns", Action::SetConfigValues { config: c.path.clone(), changes: form.changes.clone(), restart: Some(false) }).await.unwrap();
+        assert_eq!(plan.steps.len(), 1);
         // recordings, with the analyses the demo probe carries
         let roots = st.recordings("demo-vns").await.unwrap();
         let all: Vec<_> = roots.iter().flat_map(|r| r.items.iter()).collect();

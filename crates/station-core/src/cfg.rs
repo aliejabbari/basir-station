@@ -353,6 +353,27 @@ loma_engine_path=/a\nlg_device=cuda\n[classical]\nmode=fallback\n").kv;
     }
 
     #[test]
+    fn set_value_adds_keys_and_sections_in_place() {
+        let t = "# head\n[map]\ntiles_root = /a   # tiles\n\n# the classical stage follows\n[masih]\nenabled = true\n# end\n";
+        // a missing key: after the last key of its section, before the comments that lead the next one
+        let out = set_value(t, "map", "dem_path", "/d.tif");
+        assert_eq!(out, "# head\n[map]\ntiles_root = /a   # tiles\ndem_path          = /d.tif\n\n# the classical stage follows\n[masih]\nenabled = true\n# end\n");
+        // a missing section, then a second key into it
+        let out = set_value(&out, "classical", "enabled", "true");
+        let out = set_value(&out, "classical", "filter", "true");
+        assert!(out.ends_with("# end\n\n[classical]\nenabled           = true\nfilter            = true\n"), "{out}");
+        let p = parse(&out);
+        assert_eq!(p.sections, vec!["map", "masih", "classical"]);
+        assert_eq!((p.kv["classical.filter"].as_str(), p.kv["masih.enabled"].as_str()), ("true", "true"));
+        // a matcher section's key; a file without a final newline
+        let out = set_value("[matcher.4]\nname = loma", "matcher.4", "enabled", "false");
+        assert_eq!(out, "[matcher.4]\nname = loma\nenabled           = false\n");
+        // an empty section header gets its first key right under it
+        let out = set_value("[poori]\n\n[x]\na = 1\n", "poori", "enabled", "true");
+        assert_eq!(out, "[poori]\nenabled           = true\n\n[x]\na = 1\n");
+    }
+
+    #[test]
     fn set_value_preserves_crlf() {
         let t = "[a]\r\nx = 1\r\n";
         assert_eq!(set_value(t, "a", "x", "2"), "[a]\r\nx = 2\r\n");

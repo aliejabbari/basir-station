@@ -35,8 +35,15 @@ pub enum Action {
     AddNoViz { build: String },
     /// point a build's run script at another of its configs
     SelectConfig { build: String, config: String },
-    /// change keys of a config, keeping its layout and comments
-    SetConfigValues { config: String, changes: Vec<KeyChange> },
+    /// change keys of a config, keeping its layout and comments; a key the config lacks is added at the
+    /// end of its section, a missing section at the end of the file. On the config the service runs,
+    /// BASIR restarts on it unless `restart` is false (the settings form offers the restart afterwards).
+    SetConfigValues {
+        config: String,
+        changes: Vec<KeyChange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart: Option<bool>,
+    },
     /// copy a config into another build's config folder
     CarryConfig { config: String, to_build: String },
     /// make the service run another build
@@ -645,15 +652,24 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             p.steps.extend(restart_steps(&[SERVICE]));
         }
         Action::SelectConfig { build, config } => plan_select(r, &mut p, build, config, files)?,
-        Action::SetConfigValues { config, changes } => {
+        Action::SetConfigValues { config, changes, restart } => {
             let f = file(files, config)?;
             let mut text = f.text.clone().unwrap_or_default();
             let parsed = cfg::parse(&text);
+            if changes.is_empty() {
+                return Err(Error::Other("no change to make".into()));
+            }
             for ch in changes {
                 let (section, key) = ch.key.rsplit_once('.').ok_or_else(|| Error::Other(format!("not section.key: {}", ch.key)))?;
-                if ch.value.contains(['#', ';', '\n']) {
+                if section.is_empty() || key.is_empty() || !ch.key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+                    return Err(Error::Other(format!("not section.key: {}", ch.key)));
+                }
+                if ch.value.contains(['#', ';', '\n', '\r']) {
                     return Err(Error::Other(format!("{}: a value cannot hold # ; or a line break", ch.key)));
                 }
+                // the settings form's limits hold for any editor
+                let value = crate::cfg_settings::validate_value(&ch.key, &ch.value)
+                    .map_err(|e| Error::Other(format!("{}: {} ({})", ch.key, e.code, serde_json::to_string(&e.params).unwrap_or_default())))?;
                 if let Some(old) = parsed.kv.get(&ch.key) {
                     let was_num = old.parse::<f64>().is_ok();
                     let was_bool = matches!(old.to_ascii_lowercase().as_str(), "true" | "false");
@@ -663,10 +679,12 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                     if was_bool && !matches!(ch.value.trim().to_ascii_lowercase().as_str(), "true" | "false" | "1" | "0") {
                         p.notes.push(note("config.type_change", json!({"key": ch.key, "old": old, "new": ch.value})));
                     }
+                } else if !cfg::parse(&text).sections.iter().any(|x| x == section) {
+                    p.notes.push(note("config.new_section", json!({"key": ch.key, "section": section})));
                 } else {
                     p.notes.push(note("config.new_key", json!({"key": ch.key})));
                 }
-                text = cfg::set_value(&text, section, key, ch.value.trim());
+                text = cfg::set_value(&text, section, key, &value);
             }
             let owner = r.builds().iter().find(|b| b.configs.iter().any(|c| c.path == *config));
             if let Some(bin) = owner.and_then(|b| b.main_binary()).filter(|b| b.scanned()) {
@@ -678,7 +696,11 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             }
             p.steps.push(edit(config, f, text));
             if derive::active_build(r).and_then(|a| a.config_real).as_deref() == Some(config.as_str()) {
-                p.steps.extend(restart_steps(&[SERVICE]));
+                if *restart == Some(false) {
+                    p.notes.push(note("config.restart_later", json!({})));
+                } else {
+                    p.steps.extend(restart_steps(&[SERVICE]));
+                }
             }
         }
         Action::CarryConfig { config, to_build } => {
@@ -1198,6 +1220,48 @@ mod tests {
         assert!(command.starts_with("systemctl disable --now basir-hil.service basir-bridge.service; systemctl enable --now camera_logger.service"), "{command}");
         assert!(plan(&r, &Action::SetMode { mode: "hil".into() }, &[], 0.0).is_err(), "already HIL");
         assert!(plan(&r, &Action::SetMode { mode: "fly".into() }, &[], 0.0).is_err());
+    }
+
+    /// What the settings form sends: several keys at once, one of them in a section the file lacks.
+    #[test]
+    fn settings_change_in_one_plan() {
+        let r = fixture("probe_vns_full.json");
+        let cfg = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
+        let text = "# flight\n[hil_serial]\nenabled = true   # MOHAJER\ntx_rate_hz = 10.0\n\n# the matchers\n[matcher.4]\nname = loma_trt\ntype = loma_trt\nenabled = true\n";
+        let changes = vec![
+            KeyChange { key: "matcher.4.enabled".into(), value: "false".into() },
+            KeyChange { key: "classical.enabled".into(), value: "on".into() },
+            KeyChange { key: "classical.mosaic_source".into(), value: "tiles".into() },
+            KeyChange { key: "hil_serial.tx_rate_hz".into(), value: "20".into() },
+        ];
+        // the service runs this config: by default BASIR restarts on it, the form asks for no restart
+        let a = Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: Some(false) };
+        let p = plan(&r, &a, &[ft(cfg, text)], 0.0).unwrap();
+        assert_eq!(p.steps.len(), 1, "one edit, no restart");
+        assert!(p.notes.iter().any(|n| n.code == "config.restart_later"));
+        assert_eq!(p.notes.iter().filter(|n| n.code == "config.new_section").count(), 1, "classical.enabled opens [classical]");
+        assert_eq!(p.notes.iter().filter(|n| n.code == "config.new_key").count(), 1, "mosaic_source joins it");
+        let Step::EditFile { content, diff, .. } = &p.steps[0] else { panic!() };
+        assert!(content.starts_with("# flight\n[hil_serial]\nenabled = true   # MOHAJER\ntx_rate_hz = 20\n\n# the matchers\n[matcher.4]\n"), "{content}");
+        assert!(content.ends_with("enabled = false\n\n[classical]\nenabled           = true\nmosaic_source     = tiles\n"), "{content}");
+        let kv = cfg::parse(content).kv;
+        assert_eq!((kv["classical.enabled"].as_str(), kv["matcher.4.enabled"].as_str()), ("true", "false"));
+        assert_eq!(diff.iter().filter(|d| d.op == '+').count(), 6, "{diff:?}");
+        // without the flag the restart is part of the plan, as for any edit of the running config
+        let p = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: None }, &[ft(cfg, text)], 0.0).unwrap();
+        assert!(matches!(&p.steps[1], Step::Sudo { command, .. } if command == "systemctl restart basir-hil.service"));
+        // a value outside the form's limits is refused, whoever sends it
+        let bad = vec![KeyChange { key: "classical.gate_c".into(), value: "12".into() }];
+        let e = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None }, &[ft(cfg, text)], 0.0).unwrap_err();
+        assert!(e.to_string().contains("value.out_of_range"), "{e}");
+        let bad = vec![KeyChange { key: "map.x y".into(), value: "1".into() }];
+        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None }, &[ft(cfg, text)], 0.0).is_err());
+        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: vec![], restart: None }, &[ft(cfg, text)], 0.0).is_err());
+        // the action as JSON: `restart` only when it is set (older plans keep their exact form)
+        let j = serde_json::to_value(Action::SetConfigValues { config: "c".into(), changes: vec![], restart: None }).unwrap();
+        assert_eq!(j, json!({"kind": "set_config_values", "config": "c", "changes": []}));
+        let back: Action = serde_json::from_value(json!({"kind": "set_config_values", "config": "c", "changes": [], "restart": false})).unwrap();
+        assert!(matches!(back, Action::SetConfigValues { restart: Some(false), .. }));
     }
 
     #[test]

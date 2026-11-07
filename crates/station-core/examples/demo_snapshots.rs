@@ -3,7 +3,7 @@
 
 use serde_json::json;
 use station_core::actions::{self, Action};
-use station_core::{cfg, demo, probe, recordings, snapshot, station};
+use station_core::{cfg, cfg_settings, demo, probe, recordings, snapshot, station};
 
 fn main() {
     let now = probe::now_unix();
@@ -81,6 +81,13 @@ fn main() {
         }
         let rec_first = recordings::views(&runs, &std::collections::BTreeMap::new());
         let rec_full = recordings::views(&runs, &cache);
+        // the settings form of every config whose text the probe read (the demo cannot re-check pending changes)
+        let mut settings = serde_json::Map::new();
+        for c in snap.report.configs.iter().flatten().chain(snap.report.builds().iter().flat_map(|b| b.configs.iter())).filter(|c| c.text.is_some()) {
+            if !settings.contains_key(&c.path) {
+                settings.insert(c.path.clone(), serde_json::to_value(cfg_settings::evaluate(&snap.report, c, None, &[])).unwrap());
+            }
+        }
         let mut plans = serde_json::Map::new();
         for a in wanted {
             let files = demo::files_for(&snap.report, &actions::files_needed(&snap.report, &a));
@@ -88,7 +95,7 @@ fn main() {
                 plans.insert(serde_json::to_value(&a).unwrap().to_string(), serde_json::to_value(&p).unwrap());
             }
         }
-        boards.push(json!({"id": b.id, "name": b.name, "host": b.host, "snapshot": snap, "compat": compat, "plans": plans, "preflights": preflights, "recordings_first": rec_first, "recordings_full": rec_full}));
+        boards.push(json!({"id": b.id, "name": b.name, "host": b.host, "snapshot": snap, "compat": compat, "plans": plans, "settings": settings, "preflights": preflights, "recordings_first": rec_first, "recordings_full": rec_full}));
     }
     println!("{}", serde_json::to_string(&json!({"generated_unix": now, "boards": boards})).unwrap());
 }

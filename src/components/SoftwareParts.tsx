@@ -6,6 +6,7 @@ import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
 import { useStore } from "../lib/store";
 import type { CfgDiff, Comparison, Compatibility, ConfigSummary, Snapshot } from "../lib/types";
+import { ConfigSettingsForm } from "./ConfigSettings";
 import { Badge, Button, Card, inputCls, Mono, Segmented, Switch, Td, Th } from "./ui";
 
 /** The config text, one row per line: comments dimmed, keys and values set apart, problems marked. */
@@ -186,7 +187,7 @@ export function ConfigViewer({ s, boardKey, summary, builds }: { s: Snapshot; bo
   const isActive = s.active?.config_real === summary.path;
   const [full, setFull] = useState<ConfigSummary | null>(summary.text ? summary : null);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<"text" | "files" | "diff">("text");
+  const [tab, setTab] = useState<"settings" | "text" | "files" | "diff">("settings");
   const [compat, setCompat] = useState<Record<string, Compatibility>>({});
   const [other, setOther] = useState<string>("");
   const [diff, setDiff] = useState<CfgDiff | null>(null);
@@ -248,6 +249,7 @@ export function ConfigViewer({ s, boardKey, summary, builds }: { s: Snapshot; bo
           value={tab}
           onChange={setTab}
           options={[
+            { value: "settings", label: t.settings.tab },
             { value: "text", label: t.software.text },
             { value: "files", label: t.software.files },
             { value: "diff", label: t.software.diffTitle },
@@ -304,6 +306,7 @@ export function ConfigViewer({ s, boardKey, summary, builds }: { s: Snapshot; bo
           </div>
         </div>
       )}
+      {tab === "settings" && <ConfigSettingsForm boardKey={boardKey} summary={summary} />}
       {tab === "text" &&
         (full?.text ? (
           <ConfigText text={full.text} unknown={unknown} duplicates={dups} missingPaths={missing} />

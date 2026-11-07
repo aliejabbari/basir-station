@@ -623,11 +623,70 @@ export interface DownloadProgress {
 
 export type CopyPreset = "all" | "no_images" | "mohajer";
 
+export interface KeyChange {
+  key: string;
+  value: string;
+}
+
+// ───────────── the settings form of a config (station-core cfg_settings) ─────────────
+
+export type SettingsGroup = "link" | "frames" | "matchers" | "classical" | "stages" | "map" | "logging";
+export type PathWhat = "tiles" | "dem" | "engine" | "dataset" | "dir" | "serial";
+export type CheckLevel = "info" | "warn" | "crit";
+
+export interface SettingsCheck {
+  code: string;
+  level: CheckLevel;
+  keys: string[];
+  params: Record<string, unknown>;
+}
+
+export interface SettingOpt {
+  value: string;
+  label: string | null;
+  exists: boolean | null;
+  detail: string | null;
+  /** Keys that go with this choice (a recording's `data.images_dir`). */
+  with: Record<string, string>;
+}
+
+export type SettingKind =
+  | { type: "bool" }
+  | { type: "choice"; options: SettingOpt[] }
+  | { type: "int"; min: number; max: number; step: number; unit: string }
+  | { type: "float"; min: number; max: number; step: number; unit: string }
+  | { type: "path"; what: PathWhat; options: SettingOpt[] };
+
+export interface Setting {
+  id: string;
+  key: string;
+  group: SettingsGroup;
+  params: Record<string, string>;
+  kind: SettingKind;
+  value: string;
+  in_file: boolean;
+  default: string;
+  disabled: string | null;
+  when: { key: string; value: boolean } | null;
+  validated: string | null;
+}
+
+export interface ConfigSettings {
+  config: string;
+  build: string | null;
+  binary_scanned: boolean;
+  active: boolean;
+  groups: { id: SettingsGroup; settings: Setting[] }[];
+  checks: SettingsCheck[];
+  errors: SettingsCheck[];
+  changes: KeyChange[];
+}
+
 export type Action =
   | { kind: "service"; unit: string; op: "start" | "stop" | "restart" }
   | { kind: "add_no_viz"; build: string }
   | { kind: "select_config"; build: string; config: string }
-  | { kind: "set_config_values"; config: string; changes: { key: string; value: string }[] }
+  | { kind: "set_config_values"; config: string; changes: KeyChange[]; restart?: boolean }
   | { kind: "carry_config"; config: string; to_build: string }
   | { kind: "switch_build"; to_build: string }
   | { kind: "set_clock" }

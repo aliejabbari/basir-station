@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
-use station_core::actions::{Action, Outcome, Plan};
+use station_core::actions::{Action, KeyChange, Outcome, Plan};
+use station_core::cfg_settings::Settings;
 use station_core::cfg::{Compatibility, Diff};
 use station_core::discovery::LocalNet;
 use station_core::fleet::{KnownBoard, Profile};
@@ -180,6 +181,11 @@ async fn read_config(s: State<'_, AppState>, board_key: String, path: String) ->
 #[tauri::command]
 async fn config_compat(s: State<'_, AppState>, board_key: String, config_path: String, build: String) -> Res<Compatibility> {
     s.station.config_compat(&board_key, &config_path, &build).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn config_settings(s: State<'_, AppState>, board_key: String, config_path: String, changes: Option<Vec<KeyChange>>) -> Res<Settings> {
+    s.station.config_settings(&board_key, &config_path, &changes.unwrap_or_default()).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -617,6 +623,7 @@ pub fn run() {
             read_config,
             config_compat,
             config_diff,
+            config_settings,
             tail_log,
             list_recordings,
             analyze_recording,

@@ -8,6 +8,7 @@ import type {
   AppInfo,
   CfgDiff,
   Compatibility,
+  ConfigSettings,
   ConfigSummary,
   ConnectResult,
   CopyPreset,
@@ -29,6 +30,7 @@ import type {
   ZoomCompare,
   HilPreflight,
   HilVerification,
+  KeyChange,
   KnownBoard,
   LiveView,
   LocalNet,
@@ -63,6 +65,8 @@ export interface Backend {
   readConfig(boardKey: string, path: string): Promise<ConfigSummary>;
   compat(boardKey: string, configPath: string, build: string): Promise<Compatibility>;
   diff(boardKey: string, a: string, b: string): Promise<CfgDiff>;
+  /** The settings form of a config, with the checks as they would be after `changes`. */
+  configSettings(boardKey: string, configPath: string, changes: KeyChange[]): Promise<ConfigSettings>;
   tailLog(boardKey: string, path: string, lines: number): Promise<LogTail>;
   listRecordings(boardKey: string): Promise<RecordingRoot[]>;
   analyzeRecording(boardKey: string, path: string): Promise<RecordingRoot[]>;
@@ -158,6 +162,7 @@ class TauriBackend implements Backend {
   readConfig = (boardKey: string, path: string) => this.call<ConfigSummary>("read_config", { boardKey, path });
   compat = (boardKey: string, configPath: string, build: string) => this.call<Compatibility>("config_compat", { boardKey, configPath, build });
   diff = (boardKey: string, a: string, b: string) => this.call<CfgDiff>("config_diff", { boardKey, a, b });
+  configSettings = (boardKey: string, configPath: string, changes: KeyChange[]) => this.call<ConfigSettings>("config_settings", { boardKey, configPath, changes });
   tailLog = (boardKey: string, path: string, lines: number) => this.call<LogTail>("tail_log", { boardKey, path, lines });
   listRecordings = (boardKey: string) => this.call<RecordingRoot[]>("list_recordings", { boardKey });
   analyzeRecording = (boardKey: string, path: string) => this.call<RecordingRoot[]>("analyze_recording", { boardKey, path });

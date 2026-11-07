@@ -456,6 +456,82 @@ mod actions_e2e {
         s.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// The settings form, end to end: the config read by the probe, the form's view of it, several
+    /// changes planned as one action (a key added to a section the file lacks), run over SSH; the file
+    /// keeps its comments, a backup holds the old text, and BASIR is not restarted until asked.
+    #[tokio::test]
+    async fn settings_form_change_end_to_end() {
+        use station_core::actions::KeyChange;
+        use station_core::cfg_settings;
+        let root = tree();
+        let cfg_path = format!("{M}/Basir_HIL_aaaaaaa/config/one.cfg");
+        let original = "# Camera calibration TAKI_2026-10-18_HADI1\n[map]\nlens_cx = 713.6   # Kashan pp\nmin_zoom = 18\nmax_zoom = 18\n\n[hil_serial]\nenabled = true\ntx_rate_hz = 10.0\n\n[ground_speed]\nenabled = true\nfx = 951.9\nfy = 948.1\n\n[matcher.1]\nname = loma_trt\ntype = loma_trt\nenabled = true\n\n# camera\n[hil_camera_serial]\nenabled = true\nframe_log = true\n";
+        w(&root, &cfg_path, original);
+        let port = start_server().await;
+        let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+
+        // the form, from the probe's reading of the config
+        let read = |root: &Path| {
+            let mut cmd = std::process::Command::new("python3");
+            cmd.args(["-I", "-B", "-", "--root"]).arg(root).args(["--sections", "identity,services,builds", "--config", &cfg_path, "--file", &cfg_path]);
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(station_core::probe::SCRIPT.as_bytes()).unwrap();
+            ProbeReport::parse(&child.wait_with_output().unwrap().stdout).expect("probe JSON")
+        };
+        let r = read(&root);
+        let c = r.configs.iter().flatten().find(|c| c.path == cfg_path && c.text.is_some()).expect("config read").clone();
+        let wanted = vec![
+            KeyChange { key: "hil_camera_serial.frame_log_every".into(), value: "2".into() },
+            KeyChange { key: "classical.enabled".into(), value: "true".into() },
+            KeyChange { key: "classical.mosaic_source".into(), value: "tiles".into() },
+            KeyChange { key: "matcher.1.enabled".into(), value: "true".into() },
+        ];
+        let view = cfg_settings::evaluate(&r, &c, None, &wanted);
+        assert!(view.active, "the run script runs one.cfg");
+        assert!(view.errors.is_empty(), "{:?}", view.errors);
+        let keys: Vec<&str> = view.changes.iter().map(|k| k.key.as_str()).collect();
+        assert_eq!(keys, vec!["hil_camera_serial.frame_log_every", "classical.enabled", "classical.mosaic_source"], "matcher.1 is on already");
+
+        let action = Action::SetConfigValues { config: cfg_path.clone(), changes: view.changes.clone(), restart: Some(false) };
+        let plan = actions::plan(&r, &action, r.files.as_deref().unwrap_or(&[]), 1_792_600_000.0).unwrap();
+        assert!(plan.steps.iter().all(|st| matches!(st, Step::EditFile { .. })), "no restart in the plan: {:?}", plan.steps);
+        assert!(plan.notes.iter().any(|n| n.code == "config.restart_later"));
+        let out = actions::run(&s, &plan, None, 1_792_600_000.0, "test", &opts).await;
+        assert!(out.ok, "{:?}", out.error);
+
+        let text = std::fs::read_to_string(root.join(cfg_path.trim_start_matches('/'))).unwrap();
+        assert!(text.starts_with("# Camera calibration TAKI_2026-10-18_HADI1\n[map]\nlens_cx = 713.6   # Kashan pp\n"), "{text}");
+        assert!(text.contains("# camera\n[hil_camera_serial]\nenabled = true\nframe_log = true\nframe_log_every   = 2\n"), "{text}");
+        assert!(text.ends_with("\n[classical]\nenabled           = true\nmosaic_source     = tiles\n"), "{text}");
+        let kv = station_core::cfg::parse(&text).kv;
+        assert_eq!(kv.len(), station_core::cfg::parse(original).kv.len() + 3);
+        let dir = root.join(format!("{M}/Basir_HIL_aaaaaaa/config").trim_start_matches('/'));
+        let backups: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".station.bak")).collect();
+        assert_eq!(backups.len(), 1, "one backup of one.cfg");
+        assert!(backups[0].file_name().to_string_lossy().starts_with("one.cfg"));
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), original, "the backup holds the old text");
+        let audit = std::fs::read_to_string(root.join("home/vns/Desktop/moj/basir_station_audit.log")).unwrap();
+        assert!(audit.contains("set_config_values") && audit.contains("\"restart\":false") && audit.contains(" ok"), "{audit}");
+        assert!(!out.results.iter().any(|r| r.detail["command"].as_str().unwrap_or("").contains("restart")));
+
+        // read again, the form shows the new values; the same plan again is refused (the file changed)
+        let r2 = read(&root);
+        let c2 = r2.configs.iter().flatten().find(|c| c.path == cfg_path && c.text.is_some()).unwrap().clone();
+        let view2 = cfg_settings::evaluate(&r2, &c2, None, &wanted);
+        assert!(view2.changes.is_empty(), "{:?}", view2.changes);
+        let again = actions::run(&s, &plan, None, 0.0, "test", &opts).await;
+        assert!(!again.ok && again.error.as_deref().unwrap_or("").contains("changed on the board"), "{:?}", again.error);
+
+        // then the restart the form offers
+        let plan = actions::plan(&r2, &Action::Service { unit: "basir-hil.service".into(), op: "restart".into() }, &[], 0.0).unwrap();
+        let out = actions::run(&s, &plan, None, 0.0, "test", &opts).await;
+        assert!(out.ok && out.results.iter().any(|r| r.detail["command"] == "systemctl restart basir-hil.service"), "{:?}", out.results);
+        s.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A recorded BASIR run with images for most of its frames and a logger session, on a board with
     /// a calibrated flight config: a HIL is prepared on each, end to end.
     #[tokio::test]

@@ -8,6 +8,7 @@
 
 pub mod actions;
 pub mod cfg;
+pub mod cfg_settings;
 pub mod demo;
 pub mod derive;
 pub mod discovery;

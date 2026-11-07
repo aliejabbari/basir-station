@@ -3,6 +3,7 @@
 // the installed app (api.ts loads it only when there is no Tauri).
 
 import { type Backend, type BoardEvent, canonical } from "./api";
+import { lineDiff, sectionsOf, setValue } from "./demoCfgEdit";
 import { compare, rlSub, tile2lat, tile2lon } from "./maps";
 import type {
   Action,
@@ -10,6 +11,7 @@ import type {
   AppInfo,
   CfgDiff,
   Compatibility,
+  ConfigSettings,
   ConfigSummary,
   ConnectResult,
   CameraReady,
@@ -32,6 +34,7 @@ import type {
   Found,
   HilPreflight,
   HilVerification,
+  KeyChange,
   KnownBoard,
   LiveView,
   LocalNet,
@@ -50,6 +53,8 @@ interface DemoBoardData {
   snapshot: Snapshot;
   compat: Record<string, Compatibility>;
   plans: Record<string, Plan>;
+  /** The settings form of every config whose text the demo has, without pending changes. */
+  settings: Record<string, ConfigSettings>;
   preflights: Record<string, HilPreflight>;
   recordings_first: RecordingRoot[];
   recordings_full: RecordingRoot[];
@@ -207,6 +212,38 @@ export class BrowserBackend implements Backend {
     for (const [k, v] of Object.entries(kb)) if (!(k in ka)) d.added.push([k, v]);
     return d;
   };
+
+  configSettings = async (boardKey: string, configPath: string, changes: KeyChange[]): Promise<ConfigSettings> => {
+    const b = await this.board(boardKey);
+    const base = b.settings?.[configPath];
+    if (!base) throw { code: "demo.plan", message: configPath } as ErrorInfo;
+    // the demo cannot re-check the settings; it keeps the board's checks and lists what would change
+    const values = new Map(base.groups.flatMap((g) => g.settings.map((x) => [x.key, x.value] as const)));
+    const changed = changes.map((c) => ({ key: c.key, value: c.value.trim() })).filter((c) => values.get(c.key) !== c.value);
+    return { ...base, changes: changed };
+  };
+
+  /** A plan for a config edit, made here as the core would make it (the demo holds no such plans). */
+  private async configPlan(boardKey: string, action: Extract<Action, { kind: "set_config_values" }>): Promise<Plan> {
+    const b = await this.board(boardKey);
+    const c = await this.readConfig(boardKey, action.config);
+    if (!c.text) throw { code: "demo.plan", message: action.config } as ErrorInfo;
+    let text = c.text;
+    const notes: Plan["notes"] = [];
+    for (const ch of action.changes) {
+      const dot = ch.key.lastIndexOf(".");
+      const section = ch.key.slice(0, dot);
+      const key = ch.key.slice(dot + 1);
+      if (!(ch.key in (c.kv ?? {}))) notes.push({ code: sectionsOf(text).has(section) ? "config.new_key" : "config.new_section", params: { key: ch.key, section } });
+      text = setValue(text, section, key, ch.value.trim());
+    }
+    const active = b.snapshot.active?.config_real === action.config;
+    const steps: Plan["steps"] = [{ kind: "edit_file", path: action.config, md5: "demo", diff: lineDiff(c.text, text) }];
+    if (active && action.restart === false) notes.push({ code: "config.restart_later", params: {} });
+    else if (active) steps.push({ kind: "sudo", what: "restart", command: "systemctl restart basir-hil.service" });
+    const id = b.snapshot.report.identity;
+    return { id: `demo-${Date.now()}`, action, serial: id?.serial ?? null, hostname: id?.hostname ?? null, needs_sudo: steps.some((x) => x.kind === "sudo"), steps, notes };
+  }
 
   tailLog = async (boardKey: string, path: string): Promise<LogTail> => {
     const b = await this.board(boardKey);
@@ -486,6 +523,7 @@ export class BrowserBackend implements Backend {
   planAction = async (boardKey: string, action: Action): Promise<Plan> => {
     const b = await this.board(boardKey);
     await sleep(350);
+    if (action.kind === "set_config_values") return this.configPlan(boardKey, action);
     if (action.kind === "prepare_hil") {
       // the demo holds one plan per recording, made with a placeholder name
       const key = canonical({ ...action, name: "HIL_demo_name", base_config: null });
