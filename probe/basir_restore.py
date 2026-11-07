@@ -31,6 +31,37 @@ REPLACED = re.compile(r"^(Basir_HIL_.+|runtime_libs|libs|LoMa|gdal_dev|hil_bench
 LINE = re.compile(r"^(\S{10})\s+(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d(?::\d\d)?)\s+(.*)$")
 
 
+ESCAPES = {"\\": "\\", "n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "?": "?"}
+
+
+def unescape(s):
+    """A name as tar -tv prints it (GNU tar's `escape` quoting: \\\\, \\n, \\ooo for a byte, ...) back to the
+    real name; octal escapes are bytes (a UTF-8 name under the C locale), so the result is decoded as the OS does."""
+    if "\\" not in s:
+        return s
+    raw = os.fsencode(s)
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        c = raw[i:i + 1]
+        if c == b"\\" and i + 1 < len(raw):
+            n = raw[i + 1:i + 2].decode("latin-1")
+            if n in ESCAPES:
+                out += ESCAPES[n].encode("latin-1")
+                i += 2
+                continue
+            if n in "01234567":
+                j = i + 1
+                while j < len(raw) and j < i + 4 and raw[j:j + 1].decode("latin-1") in "01234567":
+                    j += 1
+                out.append(int(raw[i + 1:j], 8) & 0xFF)
+                i = j
+                continue
+        out += c
+        i += 1
+    return os.fsdecode(bytes(out))
+
+
 def excluded(name):
     return any(fnmatch.fnmatch(name, p) for p in EXCLUDES)
 
@@ -40,7 +71,7 @@ def entries(archive):
     p = subprocess.Popen(["tar", "-I", "zstd", "-tv", "--numeric-owner", "-f", archive], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = []
     for raw in p.stdout:
-        line = raw.decode("utf-8", "replace").rstrip("\n")
+        line = os.fsdecode(raw).rstrip("\n")
         m = LINE.match(line)
         if not m:
             continue
@@ -52,7 +83,9 @@ def entries(archive):
         elif kind == "h" and " link to " in rest:
             rest, link = rest.split(" link to ", 1)
         name = rest[2:] if rest.startswith("./") else rest
-        name = name.lstrip("/").rstrip("/")
+        name = unescape(name.lstrip("/").rstrip("/"))
+        if link is not None:
+            link = unescape(link)
         if name:
             out.append((kind, int(size), name, link))
     err = p.stderr.read().decode("utf-8", "replace")
