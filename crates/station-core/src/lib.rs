@@ -27,7 +27,9 @@ pub mod setup;
 pub mod snapshot;
 pub mod ssh;
 pub mod station;
+pub mod tilecheck;
 pub mod warnings;
+pub mod waypoints;
 
 pub use error::{Error, ErrorInfo, Result};
 

@@ -130,6 +130,8 @@ impl Station {
                 files: plan.entries.clone(),
                 est_bytes: plan.bytes,
                 fix_meta: false,
+                mode: maptransfer::Mode::Raw,
+                overwrite: false,
             };
             let mut p = maptransfer::run(spec, rx, &report).await;
             if p.state == "done" {

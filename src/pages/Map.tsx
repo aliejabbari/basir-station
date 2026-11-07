@@ -1,14 +1,14 @@
 import clsx from "clsx";
-import { ArrowLeftRight, CheckCircle2, FolderOpen, HardDrive, Loader2, Map as MapIcon, Mountain, RefreshCw, Send, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
+import { ArrowLeftRight, CheckCircle2, FileUp, FolderOpen, HardDrive, Loader2, Map as MapIcon, Mountain, RefreshCw, Send, ShieldCheck, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { CoverageMap, type DemBox } from "../components/CoverageMap";
 import { Badge, Button, Card, Dialog, EmptyState, Mono, PageHeader, Segmented, Td, Th } from "../components/ui";
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
-import { gsd, zoomsOf } from "../lib/maps";
+import { corridorRings, gsd, ringFor, tileMeters, zoomsOf } from "../lib/maps";
 import { useBoard, useStore } from "../lib/store";
-import type { Coverage, ErrorInfo, MapCopy, MapCopyProgress, MapFault, MapSide, RecordingView, Region, ZoomCompare } from "../lib/types";
+import type { Coverage, ErrorInfo, FileProblem, MapCopy, MapCopyProgress, MapFault, MapSide, RecordingView, Region, Verification, Waypoints, ZoomCompare } from "../lib/types";
 
 const RECENT_KEY = "basir.map.recent";
 
@@ -28,7 +28,7 @@ function remember(path: string) {
   }
 }
 
-type Scope = "all" | "route" | "box";
+type Scope = "all" | "route" | "file" | "box";
 
 export function MapPage() {
   const i18n = useI18n();
@@ -59,6 +59,11 @@ export function MapPage() {
   const [confirm, setConfirm] = useState(false);
   const [copy, setCopy] = useState<MapCopyProgress | null>(null);
   const [metaBusy, setMetaBusy] = useState(false);
+  const [wp, setWp] = useState<Waypoints | null>(null);
+  const [wpBusy, setWpBusy] = useState(false);
+  const [corridorKm, setCorridorKm] = useState(5);
+  const [verify, setVerify] = useState<Verification | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
 
   const scanMine = useCallback(
     async (fresh: boolean) => {
@@ -106,33 +111,56 @@ export function MapPage() {
     if (p) void openOther({ kind: "local", path: p });
   };
 
-  useEffect(
-    () =>
-      void api.onMapCopy((p) => {
+  useEffect(() => {
+    // one listener at a time: the page re-subscribes when the other side changes
+    let live = true;
+    let off: (() => void) | null = null;
+    void api
+      .onMapCopy((p) => {
         setCopy(p);
         if (p.state !== "running") {
+          if (p.verify) setVerify(p.verify);
           void scanMine(true);
           if (otherSide) void openOther(otherSide, true);
-          toast({ kind: p.state === "done" ? "success" : p.state === "cancelled" ? "info" : "error", title: t.maps.copyStates[p.state], body: p.error ?? p.meta ?? undefined });
+          const clean = p.state === "done" && (p.verify?.ok ?? true) && !p.mismatched && !p.rejected_target && !p.lost;
+          toast({
+            kind: clean ? "success" : p.state === "cancelled" ? "info" : p.state === "done" ? "warn" : "error",
+            title: t.maps.copyStates[p.state],
+            body: p.error ?? (p.verify ? (clean ? fill(t.maps.verifyOk, { n: f.int(p.verified ?? 0) }) : t.maps.verifyBad) : p.meta ?? undefined),
+          });
         }
-      }),
+      })
+      .then((u) => {
+        if (live) off = () => void u();
+        else void u();
+      });
+    return () => {
+      live = false;
+      off?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [scanMine, otherSide],
-  );
+  }, [scanMine, otherSide]);
 
   // the region an operation is about
   const region: Region | null = useMemo(() => {
     if (scope === "all") return { kind: "all" };
     if (scope === "box") return box ? { kind: "box", bbox: box } : null;
-    if (!route?.track?.length) return null;
-    const lat = route.track[0][0];
     const z = zoom ?? 18;
-    const ring = Math.max(1, Math.round((ringKm * 1000) / (256 * gsd(z, lat))));
-    return { kind: "route", points: route.track, ring };
-  }, [scope, box, route, ringKm, zoom]);
+    if (scope === "file") {
+      if (!wp?.points.length) return null;
+      const lat = wp.bbox ? (wp.bbox[1] + wp.bbox[3]) / 2 : wp.points[0][0];
+      return { kind: "route", points: wp.points, ring: ringFor(corridorKm, z, lat) };
+    }
+    if (!route?.track?.length) return null;
+    const lats = route.track.map((p) => p[0]);
+    return { kind: "route", points: route.track, ring: ringFor(ringKm, z, (Math.min(...lats) + Math.max(...lats)) / 2) };
+  }, [scope, box, route, ringKm, wp, corridorKm, zoom]);
+  const corridor = useMemo(() => (region?.kind === "route" ? corridorRings(region.points, region.ring, zoom ?? 18) : null), [region, zoom]);
 
   const source = toBoard ? otherSide : me;
   const target = toBoard ? me : otherSide;
+
+  useEffect(() => setVerify(null), [region, toBoard, otherSide, zoom]);
 
   useEffect(() => {
     setCmp(null);
@@ -185,6 +213,32 @@ export function MapPage() {
     }
   };
 
+  const pickRouteFile = async () => {
+    const path = await api.pickRouteFile(t.maps.importTitle);
+    if (!path) return;
+    setWpBusy(true);
+    try {
+      setWp(await api.readRouteFile(path));
+    } catch (e) {
+      const err = asError(e);
+      toast({ kind: "error", title: t.maps.routeFileFailed, body: t.maps.routeFileErrors[err.message as keyof typeof t.maps.routeFileErrors] ?? err.message });
+    } finally {
+      setWpBusy(false);
+    }
+  };
+
+  const checkTarget = async () => {
+    if (!source || !target || !region) return;
+    setVerifyBusy(true);
+    try {
+      setVerify(await api.mapVerify(source, target, region, zoom != null ? [zoom] : []));
+    } catch (e) {
+      toast({ kind: "error", title: t.maps.verifyFailed, body: asError(e).message });
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
   const fixMeta = async (side: MapSide) => {
     setMetaBusy(true);
     try {
@@ -202,6 +256,7 @@ export function MapPage() {
   const start = async () => {
     if (!source || !target || !region) return;
     setConfirm(false);
+    setVerify(null);
     try {
       await api.startMapCopy(source, target, region, zoom != null ? [zoom] : [], true);
     } catch (e) {
@@ -319,6 +374,7 @@ export function MapPage() {
                   options={[
                     { value: "all", label: t.maps.scope.all },
                     { value: "route", label: t.maps.scope.route },
+                    { value: "file", label: t.maps.scope.file },
                     { value: "box", label: t.maps.scope.box },
                   ]}
                 />
@@ -350,6 +406,17 @@ export function MapPage() {
                   )}
                   {route && <RouteVerdict c={route} />}
                 </div>
+              )}
+              {scope === "file" && (
+                <RouteFilePanel
+                  wp={wp}
+                  busy={wpBusy}
+                  onPick={() => void pickRouteFile()}
+                  km={corridorKm}
+                  onKm={setCorridorKm}
+                  ring={region?.kind === "route" ? region.ring : null}
+                  z={z}
+                />
               )}
               {scope === "box" && !box && <p className="mb-3 text-[12.5px] text-muted">{t.maps.drawBox}</p>}
               {scope === "box" && box && (
@@ -423,7 +490,11 @@ export function MapPage() {
               >
                 {toBoard ? t.maps.sendToBoard : t.maps.takeFromBoard}
               </Button>
+              <Button className="mt-2 w-full" size="sm" icon={<ShieldCheck className="size-4" />} busy={verifyBusy} disabled={running || !region} onClick={() => void checkTarget()}>
+                {t.maps.verifyNow}
+              </Button>
               {copy && <CopyProgress p={copy} />}
+              {verify && !running && <VerifyResult v={verify} p={copy && copy.verify === verify ? copy : null} />}
             </Card>
           )}
         </div>
@@ -436,7 +507,8 @@ export function MapPage() {
               b={other ? { zi: zi(other), imagery: api.imageryUrl(other.id, plat) } : null}
               basemap={api.basemapUrl(plat)}
               dems={dems}
-              route={scope === "route" ? route?.track ?? null : null}
+              route={scope === "route" ? route?.track ?? null : scope === "file" ? wp?.points ?? null : null}
+              corridor={scope === "route" || scope === "file" ? corridor : null}
               box={scope === "box" ? box : null}
               onBox={(b) => {
                 setBox(b);
@@ -452,7 +524,8 @@ export function MapPage() {
                 select: t.maps.select,
                 fit: t.maps.fit,
                 dem: "DEM",
-                route: t.maps.legend.route,
+                route: scope === "file" ? t.maps.legend.fileRoute : t.maps.legend.route,
+                corridor: t.maps.legend.corridor,
               }}
             />
           ) : (
@@ -484,6 +557,7 @@ export function MapPage() {
             {t.maps.to}: <bdi className="mono">{toBoard ? t.maps.thisBoard : otherName(otherSide)}</bdi>
           </p>
           <p className="text-muted">{t.maps.copyNote}</p>
+          <p className="text-muted">{t.maps.copySafeNote}</p>
         </div>
       </Dialog>
     </div>
@@ -538,7 +612,7 @@ function Verdict({ row, hasOther, toBoard, scope }: { row: ZoomCompare | null; h
     return (
       <div className={clsx("flex items-center gap-2 rounded-lg px-3 py-2 text-[13.5px] font-medium", good ? "bg-ok-soft text-ok" : "bg-warn-soft text-warn")}>
         {good ? <CheckCircle2 className="size-4" /> : <TriangleAlert className="size-4" />}
-        {fill(scope === "route" ? t.maps.routeHas : t.maps.boxHas, { pct: f.num(pct, 1), z: row.z })}
+        {fill(scope === "route" || scope === "file" ? t.maps.routeHas : t.maps.boxHas, { pct: f.num(pct, 1), z: row.z })}
       </div>
     );
   }
@@ -603,13 +677,133 @@ function Faults({ faults, who, onFix, busy }: { faults: MapFault[]; who: string;
   );
 }
 
+function RouteFilePanel({ wp, busy, onPick, km, onKm, ring, z }: { wp: Waypoints | null; busy: boolean; onPick: () => void; km: number; onKm: (km: number) => void; ring: number | null; z: number }) {
+  const { t, f, fill } = useI18n();
+  const lat = wp?.bbox ? (wp.bbox[1] + wp.bbox[3]) / 2 : 33;
+  const note = (n: string) => {
+    const [code, v] = n.split(":");
+    const s = t.maps.routeNotes[code as keyof typeof t.maps.routeNotes];
+    return s ? fill(s, { n: v ?? "", km: f.num(wp?.longest_leg_km ?? 0, 0) }) : n;
+  };
+  return (
+    <div className="mb-3 space-y-2">
+      <Button className="w-full" icon={<FileUp className="size-4" />} busy={busy} onClick={onPick}>
+        {t.maps.importRoute}
+      </Button>
+      {!wp && <p className="text-[12px] text-dim">{t.maps.importHint}</p>}
+      {wp && (
+        <div className="space-y-1 rounded-lg border border-line p-2 text-[12.5px]">
+          <div className="truncate font-medium">
+            <bdi className="mono">{wp.name}</bdi>
+          </div>
+          <div className="text-muted">{fill(t.maps.routeFile, { n: f.int(wp.points.length), km: f.num(wp.length_km, 1), format: t.maps.routeFormats[wp.format as keyof typeof t.maps.routeFormats] ?? wp.format })}</div>
+          {wp.skipped > 0 && <div className="text-dim">{fill(t.maps.routeSkipped, { n: f.int(wp.skipped) })}</div>}
+          {wp.notes.map((n) => (
+            <div key={n} className={clsx(n.startsWith("long_leg") ? "text-warn" : "text-dim")}>
+              {note(n)}
+            </div>
+          ))}
+        </div>
+      )}
+      <label className="flex items-center gap-2 text-[12.5px] text-muted">
+        {t.maps.corridor}
+        <input type="number" min={0.2} max={50} step={0.5} value={km} onChange={(e) => onKm(Math.max(0.2, Math.min(50, Number(e.target.value) || 5)))} className="h-7 w-20 rounded-md border border-line bg-raised px-2 text-[12.5px]" />
+        {t.maps.km}
+      </label>
+      {ring != null && <p className="text-[12px] text-dim">{fill(t.maps.corridorTiles, { ring: f.int(ring), z, m: f.int(ring * tileMeters(z, lat)) })}</p>}
+    </div>
+  );
+}
+
+/** A reason code from either end of a copy, in words. */
+function useReason() {
+  const { t, fill } = useI18n();
+  return (reason: string) => {
+    const i = reason.indexOf(":");
+    const [code, v] = i > 0 ? [reason.slice(0, i), reason.slice(i + 1)] : [reason, ""];
+    const s = t.maps.reasons[code as keyof typeof t.maps.reasons];
+    return s ? fill(s, { v }) : reason;
+  };
+}
+
+function VerifyResult({ v, p }: { v: Verification; p: MapCopyProgress | null }) {
+  const { t, f, fill } = useI18n();
+  const reason = useReason();
+  const transport = p ? (p.mismatched ?? 0) + (p.rejected_target ?? 0) + (p.lost ?? 0) : 0;
+  const good = v.ok && transport === 0;
+  const code = (x: MapFault) => {
+    const text = x.text && /^\d+$/.test(x.text) ? f.int(Number(x.text)) : x.text ?? "";
+    return fill(t.maps.verifyCodes[x.code as keyof typeof t.maps.verifyCodes] ?? x.code, { z: x.z ?? "", text });
+  };
+  const shown: FileProblem[] = p?.problems ?? [];
+  return (
+    <div className={clsx("mt-3 rounded-lg border p-2.5 text-[12.5px]", good ? "border-ok/40 bg-ok-soft" : "border-crit/40 bg-crit-soft")}>
+      <div className={clsx("flex items-start gap-2 font-medium", good ? "text-ok" : "text-crit")}>
+        {good ? <CheckCircle2 className="mt-0.5 size-4 shrink-0" /> : <XCircle className="mt-0.5 size-4 shrink-0" />}
+        <span>{good ? fill(p ? t.maps.verifyOk : t.maps.verifyOkNoCopy, { n: f.int(p ? p.verified ?? 0 : v.present) }) : t.maps.verifyBad}</span>
+      </div>
+      {!good && (
+        <ul className="mt-1.5 list-disc space-y-0.5 ps-5 text-crit">
+          {v.problems.map((x, i) => (
+            <li key={i}>{code(x)}</li>
+          ))}
+          {p && (p.mismatched ?? 0) > 0 && <li>{fill(t.maps.transport.mismatched, { n: f.int(p.mismatched ?? 0) })}</li>}
+          {p && (p.rejected_target ?? 0) > 0 && <li>{fill(t.maps.transport.rejected_target, { n: f.int(p.rejected_target ?? 0) })}</li>}
+          {p && (p.lost ?? 0) > 0 && <li>{fill(t.maps.transport.lost, { n: f.int(p.lost ?? 0) })}</li>}
+        </ul>
+      )}
+      {v.warnings.length > 0 && (
+        <ul className="mt-1.5 space-y-0.5 text-warn">
+          {v.warnings.map((x, i) => (
+            <li key={i} className="flex items-start gap-1.5">
+              <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+              {code(x)}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-1.5 text-muted">
+        {fill(t.maps.verifyFacts, { present: f.int(v.present), wanted: f.int(v.wanted), lo: v.meta_minzoom ?? "—", hi: v.meta_maxzoom ?? "—", ts: v.meta_tilesize ?? "—" })}
+        {v.basir_zoom && <> {fill(t.maps.verifyZoom, { lo: v.basir_zoom[0], hi: v.basir_zoom[1], d: v.basir_default ?? "—" })}</>}
+      </div>
+      {p && (
+        <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[12px] text-muted">
+          {(["sent", "verified", "kept", "rejected_source", "rejected_target", "mismatched", "lost"] as const).map((k) => (
+            <div key={k} className="flex justify-between gap-2">
+              <span>{t.maps.counts[k]}</span>
+              <span className={clsx("mono", k !== "sent" && k !== "verified" && k !== "kept" && (p[k] ?? 0) > 0 && "text-crit")}>{f.int(p[k] ?? 0)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {shown.length > 0 && (
+        <details className="mt-1.5">
+          <summary className="cursor-pointer text-muted">{fill(t.maps.problemFiles, { n: f.int(shown.length) })}</summary>
+          <div className="mt-1 max-h-40 space-y-0.5 overflow-auto text-[11.5px]">
+            {shown.map((x) => (
+              <div key={x.side + x.rel} className="flex justify-between gap-2">
+                <bdi className="mono truncate">{x.rel}</bdi>
+                <span className="shrink-0 text-dim">
+                  {t.maps.side[x.side]} · {reason(x.reason)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function CopyProgress({ p }: { p: MapCopyProgress }) {
   const { t, f, fill } = useI18n();
   const pct = p.bytes_total > 0 ? Math.min(100, (100 * p.bytes) / p.bytes_total) : 0;
   return (
     <div className="mt-3 rounded-lg border border-line p-2.5 text-[12px]">
       <div className="flex items-center justify-between gap-2">
-        <span className={clsx(p.state === "failed" ? "text-crit" : p.state === "done" ? "text-ok" : "text-fg")}>{t.maps.copyStates[p.state]}</span>
+        <span className={clsx(p.state === "failed" ? "text-crit" : p.state === "done" ? "text-ok" : "text-fg")}>
+          {p.state === "running" && p.phase && p.phase !== "copy" ? t.maps.phases[p.phase as keyof typeof t.maps.phases] ?? t.maps.copyStates[p.state] : t.maps.copyStates[p.state]}
+        </span>
         {p.state === "running" && (
           <button className="text-dim hover:text-fg" onClick={() => void api.cancelMapCopy(p.id)} title={t.common.cancel}>
             <X className="size-4" />
@@ -621,6 +815,8 @@ function CopyProgress({ p }: { p: MapCopyProgress }) {
       </div>
       <div className="mt-1 text-muted">
         {fill(t.maps.progress, { done: f.int(p.files_done), total: f.int(p.files_total), size: f.bytes(p.bytes) })}
+        {(p.verified ?? 0) > 0 && ` · ${fill(t.maps.progressVerified, { n: f.int(p.verified ?? 0) })}`}
+        {(p.rejected_source ?? 0) > 0 && ` · ${fill(t.maps.progressRefused, { n: f.int(p.rejected_source ?? 0) })}`}
         {p.rate_bps > 0 && ` · ${f.bytes(p.rate_bps)}/s`}
         {p.eta_s != null && ` · ${f.duration(p.eta_s)}`}
       </div>

@@ -11,8 +11,8 @@ use tokio::sync::watch;
 
 use super::{Link, Station};
 use crate::error::{Error, Result};
-use crate::maps::{self, Inventory, MapFault, Region, ZoomCompare};
-use crate::maptransfer::{self, Side, Spec, MAPS_SCRIPT};
+use crate::maps::{self, CfgZoom, Inventory, MapFault, Region, Verification, ZoomCompare};
+use crate::maptransfer::{self, Mode, Side, Spec, MAPS_SCRIPT};
 use crate::model::Coverage;
 use crate::ssh::shell_quote;
 
@@ -36,6 +36,7 @@ pub struct MapCopy {
     /// The zoom range the service config loads (boards only).
     pub min_zoom: Option<u32>,
     pub max_zoom: Option<u32>,
+    pub default_zoom: Option<u32>,
     pub inventory: Inventory,
     pub config_faults: Vec<MapFault>,
     pub scan_ms: u64,
@@ -85,6 +86,13 @@ fn demo_inventory() -> Inventory {
         ..Default::default()
     };
     Inventory { format: maps::FORMAT, meta_faults: maps::meta_faults(&index), derived_meta: maps::derive_meta(&index), index, dem: Vec::new() }
+}
+
+impl MapCopy {
+    /// The zoom keys of the board's active config (None for a folder: no config reads it).
+    pub fn cfg_zoom(&self) -> Option<CfgZoom> {
+        matches!(self.side, Some(MapSide::Board { .. })).then_some(CfgZoom { min_zoom: self.min_zoom, max_zoom: self.max_zoom, default_zoom: self.default_zoom })
+    }
 }
 
 impl Station {
@@ -137,8 +145,8 @@ impl Station {
         let active = crate::derive::active_build(&full);
         let kv = crate::warnings::active_config(&full, active.as_ref()).and_then(|c| c.kv.clone()).unwrap_or_default();
         let zoom = |k: &str| kv.get(k).and_then(|v| v.trim().parse::<u32>().ok());
-        let (min_zoom, max_zoom) = (zoom("map.min_zoom"), zoom("map.max_zoom"));
-        let mut c = MapCopy { id: key.to_string(), tiles_root: pre.tiles_root.clone(), dem_path: pre.dem_path.clone(), min_zoom, max_zoom, ..Default::default() };
+        let (min_zoom, max_zoom, default_zoom) = (zoom("map.min_zoom"), zoom("map.max_zoom"), zoom("map.default_zoom"));
+        let mut c = MapCopy { id: key.to_string(), tiles_root: pre.tiles_root.clone(), dem_path: pre.dem_path.clone(), min_zoom, max_zoom, default_zoom, ..Default::default() };
         c.dem_dir = pre.dem_path.as_deref().and_then(|p| p.rsplit_once('/')).map(|(d, _)| d.to_string());
         let Some(root) = pre.tiles_root.clone() else {
             c.error = Some("no_tiles_root".into());
@@ -248,27 +256,67 @@ impl Station {
         let me = self.clone();
         let task_id = id.clone();
         tracing::info!(id = %id, from = ?from, to = ?to, tiles = files.len(), dem = dem_files.len(), bytes = est, "map copy started");
+        let source_index = src.inventory.index.clone();
         tokio::spawn(async move {
             let events = me.events.clone();
-            let report = move |p: &maptransfer::Progress| events.map_copy(p);
+            // the page hears "finished" only once the target has been checked
+            let report = move |p: &maptransfer::Progress| {
+                if p.state == "running" {
+                    events.map_copy(p);
+                } else {
+                    let mut q = p.clone();
+                    q.state = "running".into();
+                    events.map_copy(&q);
+                }
+            };
             let mut last = None;
             if let Some((s, d)) = dem_pair {
-                let p = maptransfer::run(Spec { id: task_id.clone(), src: s, dst: d, files: dem_files, est_bytes: dem_bytes, fix_meta: false }, rx.clone(), &report).await;
-                if p.state != "done" {
+                let spec = Spec { id: task_id.clone(), src: s, dst: d, files: dem_files, est_bytes: dem_bytes, fix_meta: false, mode: Mode::Files, overwrite: true };
+                let p = maptransfer::run(spec, rx.clone(), &report).await;
+                if p.state != "done" || files.is_empty() {
                     last = Some(p);
                 }
             }
             if last.is_none() && !files.is_empty() {
-                let p = maptransfer::run(Spec { id: task_id.clone(), src: src_side, dst: dst_side, files, est_bytes: est, fix_meta: true }, rx, &report).await;
+                let spec = Spec { id: task_id.clone(), src: src_side, dst: dst_side, files, est_bytes: est, fix_meta: true, mode: Mode::Tiles, overwrite: false };
+                let mut p = maptransfer::run(spec, rx, &report).await;
+                p.phase = "verify".into();
+                report(&p);
+                let bad: std::collections::BTreeSet<String> = p.refused_source.iter().cloned().collect();
+                match me.map_copy(to.clone(), true).await {
+                    Ok(t) => p.verify = Some(maps::verify_target(&source_index, &t.inventory.index, &region, &zooms, t.cfg_zoom().as_ref(), &bad)),
+                    Err(e) => p.error = Some(p.error.take().map(|x| format!("{x}; ")).unwrap_or_default() + &format!("verify: {e}")),
+                }
                 last = Some(p);
             }
+            if last.as_ref().map(|p| p.verify.is_none()).unwrap_or(true) {
+                me.map_cache.lock().await.remove(&to);
+            }
             if let Some(p) = &last {
-                tracing::info!(id = %task_id, state = %p.state, files = p.files_done, bytes = p.bytes, error = ?p.error, "map copy finished");
+                tracing::info!(id = %task_id, state = %p.state, sent = p.sent, verified = p.verified, rejected_source = p.rejected_source, rejected_target = p.rejected_target,
+                    mismatched = p.mismatched, lost = p.lost, ok = ?p.verify.as_ref().map(|v| v.ok), error = ?p.error, "map copy finished");
+                me.events.map_copy(p);
             }
             me.map_copies.lock().await.remove(&task_id);
-            me.map_cache.lock().await.remove(&to);
         });
         Ok(id)
+    }
+
+    /// Check a side the way BASIR will read it (metadata.json, the board's config) and against the
+    /// tiles `source` holds in `region` at `zooms`. The side is scanned afresh (on a board only the
+    /// columns that changed are listed again).
+    pub async fn map_verify(&self, source: MapSide, target: MapSide, region: Region, zooms: Vec<u32>) -> Result<Verification> {
+        let s = self.map_copy(source, false).await?;
+        let t = self.map_copy(target, true).await?;
+        Ok(maps::verify_target(&s.inventory.index, &t.inventory.index, &region, &zooms, t.cfg_zoom().as_ref(), &Default::default()))
+    }
+
+    /// A route file on this computer (a mission plan, KML, GPX, CSV).
+    pub async fn read_route_file(&self, path: String) -> Result<crate::waypoints::Waypoints> {
+        tokio::task::spawn_blocking(move || crate::waypoints::read_file(std::path::Path::new(&path)))
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?
+            .map_err(Error::Other)
     }
 
     pub async fn cancel_map_copy(&self, id: &str) {

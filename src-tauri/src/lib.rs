@@ -289,6 +289,16 @@ async fn fix_map_meta(s: State<'_, AppState>, side: MapSide) -> Res<String> {
     s.station.fix_map_meta(side).await.map_err(Into::into)
 }
 
+#[tauri::command]
+async fn map_verify(s: State<'_, AppState>, source: MapSide, target: MapSide, region: Region, zooms: Vec<u32>) -> Res<station_core::maps::Verification> {
+    s.station.map_verify(source, target, region, zooms).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn read_route_file(s: State<'_, AppState>, path: String) -> Res<station_core::waypoints::Waypoints> {
+    s.station.read_route_file(path).await.map_err(Into::into)
+}
+
 // ───── setting up a board ─────
 
 #[tauri::command]
@@ -634,6 +644,8 @@ pub fn run() {
             map_route,
             start_map_copy,
             cancel_map_copy,
+            map_verify,
+            read_route_file,
             fix_map_meta,
             setup_checklist,
             software_plan,

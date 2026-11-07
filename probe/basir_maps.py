@@ -163,7 +163,36 @@ def _num(name):
     return name.isdigit() or (name[:1] == "-" and name[1:].isdigit())
 
 
-def scan(root, progress=None):
+def _scan_col(xp):
+    """One column folder: its y runs, bytes, extension counts and the oddly named tiles in it."""
+    ys, nbytes, exts, odd = [], 0, {}, []
+    try:
+        for e in os.scandir(xp):
+            fn = e.name
+            stem, dot, ext = fn.rpartition(".")
+            if not dot:
+                continue
+            ext = "." + ext.lower()
+            if ext not in TILE_EXT:
+                continue
+            try:
+                sz = e.stat().st_size
+            except OSError:
+                sz = 0
+            if not _num(stem):
+                # A tile whose name is not a number is not addressable by the loader, but it is
+                # still a file that has to be carried across; keep it by name so it is not dropped.
+                odd.append(fn)
+                continue
+            exts[ext] = exts.get(ext, 0) + 1
+            nbytes += sz
+            ys.append(int(stem))
+    except OSError:
+        pass
+    return [rl_from(ys), nbytes, exts, odd]
+
+
+def scan(root, progress=None, cache=None, new_cache=None):
     """
     Walk a tile tree and return its inventory.
 
@@ -176,6 +205,11 @@ def scan(root, progress=None):
     progress(done_dirs, total_dirs, zoom) is called as it goes, because on a
     cold cache this takes several seconds over 1,350 directories and a UI that
     freezes silently looks broken.
+
+    `cache` ({z: {x: [mtime_ns, runs, bytes, exts, odd]}}) lets a column whose folder mtime has not
+    changed be taken as it was: adding, removing or renaming a tile changes its folder's mtime, so
+    after a copy only the columns that received tiles are listed again. `new_cache` (a dict) is
+    filled with the columns as they are now.
     """
     idx = {"root": root, "ok": False, "error": "", "zooms": {}, "n": 0,
            "meta": None, "meta_error": "", "bytes": 0, "format": FORMAT}
@@ -190,71 +224,66 @@ def scan(root, progress=None):
         idx["error"] = str(e)
         return idx
 
+    cols_by_z = []
     total = 0
     for z in zdirs:
         try:
-            total += sum(1 for e in os.scandir(os.path.join(root, z)) if e.is_dir())
+            xs = sorted(((e.name, e) for e in os.scandir(os.path.join(root, z))
+                         if e.is_dir() and _num(e.name)), key=lambda t: int(t[0]))
         except OSError:
-            pass
+            xs = []
+        total += len(xs)
+        cols_by_z.append((z, xs))
     done = 0
+    rescanned = 0
 
-    for z in zdirs:
+    for z, xs in cols_by_z:
         zp = os.path.join(root, z)
         cols, colb, exts, odd = {}, {}, {}, []
         n = zbytes = 0
         x0 = y0 = None
         x1 = y1 = None
         over = False
-        try:
-            xs = sorted((e.name for e in os.scandir(zp) if e.is_dir() and _num(e.name)),
-                        key=int)
-        except OSError:
-            xs = []
-        for xn in xs:
-            xp = os.path.join(zp, xn)
-            ys, nbytes = [], 0
+        zc = (cache or {}).get(z, {})
+        nz = {}
+        for xn, ent in xs:
+            col = None
             try:
-                for e in os.scandir(xp):
-                    fn = e.name
-                    stem, dot, ext = fn.rpartition(".")
-                    if not dot:
-                        continue
-                    ext = "." + ext.lower()
-                    if ext not in TILE_EXT:
-                        continue
-                    try:
-                        sz = e.stat().st_size
-                    except OSError:
-                        sz = 0
-                    if not _num(stem):
-                        # A tile whose name is not a number is not addressable
-                        # by the loader, but it is still a file that has to be
-                        # carried across; keep it by name so it is not dropped.
-                        if len(odd) < ODD_CAP:
-                            odd.append("%s/%s" % (xn, fn))
-                        else:
-                            over = True
-                        continue
-                    exts[ext] = exts.get(ext, 0) + 1
-                    nbytes += sz
-                    ys.append(int(stem))
+                mt = ent.stat().st_mtime_ns if cache is not None or new_cache is not None else None
             except OSError:
-                pass
+                mt = None
+            c = zc.get(xn)
+            if mt is not None and c and c[0] == mt:
+                col = c[1:]
+            else:
+                col = _scan_col(os.path.join(zp, xn))
+                rescanned += 1
+            if mt is not None:
+                nz[xn] = [mt] + col
+            runs, nbytes, cexts, codd = col
+            for o in codd:
+                if len(odd) < ODD_CAP:
+                    odd.append("%s/%s" % (xn, o))
+                else:
+                    over = True
             done += 1
             if progress and (done & 127) == 0:
                 progress(done, total, int(z))
-            if not ys:
+            if not runs:
                 continue
-            runs = rl_from(ys)
+            for k, v in cexts.items():
+                exts[k] = exts.get(k, 0) + v
             cols[xn] = runs
             colb[xn] = nbytes
-            n += len(ys)
+            n += rl_len(runs)
             zbytes += nbytes
             xv = int(xn)
             x0 = xv if x0 is None else min(x0, xv)
             x1 = xv if x1 is None else max(x1, xv)
             y0 = runs[0][0] if y0 is None else min(y0, runs[0][0])
             y1 = runs[-1][1] if y1 is None else max(y1, runs[-1][1])
+        if new_cache is not None:
+            new_cache[z] = nz
 
         if not cols:
             continue
@@ -276,18 +305,28 @@ def scan(root, progress=None):
         idx["n"] += n
         idx["bytes"] += zbytes
 
+    read_meta(root, idx)
+    idx["ok"] = True
+    idx["free"] = disk(root)
+    idx["rescanned"] = rescanned
+    return idx
+
+
+def read_meta(root, idx):
+    """metadata.json as JSON and as text: BASIR does not parse JSON, it searches the text for
+    `"minzoom"` and reads the number after the colon, so the station checks the text too."""
     mp = os.path.join(root, "metadata.json")
+    idx["meta"], idx["meta_error"], idx["meta_raw"] = None, "", None
     try:
-        with open(mp, encoding="utf-8") as fh:
-            idx["meta"] = json.load(fh)
+        with open(mp, "rb") as fh:
+            raw = fh.read(1 << 20)
+        text = raw.decode("utf-8")
+        idx["meta_raw"] = text[:65536]
+        idx["meta"] = json.loads(text)
     except FileNotFoundError:
         idx["meta_error"] = "metadata.json is missing"
     except Exception as e:
         idx["meta_error"] = "metadata.json is unreadable: %s" % str(e)[:80]
-
-    idx["ok"] = True
-    idx["free"] = disk(root)
-    return idx
 
 
 def _collect_odd(zp, cols, main_ext, already=0):
@@ -607,7 +646,8 @@ def derive_meta(idx, base=None):
     meta.setdefault("name", "merged-map")
     meta.setdefault("format", idx["zooms"][str(zs[0])].get("ext", ".png").lstrip("."))
     meta.setdefault("profile", "mercator")
-    meta.setdefault("tilesize", "256")
+    # an integer: BASIR reads the number after `"tilesize":`, and a quoted "256" reads as none
+    meta["tilesize"] = 256
     meta.setdefault("scheme", "xyz")
     meta.setdefault("type", "overlay")
     meta["minzoom"] = zs[0]
@@ -873,7 +913,7 @@ def _fix_meta(root):
     to a range three quarters of which is not there. Deriving the file on the
     unit, from the unit, is the only version that cannot be wrong.
     """
-    idx = scan(root)
+    idx = cached_scan(root)       # after a copy only the columns it wrote to are listed again
     if not idx["ok"]:
         print("map_index: %s" % idx["error"])
         return 1
@@ -885,7 +925,9 @@ def _fix_meta(root):
         except OSError:
             pass
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False)
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(path + ".tmp", path)
     print("metadata.json: minzoom=%s maxzoom=%s  (%s tiles on disk: z%s)"
           % (meta["minzoom"], meta["maxzoom"], idx["n"],
@@ -920,49 +962,30 @@ def _station_dem(d):
     return d
 
 
-def tree_signature(root):
-    """Every column folder with its mtime: adding or removing a tile changes its folder's mtime, so an
-    unchanged signature means an unchanged tree. Costs one stat per column (~1 s for 3,700)."""
-    import hashlib
-    h = hashlib.md5()
-    try:
-        for z in sorted(e.name for e in os.scandir(root) if e.is_dir() and _num(e.name)):
-            zp = os.path.join(root, z)
-            for e in sorted(os.scandir(zp), key=lambda e: e.name):
-                if e.is_dir():
-                    h.update(("%s/%s:%d\n" % (z, e.name, e.stat().st_mtime_ns)).encode())
-        mp = os.path.join(root, "metadata.json")
-        if os.path.exists(mp):
-            h.update(("meta:%d" % os.stat(mp).st_mtime_ns).encode())
-    except OSError:
-        return None
-    return h.hexdigest()
-
-
 def cached_scan(root):
-    """scan(), remembered on the board: a 7.8-million-tile tree takes minutes to stat, and it only
-    changes when tiles are added. The cache is used only when the column signature is identical."""
+    """scan(), remembered on the board column by column: a 7.8-million-tile tree takes minutes to
+    stat, and a copy changes only the columns it wrote to. A column is listed again only when its
+    folder's mtime changed (which adding, removing or renaming a tile does); metadata.json and the
+    free space are always read fresh."""
     import hashlib
-    sig = tree_signature(root)
     cdir = os.path.expanduser("~/.cache/basir_station")
-    cfile = os.path.join(cdir, "map_index_%s.json" % hashlib.md5(root.encode()).hexdigest()[:12])
-    if sig:
-        try:
-            with open(cfile) as fh:
-                c = json.load(fh)
-            if c.get("sig") == sig and c.get("format") == FORMAT:
-                idx = c["index"]
-                idx["free"] = disk(root)
-                idx["cached"] = True
-                return idx
-        except (OSError, ValueError, KeyError):
-            pass
-    idx = scan(root)
-    if sig and idx.get("ok"):
+    cfile = os.path.join(cdir, "map_cols_%s.json" % hashlib.md5(root.encode()).hexdigest()[:12])
+    cache = {}
+    try:
+        with open(cfile) as fh:
+            c = json.load(fh)
+        if c.get("format") == FORMAT and c.get("root") == root:
+            cache = c.get("cols") or {}
+    except (OSError, ValueError, KeyError, AttributeError):
+        cache = {}
+    new = {}
+    idx = scan(root, cache=cache, new_cache=new)
+    idx["cached"] = bool(cache) and idx.get("rescanned", 0) == 0
+    if idx.get("ok") and new != cache:
         try:
             os.makedirs(cdir, exist_ok=True)
             with open(cfile + ".tmp", "w") as fh:
-                json.dump({"sig": sig, "format": FORMAT, "index": idx}, fh, separators=(",", ":"))
+                json.dump({"format": FORMAT, "root": root, "cols": new}, fh, separators=(",", ":"))
             os.replace(cfile + ".tmp", cfile)
         except OSError:
             pass
