@@ -61,5 +61,35 @@ class Verify(unittest.TestCase):
         self.assertEqual(r["first_missing"], ["home/vns/d/فارسی نام.txt"])
 
 
+@unittest.skipUnless(shutil.which("zstd"), "zstd")
+class Parents(unittest.TestCase):
+    """An archive of ~/Desktop/moj/<build> without entries for ~/Desktop and ~/Desktop/moj (as the board
+    copies are made): those folders are reported until they exist as the user's."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        b = os.path.join(self.tmp, "src", "home", "vns", "Desktop", "moj", "Basir_HIL_x")
+        os.makedirs(b)
+        with open(os.path.join(b, "f"), "w") as f:
+            f.write("x")
+        self.archive = os.path.join(self.tmp, "a.tar.zst")
+        subprocess.check_call(["tar", "-I", "zstd", "-cf", self.archive, "-C", os.path.join(self.tmp, "src"),
+                               "--no-recursion", "home/vns/Desktop/moj/Basir_HIL_x", "home/vns/Desktop/moj/Basir_HIL_x/f"])
+        self.root = os.path.join(self.tmp, "root")
+        os.makedirs(self.root)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_missing_parents_listed_then_none(self):
+        r = br.parents(self.archive, self.root, "vns")
+        self.assertEqual(r["dirs"], ["home/vns", "home/vns/Desktop", "home/vns/Desktop/moj"])
+        for d in r["dirs"]:
+            os.makedirs(os.path.join(self.root, d), exist_ok=True)
+        self.assertEqual(br.parents(self.archive, self.root, "vns")["dirs"], [])
+
+    def test_other_users_home_ignored(self):
+        self.assertEqual(br.parents(self.archive, self.root, "someone")["dirs"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

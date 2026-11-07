@@ -165,6 +165,39 @@ def aside(archive, root, stamp):
     return {"ok": True, "moved": moved, "copied": copied}
 
 
+def parents(archive, root, user):
+    """Folders inside home/<user> that hold archive entries but are not entries themselves: tar would create
+    the missing ones as root (a fresh board has no ~/Desktop), and the user could then not rename or write
+    in them. The Station creates them, or hands them back, as the user before extracting."""
+    home = "home/" + user
+    names = set()
+    dirs = set()
+    for _kind, _size, name, _link in entries(archive):
+        names.add(name)
+        if not name.startswith(home + "/"):
+            continue
+        d = os.path.dirname(name)
+        while d.startswith(home + "/") or d == home:
+            dirs.add(d)
+            if d == home:
+                break
+            d = os.path.dirname(d)
+    want = sorted((d for d in dirs if d not in names), key=lambda d: (d.count("/"), d))
+    out = []
+    for d in want:
+        p = os.path.join(root, d)
+        try:
+            st = os.lstat(p)
+            if not os.path.isdir(p) or os.path.islink(p):
+                continue
+            uid = st.st_uid
+        except OSError:
+            uid = None
+        if uid is None or uid != os.getuid():
+            out.append(d)
+    return {"ok": True, "dirs": out}
+
+
 def verify(archive, root):
     checked = 0
     missing = []
@@ -197,10 +230,12 @@ def main(argv):
         r = summary(argv[1])
     elif len(argv) >= 4 and argv[0] == "aside":
         r = aside(argv[1], argv[2], argv[3])
+    elif len(argv) >= 4 and argv[0] == "parents":
+        r = parents(argv[1], argv[2], argv[3])
     elif len(argv) >= 3 and argv[0] == "verify":
         r = verify(argv[1], argv[2])
     else:
-        r = {"ok": False, "error": "usage: list ARCHIVE | aside ARCHIVE ROOT STAMP | verify ARCHIVE ROOT"}
+        r = {"ok": False, "error": "usage: list ARCHIVE | parents ARCHIVE ROOT USER | aside ARCHIVE ROOT STAMP | verify ARCHIVE ROOT"}
     sys.stdout.write(json.dumps(r))
     return 0 if r.get("ok") else 1
 

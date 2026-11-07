@@ -427,7 +427,26 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     set_phase(p, "extract", total);
     report(p);
     let stamp = &spec.stamp;
-    let aside = script(session, &format!("aside {rq} {root_q} {}", shell_quote(stamp)), Duration::from_secs(1800)).await?;
+    // the folders above the archive's entries in the user's home are the user's (tar would make missing ones root's)
+    if !spec.user.is_empty() && spec.user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        let par = script(session, &format!("parents {rq} {root_q} {}", shell_quote(&spec.user)), Duration::from_secs(1800)).await?;
+        if par["ok"].as_bool() != Some(true) {
+            return Err(Error::Other(format!("parents: {}", par["error"].as_str().unwrap_or("failed"))));
+        }
+        let dirs: Vec<String> = par["dirs"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        if !dirs.is_empty() {
+            let mut cmd = String::from("set -e; ");
+            for d in &dirs {
+                let f = shell_quote(&format!("{root}/{d}"));
+                cmd.push_str(&format!("mkdir -p {f}; "));
+                if matches!(spec.root_access, Root::Sudo(_)) {
+                    cmd.push_str(&format!("chown {}: {f}; ", spec.user));
+                }
+            }
+            as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
+        }
+    }
+    let aside =script(session, &format!("aside {rq} {root_q} {}", shell_quote(stamp)), Duration::from_secs(1800)).await?;
     if aside["ok"].as_bool() != Some(true) {
         return Err(Error::Other(format!("aside: {}", aside["error"].as_str().unwrap_or("failed"))));
     }
