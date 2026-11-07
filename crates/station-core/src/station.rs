@@ -39,6 +39,7 @@ const FLEET_PASSWORDS: &str = "fleet-passwords";
 mod camera_ops;
 mod maps_ops;
 mod software_ops;
+mod wizard_ops;
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
 pub use maps_ops::{MapCopy, MapSide};
@@ -51,6 +52,8 @@ pub trait Events: Send + Sync + 'static {
     fn live(&self, board_key: &str, view: &LiveView);
     fn download(&self, progress: &download::Progress);
     fn map_copy(&self, _progress: &crate::maptransfer::Progress) {}
+    /// A root script on this computer (kit preparation, flash) moved on.
+    fn root_job(&self, _progress: &crate::rootjob::JobProgress) {}
 }
 
 /// The OS keyring (or a test double). Passwords never touch the station's files.
@@ -204,6 +207,10 @@ pub struct Station {
     /// The config the settings form last read, per board and path: re-checking pending changes reuses it
     /// instead of reading the board again on every keystroke.
     settings_read: Mutex<HashMap<(String, String), ConfigSummary>>,
+    /// The new-board wizard's records (`wizards.json`).
+    wizards: Mutex<crate::wizard::Store>,
+    /// Root scripts on this computer, by id: the last progress of each.
+    root_jobs: Mutex<HashMap<String, crate::rootjob::JobProgress>>,
     events: Arc<dyn Events>,
     secrets: Arc<dyn Secrets>,
     ssh_options: ssh::Options,
@@ -249,6 +256,7 @@ impl Station {
     pub fn new(data_dir: impl Into<PathBuf>, events: Arc<dyn Events>, secrets: Arc<dyn Secrets>) -> Arc<Station> {
         let data_dir = data_dir.into();
         let fleet = fleet::Store::load(data_dir.join("boards.json"));
+        let wizards = crate::wizard::Store::load(data_dir.join("wizards.json"));
         Arc::new(Station {
             data_dir,
             downloads: Mutex::new(HashMap::new()),
@@ -261,6 +269,8 @@ impl Station {
             map_copies: Mutex::new(HashMap::new()),
             local_tiles: Mutex::new(HashMap::new()),
             settings_read: Mutex::new(HashMap::new()),
+            wizards: Mutex::new(wizards),
+            root_jobs: Mutex::new(HashMap::new()),
             events,
             secrets,
             ssh_options: ssh::Options::default(),
@@ -855,6 +865,9 @@ impl Station {
 
     /// Work out what `action` would change on the board, without changing anything.
     pub async fn plan_action(&self, key: &str, action: Action) -> Result<Plan> {
+        if let Action::InstallCameraDriver { carrier } = &action {
+            return self.plan_camera_driver(key, carrier).await;
+        }
         let b = self.board(key).await?;
         let full = b.data.lock().await.full.clone().ok_or_else(|| Error::NotConnected(key.into()))?;
         if matches!(&*b.link.lock().await, Link::Demo(_)) {

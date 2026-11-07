@@ -1,0 +1,8 @@
+Kernel driver (driver/): GPL-2.0 (required for Linux kernel modules).
+Device-tree sources (device-tree/) and documentation (docs/, test/, README): MIT.
+
+MIT License (for non-kernel parts)
+Copyright (c) 2026 <YOUR_NAME>
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction...
+[insert full MIT text]

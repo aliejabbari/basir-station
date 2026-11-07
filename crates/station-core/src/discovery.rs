@@ -159,3 +159,89 @@ mod tests {
         assert!(f.likely_board);
     }
 }
+
+// ─────────────────────────── one address ───────────────────────────
+
+/// Is anything at this address? For choosing a new board's static IP before it is flashed.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AddrCheck {
+    pub ip: Ipv4Addr,
+    /// Something answered: a port accepted, or refused (a refusal is a host saying no).
+    pub in_use: bool,
+    pub open_ports: Vec<u16>,
+    pub ssh_banner: Option<String>,
+    /// This computer has an address in the same subnet (otherwise it cannot reach the board later).
+    pub reachable_subnet: bool,
+    /// The address is this computer's own.
+    pub is_self: bool,
+}
+
+/// Ports tried: SSH first, then what other LAN devices usually listen on.
+pub const CHECK_PORTS: [u16; 5] = [22, 80, 443, 7710, 8080];
+
+/// Try a few TCP ports on `ip`. A connect or an active refusal means a host is there; timeouts and
+/// "no route" on every port mean the address is very likely free.
+pub async fn check_addr(ip: Ipv4Addr, prefix: u8, timeout: Duration) -> AddrCheck {
+    let nets = local_networks();
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    let reachable_subnet = nets.iter().any(|n| u32::from(n.addr) & mask == u32::from(ip) & mask);
+    let is_self = nets.iter().any(|n| n.addr == ip);
+    let mut open = Vec::new();
+    let mut refused = false;
+    let mut banner = None;
+    let tries = futures::future::join_all(CHECK_PORTS.iter().map(|&port| async move {
+        let r = tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::from((ip, port)))).await;
+        (port, r)
+    }))
+    .await;
+    for (port, r) in tries {
+        match r {
+            Ok(Ok(mut s)) => {
+                open.push(port);
+                if port == 22 {
+                    let mut buf = [0u8; 256];
+                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(800), s.read(&mut buf)).await {
+                        let t = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").trim().to_string();
+                        if t.starts_with("SSH-") {
+                            banner = Some(t);
+                        }
+                    }
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => refused = true,
+            _ => {}
+        }
+    }
+    AddrCheck { ip, in_use: is_self || refused || !open.is_empty(), open_ports: open, ssh_banner: banner, reachable_subnet, is_self }
+}
+
+/// The SSH port answers with an SSH banner (a freshly flashed board is up).
+pub async fn ssh_ready(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<String> {
+    let mut s = tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::from((ip, port)))).await.ok()?.ok()?;
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(timeout, s.read(&mut buf)).await.ok()?.ok()?;
+    let t = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").trim().to_string();
+    t.starts_with("SSH-").then_some(t)
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_listening_and_a_refusing_host_are_in_use() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.write_all(b"SSH-2.0-OpenSSH_8.9p1 test\r\n").await;
+            }
+        });
+        assert_eq!(ssh_ready(Ipv4Addr::LOCALHOST, port, Duration::from_secs(2)).await.as_deref(), Some("SSH-2.0-OpenSSH_8.9p1 test"));
+        // loopback refuses the closed ports: someone is there
+        let c = check_addr(Ipv4Addr::LOCALHOST, 8, Duration::from_millis(500)).await;
+        assert!(c.in_use);
+        assert!(!c.reachable_subnet || c.ip.is_loopback());
+    }
+}

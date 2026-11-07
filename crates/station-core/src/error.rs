@@ -45,6 +45,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    /// An error with its own stable code (`flash.no_pkexec`, `plan.invalid`, ...).
+    #[error("{1}")]
+    Coded(&'static str, String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -86,6 +89,7 @@ impl Error {
             Error::NeedSudo => "sudo.needed",
             Error::Io(_) => "io",
             Error::Other(_) => "other",
+            Error::Coded(c, _) => c,
         }
     }
 

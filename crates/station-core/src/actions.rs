@@ -69,6 +69,8 @@ pub enum Action {
     SetMode { mode: String },
     /// free the 40-pin UART (ttyTHS1) for MOHAJER: no console on it, the user in dialout
     PrepareUart,
+    /// install the IMX296 camera driver (module + the carrier's overlay, `camera_driver`) and reboot
+    InstallCameraDriver { carrier: String },
 }
 
 /// A lens calibration from the camera page (`calib_result.json`'s chosen solution).
@@ -212,6 +214,27 @@ pub enum Step {
     SwitchLink { link: String, from: String, to: String, history: String },
     /// `what` is a code the UI translates; `command` is shown as it will run.
     Sudo { what: &'static str, command: String },
+    /// A file from the station (a driver, an overlay) put in place as root with `mode`; a file it
+    /// replaces is kept as `<path>.basir-<time>`. The bytes go to a private temp file first and their
+    /// md5 is checked there before anything is replaced.
+    InstallFile {
+        path: String,
+        md5: String,
+        size: u64,
+        mode: String,
+        what: &'static str,
+        #[serde(skip)]
+        content: Vec<u8>,
+    },
+    /// A root-owned text file (extlinux.conf) edited as root: refused if it changed since it was
+    /// read (md5), kept as `<path>.basir-<time>`, rewritten in place (owner and mode stay).
+    SudoEditFile {
+        path: String,
+        md5: String,
+        diff: Vec<DiffLine>,
+        #[serde(skip)]
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +260,10 @@ pub struct Plan {
     pub needs_sudo: bool,
     pub steps: Vec<Step>,
     pub notes: Vec<Note>,
+    /// The login user's home on the board: the audit log goes there when no step names a
+    /// `Basir_HIL` folder (a new board has none yet).
+    #[serde(skip)]
+    pub home: Option<String>,
 }
 
 /// A file the plan read, as the probe's `--file` returned it.
@@ -631,6 +658,7 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
         needs_sudo: false,
         steps: vec![],
         notes: vec![],
+        home: id.and_then(|i| i.home.clone()),
     };
     match action {
         Action::Service { unit, op } => {
@@ -812,6 +840,8 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             p.notes.push(note("uart.port", json!({"port": port})));
             p.steps.push(Step::Sudo { what: "uart", command: format!("systemctl disable --now {} 2>/dev/null; usermod -aG dialout {user}", units.join(" ")) });
         }
+        // planned from the board's boot set-up (`camera_driver::plan`), which the station reads first
+        Action::InstallCameraDriver { .. } => return Err(Error::Other("the camera driver plan needs the board's boot facts".into())),
     }
     p.needs_sudo = p.steps.iter().any(|s| matches!(s, Step::Sudo { .. }));
     Ok(p)
@@ -890,7 +920,7 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
     let mut i = 0;
     let steps = &plan.steps;
     while i <= steps.len() {
-        let flush = i == steps.len() || matches!(steps[i], Step::Sudo { .. });
+        let flush = i == steps.len() || matches!(steps[i], Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. });
         if flush && !batch.is_empty() {
             let n = batch.len();
             match file_ops(session, std::mem::take(&mut batch), &stamp, opts).await {
@@ -929,6 +959,19 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
             Step::MakeDataset { run, .. } => batch.push(json!({"op": "make_dataset", "run": run})),
             Step::SwitchLink { link, to, history, .. } => {
                 batch.push(json!({"op": "switch_symlink", "link": link, "target": to, "history": history}))
+            }
+            Step::InstallFile { path, md5, mode, content, .. } => {
+                let r = sudo_put(session, path, content, md5, Some(mode), None, &stamp, sudo_password, opts).await;
+                if !step_result(&mut out, path, r) {
+                    break;
+                }
+            }
+            Step::SudoEditFile { path, md5, content, .. } => {
+                let want = format!("{:x}", md5::compute(content.as_bytes()));
+                let r = sudo_put(session, path, content.as_bytes(), &want, None, Some(md5), &stamp, sudo_password, opts).await;
+                if !step_result(&mut out, path, r) {
+                    break;
+                }
             }
             Step::Sudo { command, .. } => {
                 let cmd = command.replace("{STATION_UNIX}", &format!("{}", station_unix.round() as i64));
@@ -971,13 +1014,85 @@ fn audit_home(plan: &Plan) -> Option<String> {
             Step::CopyFile { dst, .. } => dst,
             Step::CreateFile { path, .. } => path,
             Step::SwitchLink { link, .. } => link,
-            Step::MakeDataset { .. } | Step::Sudo { .. } => continue,
+            Step::MakeDataset { .. } | Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. } => continue,
         };
         if let Some(pos) = p.find("/Basir_HIL") {
             return Some(format!("{}/basir_station_audit.log", &p[..pos]));
         }
     }
-    None
+    // a board with no BASIR yet: the login user's home
+    plan.home.as_deref().filter(|h| h.starts_with('/') && !h.contains("..")).map(|h| format!("{}/basir_station_audit.log", h.trim_end_matches('/')))
+}
+
+/// Record one root file step; false stops the run.
+fn step_result(out: &mut Outcome, path: &str, r: Result<String>) -> bool {
+    match r {
+        Ok(s) => {
+            out.results.push(StepResult { ok: true, detail: json!({"path": path, "output": s.trim()}), error: None });
+            true
+        }
+        Err(e) => {
+            out.results.push(StepResult { ok: false, detail: json!({"path": path}), error: Some(e.to_string()) });
+            out.ok = false;
+            out.error = Some(if matches!(e, Error::SudoRejected) { "sudo.rejected".into() } else { e.to_string() });
+            false
+        }
+    }
+}
+
+/// Put `content` at `path` as root. The bytes go to a private temp file as the login user first
+/// (so a sudo that asks no password can never swallow them), their md5 is checked there, then one
+/// sudo command checks the file it replaces (`expect_md5`), keeps it as `<path>.basir-<stamp>` and
+/// writes the new one: `install -m mode` for a station file, in place (owner, mode kept) for an edit.
+#[allow(clippy::too_many_arguments)]
+async fn sudo_put(
+    session: &Session,
+    path: &str,
+    content: &[u8],
+    md5: &str,
+    mode: Option<&str>,
+    expect_md5: Option<&str>,
+    stamp: &str,
+    password: Option<&str>,
+    opts: &RunOptions,
+) -> Result<String> {
+    let path = safe_path(path)?;
+    if let Some(m) = mode {
+        if !(m.len() == 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
+            return Err(Error::Other(format!("unusual mode {m}")));
+        }
+    }
+    if !md5.bytes().all(|b| b.is_ascii_hexdigit()) || expect_md5.is_some_and(|e| !e.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(Error::Other("not an md5".into()));
+    }
+    let up = session.exec("umask 077; t=$(mktemp \"${TMPDIR:-/tmp}/.basir-put.XXXXXX\") && cat > \"$t\" && echo \"$t\"", Some(content), std::time::Duration::from_secs(60)).await?;
+    let tmp = up.stdout_text().trim().to_string();
+    if !up.ok() || tmp.is_empty() {
+        return Err(Error::Other(format!("upload of {path}: {}", up.stderr_text().trim())));
+    }
+    let tmp = safe_path(&tmp)?.to_string();
+    let dst = match &opts.root {
+        Some(r) => format!("{}{path}", r.trim_end_matches('/')),
+        None => path.to_string(),
+    };
+    let q = shell_quote;
+    let mut script = format!("set -e; t={}; d={}; trap 'rm -f \"$t\"' EXIT; ", q(&tmp), q(&dst));
+    script.push_str(&format!("[ \"$(md5sum < \"$t\" | cut -d' ' -f1)\" = {md5} ] || {{ echo 'the file arrived damaged' >&2; exit 3; }}; "));
+    if let Some(e) = expect_md5.filter(|e| !e.is_empty()) {
+        script.push_str(&format!("[ \"$(md5sum < \"$d\" | cut -d' ' -f1)\" = {e} ] || {{ echo \"$d changed since it was read\" >&2; exit 4; }}; "));
+    }
+    script.push_str(&format!("if [ -e \"$d\" ]; then cp -a \"$d\" \"$d.basir-{stamp}\"; fi; mkdir -p \"$(dirname \"$d\")\"; "));
+    match mode {
+        Some(m) => script.push_str(&format!("install -m {m} \"$t\" \"$d\"; ")),
+        None => script.push_str("cat \"$t\" > \"$d\"; "),
+    }
+    script.push_str("sync; echo written");
+    if opts.dry_sudo {
+        // tests: run it as this user under the test root
+        let out = session.exec(&format!("sh -c {}", q(&script)), None, std::time::Duration::from_secs(60)).await?;
+        return if out.ok() { Ok(out.stdout_text()) } else { Err(Error::Other(out.stderr_text().trim().to_string())) };
+    }
+    sudo(session, &script, password, opts).await
 }
 
 fn chrono_stamp(unix: f64) -> String {

@@ -795,3 +795,166 @@ async fn copy_speed() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// BASIR from a full software copy on this computer onto a "board" (a folder here): md5 here,
+/// upload resumed from a cut-off `.part`, the board's md5, the listing, what it replaces kept,
+/// extraction without the old root agent, every file checked at its size, the `Basir_HIL` link;
+/// then a second run finds the archive already there and does not send it again.
+#[tokio::test]
+async fn software_copy_from_a_local_archive() {
+    use station_core::restore::{self, Root, Spec};
+    use tokio::sync::watch;
+
+    let port = start_server().await;
+    let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+    let base = std::env::temp_dir().join(format!("restore_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // the tree a full copy is made from, as on vns
+    let src = base.join("src");
+    let moj = src.join("home/vns/Desktop/moj");
+    let put = |p: &std::path::Path, b: &[u8]| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    };
+    put(&moj.join("Basir_HIL_06314e5/run_basir_hil.sh"), b"#!/bin/bash\nexec ./build/basir \"$CONFIG\" --no-viz\n");
+    put(&moj.join("Basir_HIL_06314e5/build/basir"), &vec![7u8; 300_000]);
+    put(&moj.join("Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg"), b"[map]\nlens_cx = 713.6\n");
+    put(&moj.join("runtime_libs/libnvinfer.so.10"), &vec![1u8; 200_000]);
+    put(&moj.join("switch_basir.sh"), b"#!/bin/bash\n");
+    put(&moj.join("data/map/classical/old.bmos"), b"bmos");
+    put(&src.join("etc/systemd/system/basir-hil.service"), b"[Service]\nExecStart=/home/vns/Desktop/moj/Basir_HIL/run_basir_hil.sh\n");
+    put(&src.join("etc/systemd/system/basir-bridge.service"), b"[Service]\n");
+    put(&src.join("etc/systemd/system/basir-agent.service"), b"[Service]\nUser=root\n");
+    put(&src.join("opt/basir-agent/agent.py"), b"print('root')\n");
+    std::fs::create_dir_all(src.join("etc/systemd/system/multi-user.target.wants")).unwrap();
+    std::os::unix::fs::symlink("../basir-agent.service", src.join("etc/systemd/system/multi-user.target.wants/basir-agent.service")).unwrap();
+    std::os::unix::fs::symlink("Basir_HIL_06314e5", moj.join("Basir_HIL")).unwrap();
+    let local = base.join("artifacts");
+    std::fs::create_dir_all(&local).unwrap();
+    let archive = local.join("basir_full_06314e5_20261017.tar.zst");
+    let st = std::process::Command::new("tar").arg("-I").arg("zstd").arg("-cf").arg(&archive).arg("-C").arg(&src).arg("home").arg("etc").arg("opt").status().unwrap();
+    assert!(st.success());
+    let md5 = format!("{:x}", md5::compute(std::fs::read(&archive).unwrap()));
+    std::fs::write(local.join("README.md"), format!("`basir_full_06314e5_20261017.tar.zst` is small, md5 `{md5}`.\n")).unwrap();
+    let a = restore::describe(&archive).unwrap();
+    assert_eq!(a.expected_md5.as_deref(), Some(md5.as_str()));
+
+    // the board: an older build of the same name and an interrupted upload
+    let board = base.join("board");
+    let bmoj = board.join("home/vns/Desktop/moj");
+    put(&bmoj.join("Basir_HIL_06314e5/old.txt"), b"old build");
+    put(&bmoj.join("data/map/DEM/esfahan.tif"), b"dem stays");
+    let incoming = board.join("home/vns/basir_incoming");
+    let remote = incoming.join(&a.name);
+    let bytes = std::fs::read(&archive).unwrap();
+    put(&std::path::PathBuf::from(format!("{}.part", remote.display())), &bytes[..bytes.len() / 3]);
+
+    let spec = |id: &str| Spec {
+        id: id.into(),
+        archive: a.clone(),
+        remote_path: remote.display().to_string(),
+        root: board.display().to_string(),
+        user: "vns".into(),
+        root_access: Root::AsUser,
+        enable_units: false,
+        delete_archive: false,
+        stamp: "1700000000".into(),
+    };
+    let phases = std::sync::Mutex::new(Vec::<String>::new());
+    let (_tx, rx) = watch::channel(false);
+    let report = |p: &station_core::maptransfer::Progress| {
+        let mut v = phases.lock().unwrap();
+        if v.last() != Some(&p.phase) {
+            v.push(p.phase.clone());
+        }
+    };
+    let p = restore::run(&s, spec("r1"), rx.clone(), &report).await;
+    assert_eq!(p.state, "done", "{:?}", p.error);
+    assert_eq!(*phases.lock().unwrap(), vec!["md5", "upload", "board_md5", "list", "extract", "verify", "enable"]);
+    assert_eq!(std::fs::read(&remote).unwrap(), bytes, "the resumed upload is the archive byte for byte");
+    assert_eq!(std::fs::read(bmoj.join("Basir_HIL_06314e5/build/basir")).unwrap().len(), 300_000);
+    assert!(bmoj.join("runtime_libs/libnvinfer.so.10").is_file());
+    // what it replaced is kept; the data folder is merged into, never moved
+    assert_eq!(std::fs::read_to_string(bmoj.join("Basir_HIL_06314e5.prev_1700000000/old.txt")).unwrap(), "old build");
+    assert!(!bmoj.join("Basir_HIL_06314e5/old.txt").exists());
+    assert_eq!(std::fs::read_to_string(bmoj.join("data/map/DEM/esfahan.tif")).unwrap(), "dem stays");
+    assert!(bmoj.join("data/map/classical/old.bmos").is_file());
+    // the old root agent and the boot links never arrive
+    assert!(board.join("etc/systemd/system/basir-hil.service").is_file());
+    assert!(!board.join("etc/systemd/system/basir-agent.service").exists());
+    assert!(!board.join("opt/basir-agent").exists());
+    assert!(!board.join("etc/systemd/system/multi-user.target.wants/basir-agent.service").exists());
+    assert_eq!(std::fs::read_link(bmoj.join("Basir_HIL")).unwrap(), std::path::PathBuf::from("Basir_HIL_06314e5"));
+    assert!(std::fs::read_to_string(bmoj.join("basir_symlink_history.txt")).unwrap().contains("Basir_HIL_06314e5"));
+    assert!(p.meta.unwrap().contains(&md5));
+
+    // again: the archive is on the board already (its md5 checked there), nothing is sent
+    phases.lock().unwrap().clear();
+    let p = restore::run(&s, spec("r2"), rx.clone(), &report).await;
+    assert_eq!(p.state, "done", "{:?}", p.error);
+    assert_eq!(p.kept, 1);
+    assert!(!phases.lock().unwrap().contains(&"upload".to_string()));
+
+    // a copy that is not what its README says is refused before anything leaves this computer
+    let mut bad = a.clone();
+    bad.expected_md5 = Some("0".repeat(32));
+    let mut sp = spec("r3");
+    sp.archive = bad;
+    sp.remote_path = incoming.join("other.tar.zst").display().to_string();
+    let p = restore::run(&s, sp, rx.clone(), &|_: &station_core::maptransfer::Progress| {}).await;
+    assert_eq!(p.state, "failed");
+    assert!(p.error.unwrap().starts_with("archive_md5:"));
+    assert!(!incoming.join("other.tar.zst.part").exists());
+
+    // an archive for another user is refused before it is extracted
+    let mut sp = spec("r4");
+    sp.user = "jetson".into();
+    let p = restore::run(&s, sp, rx, &|_: &station_core::maptransfer::Progress| {}).await;
+    assert_eq!(p.state, "failed");
+    assert_eq!(p.error.as_deref(), Some("archive_user:vns:jetson"));
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The camera driver's root steps on a "board" (a folder): the module and the overlay land with
+/// their md5, extlinux.conf is edited only if it is still what was read, and what is replaced is kept.
+#[tokio::test]
+async fn camera_driver_files_go_in_place_checked() {
+    use station_core::actions::{self, RunOptions, Step};
+    use station_core::camera_driver::{self, BootFacts, FileFact, KERNEL};
+
+    let port = start_server().await;
+    let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+    let root = std::env::temp_dir().join(format!("camdrv_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ext = "DEFAULT primary\n\nLABEL primary\n      MENU LABEL primary kernel\n      LINUX /boot/Image\n      FDT /boot/dtb/kernel_tegra234-p3768-0000+p3767-0005-nv-super.dtb\n      INITRD /boot/initrd\n      APPEND ${cbootargs} root=/dev/nvme0n1p1 rw\n";
+    std::fs::create_dir_all(root.join("boot/extlinux")).unwrap();
+    std::fs::write(root.join("boot/extlinux/extlinux.conf"), ext).unwrap();
+    let facts = BootFacts {
+        kernel: KERNEL.into(),
+        extlinux: FileFact { path: "/boot/extlinux/extlinux.conf".into(), exists: true, text: Some(ext.into()), md5: Some(format!("{:x}", md5::compute(ext))) },
+        dtbs: vec!["kernel_tegra234-p3768-0000+p3767-0005-nv-super.dtb".into()],
+        ..Default::default()
+    };
+    let plan = camera_driver::plan(&Default::default(), "seeed_a603", &facts).unwrap();
+    let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+    let out = actions::run(&s, &plan, None, 1_700_000_000.0, "test", &opts).await;
+    assert!(out.ok, "{:?}", out.error);
+    let ko = std::fs::read(root.join(format!("lib/modules/{KERNEL}/extra/nv_imx296.ko"))).unwrap();
+    assert_eq!(format!("{:x}", md5::compute(&ko)), camera_driver::MODULE_MD5);
+    assert_eq!(std::fs::read_to_string(root.join("etc/modules-load.d/imx296.conf")).unwrap(), "nv_imx296\n");
+    assert!(root.join("boot/tegra234-camera-imx296-a603-portA-pol0.dtbo").is_file());
+    let new = std::fs::read_to_string(root.join("boot/extlinux/extlinux.conf")).unwrap();
+    assert!(new.contains("DEFAULT basir-camera") && new.contains("OVERLAYS /boot/tegra234-camera-imx296-a603-portA-pol0.dtbo"));
+    let kept: Vec<String> = std::fs::read_dir(root.join("boot/extlinux")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert!(kept.iter().any(|n| n.starts_with("extlinux.conf.basir-")), "{kept:?}");
+    assert!(plan.steps.iter().any(|st| matches!(st, Step::Sudo { what: "reboot", .. })));
+    // a file changed on the board since it was read is refused, and left alone
+    std::fs::write(root.join("boot/extlinux/extlinux.conf"), "DEFAULT other\n").unwrap();
+    let out = actions::run(&s, &plan, None, 1_700_000_100.0, "test", &opts).await;
+    assert!(!out.ok);
+    assert!(out.error.unwrap_or_default().contains("changed since it was read"));
+    assert_eq!(std::fs::read_to_string(root.join("boot/extlinux/extlinux.conf")).unwrap(), "DEFAULT other\n");
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

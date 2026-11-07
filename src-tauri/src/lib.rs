@@ -59,6 +59,9 @@ impl Events for UiEvents {
     fn map_copy(&self, progress: &station_core::maptransfer::Progress) {
         let _ = self.0.emit("map-copy", progress.clone());
     }
+    fn root_job(&self, progress: &station_core::rootjob::JobProgress) {
+        let _ = self.0.emit("root-job", progress.clone());
+    }
 }
 
 /// Passwords live in the OS store: Windows Credential Manager, the Secret Service on Linux.
@@ -361,6 +364,157 @@ async fn flash_run(s: State<'_, AppState>, req: flash::FlashRequest) -> Res<Stri
     tracing::info!(script = %script.display(), host = %plan.hostname, ip = %plan.ip, "flash started in a terminal");
     Ok(script.display().to_string())
 }
+
+
+// ───── the new-board wizard ─────
+
+/// Places on the development PC where the A603 archives and the merged DEM are kept: offered as
+/// suggestions when they exist, never required.
+const KNOWN_ARCHIVE_DIRS: &[&str] = &["/data/a603_jp62"];
+const KNOWN_DEMS: &[&str] = &["/data/basir_sitl/abyek_dem/tehran_abyek_dem.tif"];
+
+#[derive(Serialize)]
+struct WizardEnv {
+    flash_supported: bool,
+    pkexec: bool,
+    carriers: Vec<station_core::kit::CarrierInfo>,
+    archive_dirs: Vec<String>,
+    dems: Vec<String>,
+    home: Option<String>,
+}
+
+#[tauri::command]
+fn wizard_env(app: AppHandle) -> WizardEnv {
+    let exists = |v: &[&str]| v.iter().filter(|p| Path::new(p).exists()).map(|p| p.to_string()).collect::<Vec<_>>();
+    WizardEnv {
+        flash_supported: flash::supported(),
+        pkexec: station_core::rootjob::pkexec_available(),
+        carriers: station_core::kit::Carrier::ALL.iter().map(|c| c.info()).collect(),
+        archive_dirs: exists(KNOWN_ARCHIVE_DIRS),
+        dems: exists(KNOWN_DEMS),
+        home: app.path().home_dir().ok().map(|h| h.display().to_string()),
+    }
+}
+
+#[tauri::command]
+async fn kit_find(s: State<'_, AppState>, extra: Vec<String>, carrier: station_core::kit::Carrier) -> Res<Vec<station_core::kit::KitCheck>> {
+    s.station.kit_find(extra, carrier).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn kit_check(s: State<'_, AppState>, path: String, carrier: station_core::kit::Carrier) -> Res<Option<station_core::kit::KitCheck>> {
+    s.station.kit_check(path, carrier).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn kit_archives(s: State<'_, AppState>, dir: String, carrier: station_core::kit::Carrier, md5: bool) -> Res<station_core::kit::ArchiveSet> {
+    s.station.kit_archives(dir, carrier, md5).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn kit_prepare_plan(s: State<'_, AppState>, req: station_core::kit::PrepareRequest) -> Res<station_core::kit::PreparePlan> {
+    s.station.kit_prepare_plan(req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn kit_prepare_start(s: State<'_, AppState>, req: station_core::kit::PrepareRequest) -> Res<String> {
+    s.station.kit_prepare_start(req).await.map_err(Into::into)
+}
+
+/// Without pkexec: the same script in a terminal, where the operator gives sudo and watches.
+#[tauri::command]
+async fn kit_prepare_terminal(s: State<'_, AppState>, req: station_core::kit::PrepareRequest) -> Res<String> {
+    let plan = s.station.kit_prepare_plan(req).await.map_err(ErrorInfo::from)?;
+    let dir = station_core::rootjob::script_dir(&s.data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| ErrorInfo { code: "io", message: e.to_string() })?;
+    let path = dir.join(&plan.script_name);
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, plan.script.as_bytes()).map_err(|e| ErrorInfo { code: "io", message: e.to_string() })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    let cmd = flash::terminal_command(&path).ok_or_else(|| ErrorInfo { code: "flash.no_terminal", message: path.display().to_string() })?;
+    std::process::Command::new(&cmd[0]).args(&cmd[1..]).spawn().map_err(|e| ErrorInfo { code: "io", message: e.to_string() })?;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
+async fn flash_start(s: State<'_, AppState>, req: flash::FlashRequest) -> Res<String> {
+    s.station.flash_start(req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn root_job(s: State<'_, AppState>, id: String) -> Res<Option<station_core::rootjob::JobProgress>> {
+    Ok(s.station.root_job(&id).await)
+}
+
+#[tauri::command]
+async fn recovery_devices(s: State<'_, AppState>) -> Res<Vec<flash::RecoveryDevice>> {
+    Ok(s.station.recovery_devices().await)
+}
+
+#[derive(Serialize)]
+struct AddrCheckView {
+    #[serde(flatten)]
+    check: station_core::discovery::AddrCheck,
+    known: Vec<String>,
+}
+
+#[tauri::command]
+async fn check_addr(s: State<'_, AppState>, ip_cidr: String) -> Res<AddrCheckView> {
+    let (check, known) = s.station.check_addr(&ip_cidr).await.map_err(ErrorInfo::from)?;
+    Ok(AddrCheckView { check, known })
+}
+
+#[tauri::command]
+async fn ssh_ready(s: State<'_, AppState>, ip: String) -> Res<Option<String>> {
+    s.station.ssh_ready(&ip).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn local_archives(s: State<'_, AppState>, extra: Vec<String>) -> Res<Vec<station_core::restore::LocalArchive>> {
+    Ok(s.station.local_archives(extra).await)
+}
+
+#[tauri::command]
+async fn archive_plan(s: State<'_, AppState>, to: String, archive: String) -> Res<station_core::restore::ArchivePlan> {
+    s.station.archive_plan(&to, &archive).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn start_archive_copy(s: State<'_, AppState>, plan: station_core::restore::ArchivePlan, sudo_password: Option<String>, use_login_password: bool) -> Res<String> {
+    s.station.start_archive_copy(plan, sudo_password, use_login_password).await.map_err(Into::into)
+}
+
+#[derive(Serialize)]
+struct DemCopyStarted {
+    id: String,
+    path: String,
+}
+
+#[tauri::command]
+async fn start_dem_copy(s: State<'_, AppState>, to: String, local: String) -> Res<DemCopyStarted> {
+    let (id, path) = s.station.start_dem_copy(&to, &local).await.map_err(ErrorInfo::from)?;
+    Ok(DemCopyStarted { id, path })
+}
+
+#[tauri::command]
+async fn wizard_list(s: State<'_, AppState>) -> Res<Vec<station_core::wizard::WizardState>> {
+    Ok(s.station.wizard_list().await)
+}
+
+#[tauri::command]
+async fn wizard_save(s: State<'_, AppState>, state: station_core::wizard::WizardState) -> Res<station_core::wizard::WizardState> {
+    s.station.wizard_save(state).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn wizard_delete(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.wizard_delete(&id).await.map_err(Into::into)
+}
+
 
 // ───── camera ─────
 
@@ -667,6 +821,25 @@ pub fn run() {
             open_path,
             plan_action,
             run_action,
+            wizard_env,
+            kit_find,
+            kit_check,
+            kit_archives,
+            kit_prepare_plan,
+            kit_prepare_start,
+            kit_prepare_terminal,
+            flash_start,
+            root_job,
+            recovery_devices,
+            check_addr,
+            ssh_ready,
+            local_archives,
+            archive_plan,
+            start_archive_copy,
+            start_dem_copy,
+            wizard_list,
+            wizard_save,
+            wizard_delete,
         ])
         .build(tauri::generate_context!())
         .expect("BASIR Station failed to start");
