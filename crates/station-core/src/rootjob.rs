@@ -58,12 +58,22 @@ pub struct JobProgress {
 
 impl JobProgress {
     /// Overall fraction 0..1: whole steps, plus the flash's own progress within its step.
+    /// Overall fraction 0..1. The flash itself (the flash job's last step) is most of the time and
+    /// gets 85 % of the bar; the UI computes the same.
     pub fn fraction(&self) -> f64 {
         if self.state == "done" {
             return 1.0;
         }
-        if self.total == 0 {
+        if self.total == 0 || self.step == 0 {
             return 0.0;
+        }
+        if self.kind == "flash" && self.total > 1 {
+            let prep = 0.15;
+            return if self.step < self.total {
+                prep * f64::from(self.step - 1) / f64::from(self.total - 1)
+            } else {
+                prep + (1.0 - prep) * self.sub.unwrap_or(0.0)
+            };
         }
         let base = f64::from(self.step.saturating_sub(1)) / f64::from(self.total);
         base + self.sub.unwrap_or(0.0) / f64::from(self.total)
@@ -255,11 +265,12 @@ mod tests {
         let mut p = JobProgress { kind: "flash".into(), state: "running".into(), ..Default::default() };
         assert!(apply_line(&mut p, "== step 10/10: Flash the board"));
         assert_eq!((p.step, p.total), (10, 10));
-        assert!((p.fraction() - 0.9).abs() < 1e-9);
+        assert!((p.fraction() - 0.15).abs() < 1e-9, "the flash step starts at 15 %");
         apply_line(&mut p, "Generate image for external storage devices");
         assert_eq!(p.phase.as_deref(), Some("images"));
         apply_line(&mut p, "[ 512.3 ] Successfully flash the qspi");
         assert_eq!(p.phase.as_deref(), Some("qspi"));
+        assert!((p.fraction() - (0.15 + 0.85 * 0.58)).abs() < 1e-9);
         // an earlier marker repeated later never moves the bar back
         apply_line(&mut p, "Generate image for internal storage devices");
         assert_eq!(p.phase.as_deref(), Some("qspi"));

@@ -5,6 +5,7 @@ import { DownloadsDock } from "./components/Downloads";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PlanDialog } from "./components/PlanDialog";
 import { Sidebar, Toasts, TopBar } from "./components/Shell";
+import { Wizard, WizardResumeChip } from "./components/wizard/Wizard";
 import { useI18n } from "./i18n";
 import { api } from "./lib/api";
 import { useStore } from "./lib/store";
@@ -149,6 +150,8 @@ export default function App() {
         </main>
       </div>
       <DownloadsDock />
+      <Wizard />
+      <WizardResumeChip />
       <PlanDialog />
       <BoardDialogs />
       <Toasts />

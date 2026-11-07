@@ -5,6 +5,7 @@
 import { type Backend, type BoardEvent, canonical } from "./api";
 import { lineDiff, sectionsOf, setValue } from "./demoCfgEdit";
 import { compare, rlSub, tile2lat, tile2lon } from "./maps";
+import { DEMO_NEW_BOARD, DemoWizard } from "./demoWizard";
 import type {
   Action,
   ActionOutcome,
@@ -46,6 +47,12 @@ import type {
   ProfileView,
   RecordingRoot,
   Snapshot,
+  ArchivePlan,
+  CarrierId,
+  FlashRequest,
+  JobProgress,
+  PrepareRequest,
+  WizardState,
 } from "./types";
 
 interface DemoBoardData {
@@ -71,9 +78,14 @@ export class BrowserBackend implements Backend {
   private timers = new Map<string, number>();
   private analyzed = new Map<string, Set<string>>();
   private tick = 0;
+  private wiz = new DemoWizard();
+  /** The board the wizard flashed, once it was saved (it shows the troubled demo board's data). */
+  private newBoard: Profile | null = null;
+  private planned = new Map<string, Action>();
 
   private async board(key: string): Promise<DemoBoardData> {
-    const b = (await this.data).boards.find((x) => x.id === key);
+    const id = key === DEMO_NEW_BOARD ? "demo-troubled" : key;
+    const b = (await this.data).boards.find((x) => x.id === id);
     if (!b) throw { code: "session.not_connected", message: key } as ErrorInfo;
     return b;
   }
@@ -107,8 +119,9 @@ export class BrowserBackend implements Backend {
     demo: true,
   });
 
-  listProfiles = async (): Promise<ProfileView[]> =>
-    (await this.data).boards.map((b) => ({
+  listProfiles = async (): Promise<ProfileView[]> => [
+    ...(this.newBoard ? [{ demo: true, has_password: true, profile: this.newBoard }] : []),
+    ...(await this.data).boards.map((b) => ({
       demo: true,
       has_password: false,
       profile: {
@@ -117,7 +130,7 @@ export class BrowserBackend implements Backend {
         host: b.host,
         port: 22,
         user: "vns",
-        auth: "password",
+        auth: "password" as const,
         key_path: null,
         expected_serial: null,
         notes: "",
@@ -126,9 +139,14 @@ export class BrowserBackend implements Backend {
         last_hostname: b.snapshot.report.identity?.hostname ?? null,
         last_seen_unix: null,
       },
-    }));
+    })),
+  ];
 
-  saveProfile = async (p: Profile) => p;
+  saveProfile = async (p: Profile) => {
+    if (p.id && p.id !== DEMO_NEW_BOARD) return p;
+    this.newBoard = { ...p, id: DEMO_NEW_BOARD, name: p.name || p.host, created_unix: Date.now() / 1000 };
+    return this.newBoard;
+  };
   deleteProfile = async () => {};
   knownBoards = async (): Promise<KnownBoard[]> =>
     (await this.data).boards.map((b) => ({
@@ -434,6 +452,7 @@ export class BrowserBackend implements Backend {
     };
   }
   mapCopy = async (side: MapSide): Promise<MapCopy> => {
+    if (side.kind === "board" && side.key === DEMO_NEW_BOARD && this.wiz.done.has("dem")) this.wiz.mapsVisited = true;
     await sleep(side.kind === "local" ? 1200 : 700);
     return this.demoCopy(side);
   };
@@ -544,12 +563,33 @@ export class BrowserBackend implements Backend {
   basemapUrl = () => "https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}";
 
   // ── setting up: the demo shows a half-done board; flashing needs Ubuntu and a real board
-  setupChecklist = async (): Promise<Setup> => {
+  setupChecklist = async (boardKey?: string): Promise<Setup> => {
     await sleep(300);
     const c = (id: string, state: Setup["items"][number]["state"], params: Record<string, unknown>, fix: SetupFix | null) => ({ id, state, params, fix });
+    if (boardKey === DEMO_NEW_BOARD) {
+      const d = this.wiz.done;
+      const mapsOk = d.has("dem") && this.wiz.mapsVisited;
+      const items = [
+        c("l4t", "ok", { l4t: "36.4.3", model: "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super" }, null),
+        d.has("camera_driver") ? c("camera_driver", "ok", { video: ["/dev/video0 vi-output, imx296 2-001a"] }, null) : c("camera_driver", "fail", { video: [] }, { kind: "wizard" }),
+        d.has("basir") ? c("basir", "ok", { build: "Basir_HIL_06314e5", commit: "06314e5", engines: 1, runtime_libs: true, libs_missing: false }, null) : c("basir", "fail", { build: null, runtime_libs: false, engines: 0 }, { kind: "software" }),
+        d.has("services")
+          ? c("services", "ok", { basir_hil: "enabled", basir_bridge: "enabled", active: true }, null)
+          : d.has("services_installed")
+            ? c("services", "warn", { basir_hil: "disabled", basir_bridge: "disabled", active: true }, { kind: "action", action: { kind: "enable_services" } })
+            : c("services", "fail", {}, { kind: "software" }),
+        d.has("uart_setup") ? c("uart_setup", "ok", { port: "/dev/ttyTHS1", exists: true, dialout: true, getty: null }, null) : c("uart_setup", "warn", { port: "/dev/ttyTHS1", exists: true, getty: "serial-getty@ttyTHS1.service", dialout: false }, { kind: "action", action: { kind: "prepare_uart" } }),
+        d.has("power") ? c("power", "ok", { mode: "MAXN_SUPER", best: "MAXN_SUPER" }, null) : c("power", "warn", { mode: "15W", best: "MAXN_SUPER" }, { kind: "action", action: { kind: "set_power_mode", mode: "MAXN_SUPER" } }),
+        d.has("clock") ? c("clock", "ok", { skew_s: 0 }, null) : c("clock", "warn", { skew_s: 412 }, { kind: "action", action: { kind: "set_clock" } }),
+        mapsOk ? c("maps", "ok", { zoom18_columns: 4211, dem: true }, null) : c("maps", "fail", { zoom18_columns: this.wiz.mapsVisited ? 4211 : 0, dem: d.has("dem") }, { kind: "page", page: "map" }),
+        d.has("calibration") ? c("calibration", "ok", { label: "TAKI_2026-11-07_HADI1" }, null) : c("calibration", "warn", { label: null }, { kind: "page", page: "camera" }),
+        c("legacy_agent", "ok", {}, null),
+      ];
+      return { done: items.filter((i) => i.state === "ok").length, items } as Setup;
+    }
     const items = [
       c("l4t", "ok", { l4t: "36.4.3", model: "Jetson Orin Nano Super" }, null),
-      c("camera_driver", "fail", { video: [] }, { kind: "flash" }),
+      c("camera_driver", "fail", { video: [] }, { kind: "wizard" }),
       c("basir", "fail", { build: null, runtime_libs: false, engines: 0 }, { kind: "software" }),
       c("services", "fail", {}, { kind: "software" }),
       c("uart_setup", "warn", { port: "/dev/ttyTHS1", exists: true, getty: true, dialout: false }, { kind: "action", action: { kind: "prepare_uart" } }),
@@ -568,9 +608,7 @@ export class BrowserBackend implements Backend {
     throw { code: "other", message: "demo" } as ErrorInfo;
   };
   flashInfo = async (): Promise<FlashInfo> => ({ supported: false, devices: [], kits: [] });
-  flashPlan = async (): Promise<FlashPlan> => {
-    throw { code: "flash.unsupported", message: "demo" } as ErrorInfo;
-  };
+  flashPlan = async (req: FlashRequest): Promise<FlashPlan> => this.wiz.flashPlan(req);
   flashRun = async (): Promise<string> => {
     throw { code: "flash.unsupported", message: "demo" } as ErrorInfo;
   };
@@ -587,10 +625,45 @@ export class BrowserBackend implements Backend {
   };
   cameraUrl = () => "";
 
+  // ── the new-board wizard, simulated end to end (demoWizard.ts)
+  wizardEnv = () => this.wiz.env();
+  kitFind = (extra: string[], carrier: CarrierId) => this.wiz.kitFind(extra, carrier);
+  kitCheck = (path: string, carrier: CarrierId) => this.wiz.kitCheck(path, carrier);
+  kitArchives = (dir: string, carrier: CarrierId, md5: boolean) => this.wiz.kitArchives(dir, carrier, md5);
+  kitPreparePlan = (req: PrepareRequest) => this.wiz.kitPreparePlan(req);
+  kitPrepareStart = (req: PrepareRequest) => this.wiz.kitPrepareStart(req);
+  kitPrepareTerminal = () => this.wiz.kitPrepareTerminal();
+  flashStart = (req: FlashRequest) => this.wiz.flashStart(req);
+  rootJob = (id: string) => this.wiz.rootJob(id);
+  onRootJob = (cb: (p: JobProgress) => void) => this.wiz.onRootJob(cb);
+  recoveryDevices = () => this.wiz.recoveryDevices();
+  checkAddr = (ipCidr: string) => this.wiz.checkAddr(ipCidr);
+  sshReady = () => this.wiz.sshReady();
+  localArchives = () => this.wiz.localArchives();
+  archivePlan = (to: string, archive: string) => this.wiz.archivePlan(to, archive);
+  startArchiveCopy = async (plan: ArchivePlan): Promise<string> => this.wiz.runArchiveCopy(plan, (p) => this.mapCbs.forEach((cb) => cb(p)));
+  startDemCopy = async (_to: string, local: string) => this.wiz.runDemCopy(local, (p) => this.mapCbs.forEach((cb) => cb(p)));
+  wizardList = () => this.wiz.list();
+  wizardSave = (w: WizardState) => this.wiz.save(w);
+  wizardDelete = (id: string) => this.wiz.remove(id);
+  pickFile = async (_title: string, extensions?: string[]) => (extensions?.includes("tif") ? "/data/basir_sitl/abyek_dem/tehran_abyek_dem.tif" : "/home/jabbari/basir_board_artifacts/vns_06314e5_full_20261017/basir_full_06314e5_20261017.tar.zst");
+
   planAction = async (boardKey: string, action: Action): Promise<Plan> => {
     const b = await this.board(boardKey);
     await sleep(350);
-    if (action.kind === "set_config_values") return this.configPlan(boardKey, action);
+    if (boardKey === DEMO_NEW_BOARD || action.kind === "install_camera_driver") {
+      const id = b.snapshot.report.identity;
+      const made = this.wiz.plan(action, boardKey === DEMO_NEW_BOARD ? "vns-new" : id?.hostname ?? null, id?.serial ?? null);
+      if (made) {
+        this.planned.set(made.id, action);
+        return made;
+      }
+    }
+    if (action.kind === "set_config_values") {
+      const cp = await this.configPlan(boardKey, action);
+      this.planned.set(cp.id, action);
+      return cp;
+    }
     if (action.kind === "prepare_hil") {
       // the demo holds one plan per recording, made with a placeholder name
       const key = canonical({ ...action, name: "HIL_demo_name", base_config: null });
@@ -599,11 +672,14 @@ export class BrowserBackend implements Backend {
     }
     const p = b.plans?.[canonical(action)];
     if (!p) throw { code: "demo.plan", message: canonical(action) } as ErrorInfo;
+    this.planned.set(p.id, action);
     return p;
   };
-  runAction = async (): Promise<ActionOutcome> => {
+  runAction = async (_boardKey: string, planId: string): Promise<ActionOutcome> => {
     await sleep(900);
-    return { ok: true, results: [], error: null };
+    const a = this.planned.get(planId);
+    if (a) this.wiz.ran(a);
+    return { ok: true, results: [], error: null } as unknown as ActionOutcome;
   };
   openLogDir = async () => {};
   pickKeyFile = async () => null;

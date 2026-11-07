@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { ArrowRightLeft, Copy, Database, FilePen, FilePlus2, KeyRound, Loader2, ShieldAlert, Terminal, TriangleAlert } from "lucide-react";
+import { ArrowRightLeft, Copy, Database, FileCog, FilePen, FilePlus2, HardDriveUpload, KeyRound, Loader2, ShieldAlert, Terminal, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../i18n";
@@ -63,6 +63,18 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
         <Mono className="font-semibold text-accent">{s.to}</Mono>
       </div>
     );
+  } else if (s.kind === "install_file") {
+    icon = <HardDriveUpload className="size-4" />;
+    title = <BidiText text={fill(t.actions.steps.install, { what: t.actions.installWhat[s.what] ?? s.what, path: s.path })} />;
+    body = (
+      <div className="mt-1 text-[12px] text-muted">
+        <Mono>{`${s.path} · ${f.bytes(s.size)} · md5 ${s.md5.slice(0, 12)}… · ${s.mode}`}</Mono>
+      </div>
+    );
+  } else if (s.kind === "sudo_edit_file") {
+    icon = <FileCog className="size-4" />;
+    title = <BidiText text={fill(t.actions.steps.sudoEdit, { path: s.path })} />;
+    body = <Diff lines={s.diff} />;
   } else {
     title = t.actions.sudoWhat[s.what] ?? s.what;
     body = (
@@ -78,7 +90,7 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
         <div className="flex items-center gap-1.5 text-[13.5px] font-medium">
           <span className="text-muted">{icon}</span>
           {title}
-          {s.kind === "sudo" && <KeyRound className="size-3.5 text-warn" />}
+          {(s.kind === "sudo" || s.kind === "install_file" || s.kind === "sudo_edit_file") && <KeyRound className="size-3.5 text-warn" />}
         </div>
         {body}
       </div>
@@ -119,6 +131,8 @@ export function actionTitle(a: Action, t: ReturnType<typeof useI18n>["t"], fill:
       return t.actions.titles.enable_services;
     case "prepare_uart":
       return t.actions.titles.prepare_uart;
+    case "install_camera_driver":
+      return fill(t.actions.titles.install_camera_driver, { carrier: t.wizard.carriers[a.carrier]?.name ?? a.carrier });
   }
 }
 

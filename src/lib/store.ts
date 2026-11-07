@@ -78,6 +78,10 @@ interface State {
   boardUi: BoardUi | null;
   actionRequest: { boardKey: string; action: Action; onDone?: (out: ActionOutcome) => void } | null;
   toasts: Toast[];
+  /** The new-board wizard: open (full screen), minimized while a page is used for one of its steps, or closed. */
+  wizard: { id: string | null; minimized: boolean } | null;
+  /** The new board's password, kept in this window's memory only (never saved by the wizard). */
+  wizardSecret: string;
   // actions
   setLang(l: Lang): void;
   setTheme(t: Theme): void;
@@ -99,6 +103,11 @@ interface State {
   dismissDownload(id: string): void;
   toast(t: Omit<Toast, "id" | "ttl"> & { ttl?: number }): void;
   dismiss(id: number): void;
+  openWizard(id?: string | null): void;
+  minimizeWizard(): void;
+  restoreWizard(): void;
+  closeWizard(): void;
+  setWizardSecret(s: string): void;
 }
 
 const HISTORY = 120;
@@ -130,6 +139,8 @@ export const useStore = create<State>()(
       boardUi: null,
       actionRequest: null,
       toasts: [],
+      wizard: null,
+      wizardSecret: "",
 
       setLang: (lang) => set({ lang }),
       setTheme: (theme) => set({ theme }),
@@ -303,6 +314,23 @@ export const useStore = create<State>()(
       },
       dismiss(id) {
         set({ toasts: get().toasts.filter((x) => x.id !== id) });
+      },
+      openWizard(id = null) {
+        set({ wizard: { id, minimized: false } });
+      },
+      minimizeWizard() {
+        const w = get().wizard;
+        if (w) set({ wizard: { ...w, minimized: true } });
+      },
+      restoreWizard() {
+        const w = get().wizard;
+        if (w) set({ wizard: { ...w, minimized: false } });
+      },
+      closeWizard() {
+        set({ wizard: null });
+      },
+      setWizardSecret(wizardSecret) {
+        set({ wizardSecret });
       },
     }),
     {

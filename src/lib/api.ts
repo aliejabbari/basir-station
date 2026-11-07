@@ -42,6 +42,18 @@ import type {
   ProfileView,
   RecordingRoot,
   Snapshot,
+  AddrCheck,
+  ArchivePlan,
+  ArchiveSet,
+  CarrierId,
+  JobProgress,
+  KitCheck,
+  LocalArchive,
+  PreparePlan,
+  PrepareRequest,
+  RecoveryDevice,
+  WizardEnv,
+  WizardState,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -116,6 +128,30 @@ export interface Backend {
   cameraCall<T>(boardKey: string, path: string, body?: unknown): Promise<T>;
   /** URL of an image from the camera server (`/preview.jpg?w=960`). */
   cameraUrl(boardKey: string, path: string, platform: string): string;
+  // ── the new-board wizard
+  wizardEnv(): Promise<WizardEnv>;
+  kitFind(extra: string[], carrier: CarrierId): Promise<KitCheck[]>;
+  kitCheck(path: string, carrier: CarrierId): Promise<KitCheck | null>;
+  kitArchives(dir: string, carrier: CarrierId, md5: boolean): Promise<ArchiveSet>;
+  kitPreparePlan(req: PrepareRequest): Promise<PreparePlan>;
+  /** Prepare the kit as root (pkexec); progress as root jobs. */
+  kitPrepareStart(req: PrepareRequest): Promise<string>;
+  kitPrepareTerminal(req: PrepareRequest): Promise<string>;
+  /** Flash as root (pkexec), followed line by line; returns the root job's id. */
+  flashStart(req: FlashRequest): Promise<string>;
+  rootJob(id: string): Promise<JobProgress | null>;
+  onRootJob(cb: (p: JobProgress) => void): Promise<Unlisten>;
+  recoveryDevices(): Promise<RecoveryDevice[]>;
+  checkAddr(ipCidr: string): Promise<AddrCheck>;
+  sshReady(ip: string): Promise<string | null>;
+  localArchives(extra: string[]): Promise<LocalArchive[]>;
+  archivePlan(to: string, archive: string): Promise<ArchivePlan>;
+  startArchiveCopy(plan: ArchivePlan, sudoPassword: string | null, useLoginPassword: boolean): Promise<string>;
+  startDemCopy(to: string, local: string): Promise<{ id: string; path: string }>;
+  wizardList(): Promise<WizardState[]>;
+  wizardSave(state: WizardState): Promise<WizardState>;
+  wizardDelete(id: string): Promise<void>;
+  pickFile(title: string, extensions?: string[]): Promise<string | null>;
   planAction(boardKey: string, action: Action): Promise<Plan>;
   runAction(boardKey: string, planId: string, sudoPassword: string | null, useLoginPassword: boolean): Promise<ActionOutcome>;
   onSnapshot(cb: (boardKey: string, snap: Snapshot) => void): Promise<Unlisten>;
@@ -231,6 +267,31 @@ class TauriBackend implements Backend {
     const key = encodeURIComponent(boardKey);
     const p = path.replace(/^\//, "");
     return platform.startsWith("windows") ? `http://camera.localhost/${key}/${p}` : `camera://localhost/${key}/${p}`;
+  };
+  wizardEnv = () => this.call<WizardEnv>("wizard_env");
+  kitFind = (extra: string[], carrier: CarrierId) => this.call<KitCheck[]>("kit_find", { extra, carrier });
+  kitCheck = (path: string, carrier: CarrierId) => this.call<KitCheck | null>("kit_check", { path, carrier });
+  kitArchives = (dir: string, carrier: CarrierId, md5: boolean) => this.call<ArchiveSet>("kit_archives", { dir, carrier, md5 });
+  kitPreparePlan = (req: PrepareRequest) => this.call<PreparePlan>("kit_prepare_plan", { req });
+  kitPrepareStart = (req: PrepareRequest) => this.call<string>("kit_prepare_start", { req });
+  kitPrepareTerminal = (req: PrepareRequest) => this.call<string>("kit_prepare_terminal", { req });
+  flashStart = (req: FlashRequest) => this.call<string>("flash_start", { req });
+  rootJob = (id: string) => this.call<JobProgress | null>("root_job", { id });
+  onRootJob = (cb: (p: JobProgress) => void) => this.on<JobProgress>("root-job", cb);
+  recoveryDevices = () => this.call<RecoveryDevice[]>("recovery_devices");
+  checkAddr = (ipCidr: string) => this.call<AddrCheck>("check_addr", { ipCidr });
+  sshReady = (ip: string) => this.call<string | null>("ssh_ready", { ip });
+  localArchives = (extra: string[]) => this.call<LocalArchive[]>("local_archives", { extra });
+  archivePlan = (to: string, archive: string) => this.call<ArchivePlan>("archive_plan", { to, archive });
+  startArchiveCopy = (plan: ArchivePlan, sudoPassword: string | null, useLoginPassword: boolean) => this.call<string>("start_archive_copy", { plan, sudoPassword, useLoginPassword });
+  startDemCopy = (to: string, local: string) => this.call<{ id: string; path: string }>("start_dem_copy", { to, local });
+  wizardList = () => this.call<WizardState[]>("wizard_list");
+  wizardSave = (state: WizardState) => this.call<WizardState>("wizard_save", { state });
+  wizardDelete = (id: string) => this.call<void>("wizard_delete", { id });
+  pickFile = async (title: string, extensions?: string[]): Promise<string | null> => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ multiple: false, directory: false, title, filters: extensions ? [{ name: title, extensions }, { name: "*", extensions: ["*"] }] : undefined });
+    return typeof r === "string" ? r : null;
   };
   planAction = (boardKey: string, action: Action) => this.call<Plan>("plan_action", { boardKey, action });
   runAction = (boardKey: string, planId: string, sudoPassword: string | null, useLoginPassword: boolean) =>

@@ -222,7 +222,9 @@ export function splitBidi(text: string): { ltr: boolean; s: string }[] {
     if (!persian && /[A-Za-z]/.test(seg)) {
       // isolate from the first to the last technical character; spaces and sentence
       // punctuation around it (": ", "، ", "." at the end) stay in the Persian flow
-      const start = seg.search(/[A-Za-z0-9/\-("'[~$_@.]/);
+      // a full stop opens a technical token only when it is part of it (".tar.zst"), not a sentence's end
+      let start = 0;
+      while (start < seg.length && !(/[A-Za-z0-9/\-("'[~$_@]/.test(seg[start]) || (seg[start] === "." && start + 1 < seg.length && /[A-Za-z0-9/_]/.test(seg[start + 1])))) start++;
       let end = seg.length;
       while (end > start && !/[A-Za-z0-9/)\]"'_*%…+]/.test(seg[end - 1])) end--;
       if (start > 0) out.push({ ltr: false, s: seg.slice(0, start) });

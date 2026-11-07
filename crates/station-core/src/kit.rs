@@ -332,7 +332,8 @@ pub fn evaluate(kit: L4tDir, carrier: Carrier) -> KitCheck {
     let path = kit.path.clone();
     let mut problems = Vec::new();
     let release_ok = kit.release.as_deref() == Some(L4T_RELEASE);
-    if !release_ok {
+    // an unknown release before apply_binaries.sh is that step's problem, said once below
+    if !release_ok && (kit.release.is_some() || kit.binaries_applied) {
         problems.push(problem("release", kit.release.clone().unwrap_or_else(|| "?".into())));
     }
     if !kit.missing_files.is_empty() {

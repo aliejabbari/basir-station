@@ -7,6 +7,7 @@ import { api, asError } from "../lib/api";
 import { useStore } from "../lib/store";
 import type { FlashInfo, FlashPlan, FlashRequest, FlashStorage, MapCopyProgress, Setup, SetupItem, SoftwarePlan } from "../lib/types";
 import { Badge, Button, Card, Dialog, Field, inputCls, Mono, Segmented } from "./ui";
+import { WizardButton } from "./wizard/Wizard";
 
 function StateIcon({ s }: { s: SetupItem["state"] }) {
   if (s === "ok") return <CheckCircle2 className="size-4 text-ok" />;
@@ -62,6 +63,7 @@ export function SetupCard({ boardKey }: { boardKey: string }) {
                   {t.setup.copySoftware}
                 </Button>
               )}
+              {it.fix?.kind === "wizard" && <WizardButton size="sm" />}
               {it.fix?.kind === "flash" && (
                 <Button size="sm" icon={<Usb className="size-3.5" />} onClick={() => setFlash(true)}>
                   {t.setup.flash}
@@ -72,6 +74,7 @@ export function SetupCard({ boardKey }: { boardKey: string }) {
         })}
       </ul>
       <div className="mt-2 flex flex-wrap gap-2">
+        <WizardButton size="sm" variant="primary" />
         <Button size="sm" variant="ghost" icon={<Copy className="size-3.5" />} onClick={() => setCopy(true)}>
           {t.setup.copySoftware}
         </Button>

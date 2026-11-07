@@ -697,7 +697,8 @@ export type Action =
   | { kind: "apply_calibration"; config: string; label: string; calibration: Calibration }
   | { kind: "enable_services" }
   | { kind: "set_mode"; mode: "hil" | "logger" }
-  | { kind: "prepare_uart" };
+  | { kind: "prepare_uart" }
+  | { kind: "install_camera_driver"; carrier: CarrierId };
 
 export interface DiffLine {
   op: " " | "-" | "+" | "~";
@@ -712,7 +713,9 @@ export type PlanStep =
   | { kind: "create_file"; path: string; preview: DiffLine[] }
   | { kind: "make_dataset"; run: string; dst: string }
   | { kind: "switch_link"; link: string; from: string; to: string; history: string }
-  | { kind: "sudo"; what: string; command: string };
+  | { kind: "sudo"; what: string; command: string }
+  | { kind: "install_file"; path: string; md5: string; size: number; mode: string; what: string }
+  | { kind: "sudo_edit_file"; path: string; md5: string; diff: DiffLine[] };
 
 export interface PlanNote {
   code: string;
@@ -986,7 +989,8 @@ export type SetupFix =
   | { kind: "action"; action: Action }
   | { kind: "page"; page: "map" | "camera" }
   | { kind: "software" }
-  | { kind: "flash" };
+  | { kind: "flash" }
+  | { kind: "wizard" };
 
 export interface SetupItem extends Check {
   fix: SetupFix | null;
@@ -1067,4 +1071,178 @@ export interface FlashPlan {
   warnings: { code: string; message: string }[];
   steps: string[];
   flash_command: string;
+}
+
+// ───────────────────────────── the new-board wizard ─────────────────────────────
+
+export type CarrierId = "seeed_a603" | "orin_nano_devkit" | "recomputer_j401";
+
+export interface CarrierInfo {
+  carrier: CarrierId;
+  board_conf: string;
+  overlay_archive: string | null;
+  overlay_md5: string | null;
+  overlay_dir: string | null;
+  camera_dtbo: string;
+  camera_port: string;
+  usb_port: string;
+  recovery_pins: string;
+  power_input: string;
+  iface: string;
+  tested: boolean;
+}
+
+export interface WizardEnv {
+  flash_supported: boolean;
+  pkexec: boolean;
+  carriers: CarrierInfo[];
+  archive_dirs: string[];
+  dems: string[];
+  home: string | null;
+}
+
+export interface OverlayCheck {
+  name: string;
+  matched: string[];
+  mismatched: string[];
+  missing: string[];
+  applied: boolean;
+}
+
+export interface KitCheck {
+  path: string;
+  carrier: CarrierId;
+  kit: L4tKit;
+  release_ok: boolean;
+  overlay: OverlayCheck | null;
+  board_conf: string;
+  board_conf_present: boolean;
+  ready: boolean;
+  problems: { code: string; detail: string }[];
+}
+
+export interface KitArchive {
+  role: "bsp" | "rootfs" | "overlay";
+  name: string;
+  path: string | null;
+  size: number | null;
+  expected_md5: string;
+  md5: string | null;
+  md5_ok: boolean | null;
+}
+
+export interface ArchiveSet {
+  dir: string;
+  carrier: CarrierId;
+  archives: KitArchive[];
+  complete: boolean;
+  free_bytes: number | null;
+}
+
+export interface PrepareRequest {
+  archives_dir: string;
+  dest_dir: string;
+  carrier: CarrierId;
+}
+
+export interface PreparePlan {
+  request: PrepareRequest;
+  l4t_dir: string;
+  resume: boolean;
+  already: boolean[];
+  archives: KitArchive[];
+  steps: string[];
+  commands: string[];
+  script_name: string;
+  need_bytes: number;
+  free_bytes: number | null;
+}
+
+export interface JobProgress {
+  id: string;
+  kind: "kit" | "flash";
+  state: "running" | "done" | "failed";
+  step: number;
+  total: number;
+  label: string;
+  sub: number | null;
+  phase: string | null;
+  lines: string[];
+  script: string;
+  error: string | null;
+  exit_code: number | null;
+  started_unix: number;
+  ended_unix: number | null;
+  flash_ok: boolean;
+}
+
+export interface AddrCheck {
+  ip: string;
+  in_use: boolean;
+  open_ports: number[];
+  ssh_banner: string | null;
+  reachable_subnet: boolean;
+  is_self: boolean;
+  known: string[];
+}
+
+export interface LocalArchive {
+  path: string;
+  name: string;
+  size: number;
+  mtime_unix: number;
+  expected_md5: string | null;
+  commit: string | null;
+}
+
+export interface ArchivePlan {
+  to: string;
+  archive: LocalArchive;
+  user: string;
+  home: string;
+  remote_path: string;
+  free: number | null;
+  need: number;
+  same_l4t_hint: string | null;
+  commands: string[];
+}
+
+export type WizardStepId =
+  | "carrier"
+  | "kit"
+  | "recovery"
+  | "identity"
+  | "flash"
+  | "firstboot"
+  | "camera_driver"
+  | "software"
+  | "services"
+  | "config"
+  | "dem"
+  | "maps"
+  | "camera"
+  | "summary";
+
+export interface WizardState {
+  id: string;
+  carrier: CarrierId | null;
+  step: WizardStepId | string;
+  done: string[];
+  skipped: string[];
+  kit_dir: string | null;
+  archives_dir: string | null;
+  user: string;
+  hostname: string;
+  ip_cidr: string;
+  module: string | null;
+  module_serial: string | null;
+  board_serial: string | null;
+  profile_id: string | null;
+  kit_job: string | null;
+  flash_job: string | null;
+  flash_ok: boolean | null;
+  created_unix: number;
+  updated_unix: number;
+  finished: boolean;
+  data: Record<string, unknown>;
 }

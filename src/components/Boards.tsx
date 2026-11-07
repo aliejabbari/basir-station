@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { ChevronDown, CircleAlert, Cpu, KeyRound, Loader2, Lock, Network, Pencil, Plug, PlugZap, Plus, ScanSearch, Server, Unplug, Usb } from "lucide-react";
+import { ChevronDown, CircleAlert, Cpu, KeyRound, Loader2, Lock, Network, Pencil, Plug, PlugZap, Plus, Rocket, ScanSearch, Server, Unplug, Usb } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
@@ -9,6 +9,7 @@ import { useBoard, useStore } from "../lib/store";
 import type { AuthKind, Found, KnownBoard, LocalNet, Profile, ProfileView } from "../lib/types";
 import { AboutDialog } from "./About";
 import { FlashDialog } from "./Setup";
+import { WizardButton } from "./wizard/Wizard";
 import { Badge, Button, Dialog, Dot, EmptyState, Field, IconButton, inputCls, Mono, sevTone, Td, Th } from "./ui";
 
 export function emptyProfile(host = ""): Profile {
@@ -503,6 +504,10 @@ export function BoardPicker() {
               <ScanSearch className="size-4 text-muted" />
               {t.board.find}
             </button>
+            <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] text-accent hover:bg-accent-soft" onClick={() => { setOpen(false); useStore.getState().openWizard(null); }}>
+              <Rocket className="size-4" />
+              {t.wizard.entry}
+            </button>
             {board && (
               <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] text-crit hover:bg-crit-soft" onClick={() => { setOpen(false); void disconnect(board.key); }}>
                 <Unplug className="size-4" />
@@ -535,14 +540,15 @@ export function BoardsHome() {
           </h1>
           <p className="mt-1 max-w-xl text-[13px] text-muted">{t.board.landingHint}</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <WizardButton variant="primary" />
           <Button icon={<Usb className="size-4" />} onClick={() => setFlash(true)}>
             {t.setup.flash}
           </Button>
           <Button icon={<ScanSearch className="size-4" />} onClick={() => setBoardUi({ kind: "scan" })}>
             {t.board.find}
           </Button>
-          <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setBoardUi({ kind: "edit", profile: emptyProfile() })}>
+          <Button icon={<Plus className="size-4" />} onClick={() => setBoardUi({ kind: "edit", profile: emptyProfile() })}>
             {t.board.add}
           </Button>
         </div>

@@ -25,6 +25,8 @@ pub enum Fix {
     Software,
     /// Flash the board (from the boards screen, on Ubuntu).
     Flash,
+    /// A step of the new-board wizard (the camera driver: it needs to know the carrier).
+    Wizard,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,7 +68,7 @@ pub fn checklist(r: &ProbeReport, station_unix: f64) -> Setup {
             if r.devices.is_none() { State::Unknown } else if imx.is_some() { State::Ok } else { State::Fail },
             json!({"video": video.iter().map(|v| format!("{} {}", v.path, v.name.as_deref().unwrap_or(""))).collect::<Vec<_>>()}),
         ),
-        Some(Fix::Flash),
+        Some(Fix::Wizard),
     ));
 
     // 3. BASIR itself
@@ -204,6 +206,7 @@ mod tests {
         assert_eq!(state(&s, "camera_driver"), State::Fail);
         assert_eq!(state(&s, "l4t"), State::Fail);
         assert!(matches!(s.items.iter().find(|i| i.check.id == "basir").unwrap().fix, Some(Fix::Software)));
+        assert!(matches!(s.items.iter().find(|i| i.check.id == "camera_driver").unwrap().fix, Some(Fix::Wizard)), "the wizard installs the driver");
     }
 }
 
