@@ -751,14 +751,6 @@ export interface AppInfo {
   tour_host?: string | null;
 }
 
-export interface TrackPoint {
-  t: number;
-  lat: number;
-  lon: number;
-  /** 0 INS, 1 corrected by a match, 2 raw match */
-  kind: number;
-}
-
 export interface LiveView {
   streaming: boolean;
   since_unix: number | null;
@@ -772,10 +764,185 @@ export interface LiveView {
   telemetry_hz: number | null;
   match_ratio: number | null;
   phases: Record<string, number>;
-  new_points: TrackPoint[];
   messages: number;
   error: ErrorInfo | null;
+  /** The ground-control picture of the run (station-core `ground::GroundView`). */
+  ground: GroundView | null;
 }
+
+// ───────────── the ground-control view (station-core `ground`) ─────────────
+
+export type LL = [number, number];
+export type Protocol = "mohajer" | "poori";
+export type RunSource = "camera" | "dataset" | "offline" | "unknown";
+export type BasirState =
+  | "no_feed"
+  | "stopped"
+  | "starting"
+  | "waiting_autopilot"
+  | "no_camera"
+  | "no_frames"
+  | "tracking"
+  | "searching"
+  | "confirming"
+  | "lost"
+  | "no_fix";
+export type MatchStatus = "match" | "feature_only" | "no_match" | "no_data" | "unknown";
+export type FixSource = "matcher" | "classical_single" | "classical_filter" | "unknown";
+export type TxLog = "none" | "mohajer" | "poori";
+
+export interface RunView {
+  dir: string;
+  name: string;
+  protocol: Protocol;
+  source: RunSource;
+  matcher?: string | null;
+  label?: string | null;
+  tx_log: TxLog;
+  classical: boolean;
+  masih: boolean;
+  ui_serial: boolean;
+  alive?: boolean | null;
+  tiles_root?: string | null;
+}
+
+export interface FrameView {
+  index: number;
+  t: number;
+  age_s: number;
+  /** Older than the frames' pace explains: shown grey. */
+  stale: boolean;
+  step_s?: number | null;
+  pos: LL;
+  agl_m?: number | null;
+  alt_m?: number | null;
+  roll?: number | null;
+  pitch?: number | null;
+  yaw?: number | null;
+  heading_used?: number | null;
+  heading_est?: number | null;
+  speed_mps?: number | null;
+  course_deg?: number | null;
+  footprint?: [LL, LL, LL, LL] | null;
+  axis?: LL | null;
+  status: MatchStatus;
+  matcher?: string | null;
+  inliers?: number | null;
+  matches?: number | null;
+  reproj_px?: number | null;
+  reason?: string | null;
+  raw?: LL | null;
+  est?: LL | null;
+  err_m?: number | null;
+  t_match_ms?: number | null;
+  t_frame_ms?: number | null;
+}
+
+export interface SentView {
+  pos: LL;
+  age_s: number;
+  source: FixSource;
+  matcher?: string | null;
+  inliers?: number | null;
+  margin?: number | null;
+  mass?: number | null;
+  sigma_m?: number | null;
+  quality?: number | null;
+  input?: LL | null;
+  err_m?: number | null;
+  frame_index?: number | null;
+  current: boolean;
+  confirmed: boolean;
+}
+
+export interface ClassicalView {
+  index: number;
+  pos: LL;
+  kind: "filter" | "single";
+  margin?: number | null;
+  mass?: number | null;
+  behind_s: number;
+}
+
+export interface MasihView {
+  state: string;
+  age_s: number;
+  home?: LL | null;
+  reach_m?: number | null;
+  cell?: LL | null;
+  roi_m?: number | null;
+  lap?: number | null;
+  since_match_s?: number | null;
+}
+
+export interface LinkView {
+  protocol: Protocol;
+  rx_hz?: number | null;
+  rx_from?: "bridge" | "tx_log" | "frames" | null;
+  tx_hz?: number | null;
+  fix_hz?: number | null;
+  crc_errors?: number | null;
+  crc_recent?: number | null;
+  invalid?: number | null;
+  rx_age_s?: number | null;
+  tx_age_s?: number | null;
+  tx_errors?: number | null;
+}
+
+/** [kind, t, lat, lon]: kind 0 input, 1 match (corrected), 2 sent fix, 3 classical fix, 4 a break in the input line. */
+export type TrailPt = [number, number, number, number];
+
+export interface ReplayView {
+  t: number;
+  t0: number;
+  t1: number;
+  playing: boolean;
+  speed: number;
+  frames: number;
+  /** [time, kind]: 1 matcher fix, 3 classical fix, 0 none; sent with a view that resets. */
+  marks: [number, number][];
+}
+
+export interface FeedView {
+  connected: boolean;
+  bridge: boolean;
+  error?: string | null;
+  /** What the board's feed cannot follow (BASIR under another user, no results file yet). */
+  warning?: string | null;
+  data_age_s?: number | null;
+  delay_s: number;
+  log?: string[];
+}
+
+export interface GroundView {
+  seq: number;
+  run?: RunView | null;
+  state: BasirState;
+  frame?: FrameView | null;
+  sent?: SentView | null;
+  classical?: ClassicalView | null;
+  masih?: MasihView | null;
+  link: LinkView;
+  trail?: TrailPt[];
+  reset: boolean;
+  replay?: ReplayView | null;
+  live_input?: { pos: LL; age_s: number; yaw?: number | null } | null;
+  feed: FeedView;
+}
+
+export interface ReplayInfo {
+  id: string;
+  name: string;
+  dir: string;
+  t0: number;
+  t1: number;
+  frames: number;
+  sent: number;
+  protocol: Protocol;
+}
+
+export type ReplaySource = { kind: "local"; path: string } | { kind: "board"; board_key: string; dir: string };
+export type ReplayCmd = { op: "play" } | { op: "pause" } | { op: "speed"; x: number } | { op: "seek"; t: number };
 
 export interface DownloadProgress {
   id: string;

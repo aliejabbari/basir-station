@@ -23,11 +23,12 @@ use crate::discovery::{self, Found, LocalNet};
 use crate::error::{Error, ErrorInfo, Result};
 use crate::fleet::{self, AuthKind, KnownBoard, Observation, Profile};
 use crate::download;
-use crate::live::{self, Aggregator, DemoFeed, LiveView};
+use crate::live::LiveView;
 use crate::model::{ConfigSummary, Coverage, LogTail, ProbeReport, RunAnalysis};
 use crate::readiness::{self, Check, State};
 use crate::recordings::{self, RecordingRoot};
 use crate::probe::{self, Request};
+use crate::tilepyramid;
 use crate::snapshot::{self, Snapshot};
 use crate::ssh::{self, Credential, HostKey, Target};
 use crate::warnings;
@@ -38,6 +39,7 @@ const FLEET_PASSWORDS: &str = "fleet-passwords";
 
 mod camera_ops;
 mod configs_ops;
+mod ground_ops;
 mod maps_ops;
 mod provision_ops;
 mod software_ops;
@@ -48,6 +50,7 @@ pub use provision_ops::{FinalCheck, PathsView};
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
 pub use maps_ops::{Holes, MapCopy, MapScan, MapSide};
+pub use ground_ops::ReplaySource;
 
 /// Where the station reports what happens, to the UI.
 pub trait Events: Send + Sync + 'static {
@@ -197,6 +200,8 @@ struct Board {
     sftp: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
     plans: Mutex<HashMap<String, Plan>>,
     camera: Mutex<Option<camera_ops::CameraRun>>,
+    /// The running BASIR's own tile root (from its run's config), for the ground view's map.
+    ground_tiles: std::sync::Mutex<Option<String>>,
 }
 
 pub struct Station {
@@ -227,6 +232,9 @@ pub struct Station {
     events: Arc<dyn Events>,
     secrets: Arc<dyn Secrets>,
     ssh_options: ssh::Options,
+    /// Runs being replayed on the ground-control page, by id.
+    replays: Mutex<HashMap<String, ground_ops::ReplaySlot>>,
+    replay_seq: AtomicU64,
 }
 
 fn demo_profile(d: &demo::DemoBoard) -> Profile {
@@ -290,6 +298,8 @@ impl Station {
             events,
             secrets,
             ssh_options: ssh::Options::default(),
+            replays: Station::replays_new(),
+            replay_seq: AtomicU64::new(0),
         })
     }
 
@@ -579,6 +589,7 @@ impl Station {
             sftp: Mutex::new(None),
             plans: Mutex::new(HashMap::new()),
             camera: Mutex::new(None),
+            ground_tiles: std::sync::Mutex::new(None),
         });
         self.boards.write().await.insert(key.to_string(), board.clone());
         board
@@ -753,98 +764,61 @@ impl Station {
         }
     }
 
-    async fn live_task(self: Arc<Self>, board: Arc<Board>, mut stop: watch::Receiver<bool>) {
-        let demo = matches!(&*board.link.lock().await, Link::Demo(_));
-        let tick = Duration::from_millis(250);
-        if demo {
-            let mut feed = DemoFeed::default();
-            let mut agg = Aggregator::default();
-            let mut iv = tokio::time::interval(tick);
-            loop {
-                tokio::select! {
-                    _ = iv.tick() => {}
-                    _ = stop.changed() => return,
-                }
-                let now = probe::now_unix();
-                for m in feed.step(tick.as_secs_f64()) {
-                    agg.push(now, m);
-                }
-                self.events.live(&board.key, &agg.view(now, true));
-            }
-        }
-        let mut failures = 0u32;
-        let agg = Arc::new(std::sync::Mutex::new(Aggregator::default()));
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            let session = match &*board.link.lock().await {
-                Link::Ssh { session, .. } => session.clone(),
-                Link::Demo(_) => return,
-            };
-            let err = match session.tunnel("127.0.0.1", live::BRIDGE_PORT).await {
-                Err(e) => e,
-                Ok(stream) => {
-                    let a = agg.clone();
-                    let reader = live::read_events(stream, move |m| {
-                        if let Ok(mut g) = a.lock() {
-                            g.push(probe::now_unix(), m);
-                        }
-                        true
-                    });
-                    tokio::pin!(reader);
-                    let mut iv = tokio::time::interval(tick);
-                    let ended = loop {
-                        tokio::select! {
-                            r = &mut reader => break r,
-                            _ = iv.tick() => {
-                                failures = 0;
-                                let v = agg.lock().map(|mut g| g.view(probe::now_unix(), true)).unwrap_or_default();
-                                self.events.live(&board.key, &v);
-                            }
-                            _ = stop.changed() => return,
-                        }
-                    };
-                    match ended {
-                        Ok(()) => Error::Other("the Masih bridge closed the stream".into()),
-                        Err(e) => e,
-                    }
-                }
-            };
-            failures += 1;
-            let mut v = agg.lock().map(|mut g| g.view(probe::now_unix(), false)).unwrap_or_default();
-            v.error = Some(err.info());
-            self.events.live(&board.key, &v);
-            tokio::select! {
-                _ = tokio::time::sleep(backoff(failures)) => {}
-                _ = stop.changed() => return,
-            }
-        }
-    }
-
-    /// A map tile from the board's own tile store (cached on this computer), for the map view.
+    /// A map tile from the board's own tile store (cached on this computer), for the map view. Zoom 16
+    /// and 17 tiles of a map that has only zoom 18 are made from their children (`tilepyramid`).
     pub async fn tile(&self, key: &str, z: u32, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
         if key.starts_with("local-") {
             return Ok(self.local_tile(key, z, x, y).await.map(|b| {
-                let ct = if b.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+                let ct = tile_type(&b);
                 (b, ct)
             }));
         }
+        // `<board>~run`: the ground-control page asks for the running BASIR's own tile root
+        let (key, run_root) = match key.strip_suffix("~run") {
+            Some(k) => (k, true),
+            None => (key, false),
+        };
         let b = self.board(key).await?;
-        let (root, serial) = {
+        let (root, serial, own, zooms) = {
             let d = b.data.lock().await;
             let full = d.full.as_ref().ok_or_else(|| Error::NotConnected(key.into()))?;
-            let root = full.data.as_ref().and_then(|dd| dd.tiles.iter().find(|t| t.exists).map(|t| t.root.clone()));
+            let stores = full.data.as_ref().map(|dd| dd.tiles.clone()).unwrap_or_default();
+            let first = stores.iter().find(|t| t.exists).map(|t| t.root.clone());
+            let wanted = if run_root { b.ground_tiles.lock().unwrap_or_else(|p| p.into_inner()).clone() } else { None };
             let serial = full.identity.as_ref().and_then(|i| i.serial.clone()).unwrap_or_else(|| key.to_string());
-            (root, serial)
+            let (root, own) = match wanted {
+                Some(w) if Some(&w) != first.as_ref() => (Some(w), true),
+                _ => (first, false),
+            };
+            // the zooms the board's look found in this root (none known for a root only a run names)
+            let zooms: Vec<u32> = root
+                .as_ref()
+                .and_then(|r| stores.iter().find(|t| &t.root == r))
+                .map(|t| t.zooms.keys().filter_map(|k| k.parse().ok()).collect())
+                .unwrap_or_default();
+            (root, serial, own, zooms)
         };
         let Some(root) = root else { return Ok(None) };
-        let cache = self.data_dir.join("tiles").join(&serial).join(z.to_string()).join(x.to_string());
-        let ctype = |b: &[u8]| if b.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+        // another root than the map page's: its own cache folder, so the two never mix
+        let mut base = self.data_dir.join("tiles").join(&serial);
+        if own {
+            base = base.join(format!("r{:08x}", crc32fast::hash(root.as_bytes())));
+        }
+        if tilepyramid::made_here(z) && !zooms.contains(&z) {
+            return self.made_tile(&b, &root, &base, z, x, y).await;
+        }
+        Ok(self.board_tile(&b, &root, &base, z, x, y).await?.map(|bytes| {
+            let ct = tile_type(&bytes);
+            (bytes, ct)
+        }))
+    }
+
+    /// A tile of the board's store as it is there: from this computer's cache, else read once over SFTP.
+    async fn board_tile(&self, b: &Arc<Board>, root: &str, base: &Path, z: u32, x: u32, y: u32) -> Result<Option<Vec<u8>>> {
+        let cache = base.join(z.to_string()).join(x.to_string());
         let local = cache.join(format!("{y}.img"));
         if let Ok(bytes) = tokio::fs::read(&local).await {
-            let ct = ctype(&bytes);
-            return Ok(Some((bytes, ct)));
+            return Ok(Some(bytes));
         }
         let session = match &*b.link.lock().await {
             Link::Ssh { session, .. } => session.clone(),
@@ -866,11 +840,18 @@ impl Station {
             Ok(bytes) => {
                 let _ = tokio::fs::create_dir_all(&cache).await;
                 let _ = tokio::fs::write(&local, &bytes).await;
-                let ct = ctype(&bytes);
-                Ok(Some((bytes, ct)))
+                Ok(Some(bytes))
             }
             Err(_) => Ok(None),
         }
+    }
+
+    /// A zoom 16 or 17 tile made from the map's zoom 18 children (read like any board tile).
+    async fn made_tile(&self, b: &Arc<Board>, root: &str, base: &Path, z: u32, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
+        if matches!(&*b.link.lock().await, Link::Demo(_)) {
+            return Ok(None);
+        }
+        Ok(tilepyramid::made(base, z, x, y, |cx, cy| async move { self.board_tile(b, root, base, tilepyramid::NATIVE_ZOOM, cx, cy).await.ok().flatten() }).await)
     }
 
     // ─────────────────────────── actions ───────────────────────────
@@ -1226,6 +1207,15 @@ impl Station {
     }
 }
 
+/// The content type of a tile by its first bytes (BASIR names its JPEG tiles `.png`).
+fn tile_type(b: &[u8]) -> &'static str {
+    if b.starts_with(b"\x89PNG") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,6 +1316,59 @@ mod tests {
         st.disconnect("demo-vns").await;
         assert!(rec.events.lock().unwrap().contains(&"demo-vns:closed".to_string()));
         assert!(st.snapshot("demo-vns").await.is_none());
+    }
+
+    /// A recorder that keeps the ground views of each key.
+    #[derive(Default)]
+    struct Views(StdMutex<Vec<(String, Option<crate::ground::GroundView>)>>);
+    impl Events for Views {
+        fn snapshot(&self, _k: &str, _s: &Snapshot) {}
+        fn board_event(&self, _e: &BoardEvent) {}
+        fn scan_progress(&self, _d: usize, _t: usize) {}
+        fn live(&self, k: &str, v: &LiveView) {
+            self.0.lock().unwrap().push((k.to_string(), v.ground.clone()));
+        }
+        fn download(&self, _p: &download::Progress) {}
+    }
+
+    #[tokio::test]
+    async fn a_run_folder_on_this_computer_plays_and_stops() {
+        let rec = Arc::new(Views::default());
+        let st = Station::new(tmp(), rec.clone(), Arc::new(Vault::default()));
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ground/poori_desktop");
+        let dir = tmp().join("run_20261108_061545");
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+        }
+        // an empty folder is refused, with a reason
+        let empty = tmp();
+        assert!(st.replay_open(ReplaySource::Local { path: empty.display().to_string() }).await.is_err());
+        let info = st.replay_open(ReplaySource::Local { path: dir.display().to_string() }).await.unwrap();
+        assert_eq!(info.name, "run_20261108_061545");
+        assert!(info.frames > 500 && info.sent > 100, "{info:?}");
+        let key = format!("replay:{}", info.id);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        st.replay_control(&info.id, crate::ground::replay::ReplayCmd::Pause).await.unwrap();
+        st.replay_control(&info.id, crate::ground::replay::ReplayCmd::Seek { t: info.t0 + 60.0 }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        {
+            let v = rec.0.lock().unwrap();
+            let mine: Vec<&crate::ground::GroundView> = v.iter().filter(|x| x.0 == key).filter_map(|x| x.1.as_ref()).collect();
+            assert!(mine.len() >= 3, "{} views", mine.len());
+            assert!(mine[0].reset, "the first view starts the trails");
+            let last = mine.last().unwrap();
+            let r = last.replay.as_ref().unwrap();
+            assert!(!r.playing && (r.t - (info.t0 + 60.0)).abs() < 1e-6, "{r:?}");
+            assert!(last.frame.as_ref().map(|f| f.t <= r.t).unwrap_or(false));
+            assert!(mine.iter().any(|g| g.reset && g.trail.len() > 100), "the seek brought the history");
+        }
+        st.replay_close(&info.id).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let n = rec.0.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(rec.0.lock().unwrap().len(), n, "a closed replay sends nothing more");
+        assert!(st.replay_control(&info.id, crate::ground::replay::ReplayCmd::Play).await.is_err());
     }
 
     #[tokio::test]

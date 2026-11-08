@@ -270,6 +270,23 @@ async fn start_live(s: State<'_, AppState>, board_key: String) -> Res<()> {
     s.station.start_live(&board_key).await.map_err(Into::into)
 }
 
+/// A finished run on the ground-control page: its views come as `board-live` events keyed `replay:<id>`.
+#[tauri::command]
+async fn replay_open(s: State<'_, AppState>, source: station_core::station::ReplaySource) -> Res<station_core::ground::replay::ReplayInfo> {
+    s.station.replay_open(source).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn replay_control(s: State<'_, AppState>, id: String, cmd: station_core::ground::replay::ReplayCmd) -> Res<()> {
+    s.station.replay_control(&id, cmd).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn replay_close(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.replay_close(&id).await;
+    Ok(())
+}
+
 #[tauri::command]
 async fn stop_live(s: State<'_, AppState>, board_key: String) -> Res<()> {
     s.station.stop_live(&board_key).await;
@@ -887,6 +904,9 @@ pub fn run() {
             open_log_dir,
             start_live,
             stop_live,
+            replay_open,
+            replay_control,
+            replay_close,
             start_download,
             cancel_download,
             default_download_dir,

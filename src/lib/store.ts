@@ -8,7 +8,8 @@ import { en } from "../i18n/en";
 import { fa } from "../i18n/fa";
 import { api, asError } from "./api";
 import type { Lang } from "./format";
-import type { Action, ActionOutcome, AppInfo, BoardScan, ConnState, ConnectResult, DownloadProgress, ErrorInfo, LiveView, Observation, Profile, ProfileView, Snapshot, TrackPoint } from "./types";
+import { dropTrails, takeTrail } from "./ground";
+import type { Action, ActionOutcome, AppInfo, BoardScan, ConnState, ConnectResult, DownloadProgress, ErrorInfo, LiveView, Observation, Profile, ProfileView, Snapshot } from "./types";
 
 /** The places of the app: is the board ready, what it recorded, its map, its camera, the live view, what runs on it. */
 export type Page = "status" | "recordings" | "map" | "camera" | "live" | "software";
@@ -44,17 +45,10 @@ export interface BoardRuntime {
   step: "tcp" | "auth" | "probe" | null;
 }
 
-export interface LivePoint {
-  t: number;
-  hz: number | null;
-  tel: number | null;
-  match: number | null;
-}
-
 export interface LiveState {
   view: LiveView | null;
-  track: TrackPoint[];
-  history: LivePoint[];
+  /** When the view arrived (this computer's clock, s): a view that stops coming goes grey. */
+  at: number;
 }
 
 export interface Toast {
@@ -301,10 +295,9 @@ export const useStore = create<State>()(
       },
 
       applyLive(key, view) {
-        const cur = get().live[key] ?? { view: null, track: [], history: [] };
-        const track = view.new_points.length ? [...cur.track, ...view.new_points].slice(-6000) : cur.track;
-        const history = [...cur.history, { t: Date.now() / 1000, hz: view.mohajer_hz, tel: view.telemetry_hz, match: view.match_ratio }].slice(-1200);
-        set({ live: { ...get().live, [key]: { view, track, history } } });
+        // the trails live outside the store: thousands of points, appended ten times a second
+        takeTrail(key, view);
+        set({ live: { ...get().live, [key]: { view, at: Date.now() / 1000 } } });
       },
       requestAction(boardKey, action, onDone) {
         set({ actionRequest: { boardKey, action, onDone } });
@@ -331,6 +324,7 @@ export const useStore = create<State>()(
       clearLive(key) {
         const live = { ...get().live };
         delete live[key];
+        dropTrails(key);
         set({ live });
       },
 

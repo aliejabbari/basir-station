@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Activity, Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Loader2, Map as MapIcon, Moon, Network, Power, RefreshCw, RotateCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
+import { Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Loader2, Map as MapIcon, Moon, Network, Power, Radar, RefreshCw, RotateCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useI18n } from "../i18n";
@@ -14,7 +14,7 @@ const NAV: { page: Page; icon: ReactNode }[] = [
   { page: "recordings", icon: <FolderClock className="size-[18px]" /> },
   { page: "map", icon: <MapIcon className="size-[18px]" /> },
   { page: "camera", icon: <Camera className="size-[18px]" /> },
-  { page: "live", icon: <Activity className="size-[18px]" /> },
+  { page: "live", icon: <Radar className="size-[18px]" /> },
   { page: "software", icon: <FileCog className="size-[18px]" /> },
 ];
 
@@ -49,7 +49,8 @@ export function Sidebar() {
       <nav className="flex flex-1 flex-col gap-0.5 px-2.5">
         {NAV.map((n) => {
           const active = page === n.page;
-          const disabled = !connected;
+          // ground control also replays a run folder of this computer: open without a board
+          const disabled = !connected && n.page !== "live";
           return (
             <button
               key={n.page}

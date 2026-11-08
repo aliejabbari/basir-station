@@ -47,6 +47,9 @@ import type {
   KeyChange,
   KnownBoard,
   LiveView,
+  ReplayCmd,
+  ReplayInfo,
+  ReplaySource,
   LocalNet,
   LogTail,
   Plan,
@@ -112,7 +115,12 @@ export interface Backend {
   pickKeyFile(title: string): Promise<string | null>;
   startLive(boardKey: string): Promise<void>;
   stopLive(boardKey: string): Promise<void>;
+  /** Views of a board (`board_key`) and of replays (`replay:<id>`), ten a second. */
   onLive(cb: (boardKey: string, view: LiveView) => void): Promise<Unlisten>;
+  /** A finished run for the ground-control page: its views come through `onLive` as `replay:<id>`. */
+  replayOpen(source: ReplaySource): Promise<ReplayInfo>;
+  replayControl(id: string, cmd: ReplayCmd): Promise<void>;
+  replayClose(id: string): Promise<void>;
   /** Leaflet URL template of the board's own map tiles, or null without a desktop backend. */
   tileUrl(boardKey: string, platform: string): string | null;
   startDownload(boardKey: string, sources: string[], dest: string, preset: CopyPreset, maxRate: number): Promise<string>;
@@ -377,6 +385,9 @@ class TauriBackend implements Backend {
   startLive = (boardKey: string) => this.call<void>("start_live", { boardKey });
   stopLive = (boardKey: string) => this.call<void>("stop_live", { boardKey });
   onLive = (cb: (k: string, v: LiveView) => void) => this.on<{ board_key: string; view: LiveView }>("board-live", (p) => cb(p.board_key, p.view));
+  replayOpen = (source: ReplaySource) => this.call<ReplayInfo>("replay_open", { source });
+  replayControl = (id: string, cmd: ReplayCmd) => this.call<void>("replay_control", { id, cmd });
+  replayClose = (id: string) => this.call<void>("replay_close", { id });
   tileUrl = (boardKey: string, platform: string) => {
     const key = encodeURIComponent(boardKey);
     return platform.startsWith("windows") ? `http://tiles.localhost/${key}/{z}/{x}/{y}` : `tiles://localhost/${key}/{z}/{x}/{y}`;

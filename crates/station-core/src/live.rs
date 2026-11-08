@@ -5,7 +5,8 @@
 //! consumed, plus a heartbeat while waiting) and `telemetry` from Masih (`ui_serial.telemetry_hz`).
 //! The MOHAJER link is judged from the packet *counter* in `status` against time, never from
 //! the frame counter: a stuck or replayed frame counter used to make the old station call a
-//! healthy link dead. Everything is condensed into a `LiveView` a few times a second.
+//! healthy link dead. Everything is condensed into a `LiveView` ten times a second, with the
+//! ground-control picture of the run (`crate::ground`) in `ground`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -56,7 +57,7 @@ where
         let l = line.trim_end_matches(['\r', '\n']);
         if l.is_empty() {
             if !data.is_empty() {
-                if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                if let Some(v) = parse_payload(&data) {
                     if !on_msg(v) {
                         return Ok(());
                     }
@@ -73,15 +74,6 @@ where
         }
         // ": keepalive" comments and other fields are ignored
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
-pub struct TrackPoint {
-    pub t: f64,
-    pub lat: f64,
-    pub lon: f64,
-    /// 0 = INS (MOHAJER's position), 1 = corrected by a match, 2 = raw match
-    pub kind: u8,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -101,11 +93,11 @@ pub struct LiveView {
     pub match_ratio: Option<f64>,
     /// Status phases seen in the last 10 s, with counts ("MOHAJER rx", "waiting MOHAJER…", ...).
     pub phases: BTreeMap<String, u32>,
-    /// Track points added since the previous view.
-    pub new_points: Vec<TrackPoint>,
     pub messages: u64,
     /// Why there is no stream (the bridge is down, the tunnel failed, ...).
     pub error: Option<ErrorInfo>,
+    /// The ground-control picture of the run: input, camera footprint, matches, the sent fix.
+    pub ground: Option<crate::ground::GroundView>,
 }
 
 /// Turns the message stream into rates and a track. `now` is the station clock (Unix s).
@@ -117,20 +109,11 @@ pub struct Aggregator {
     counters: VecDeque<(f64, f64, f64, f64)>,
     tel_times: VecDeque<(f64, bool)>,
     phases: VecDeque<(f64, String)>,
-    pending: Vec<TrackPoint>,
-    last_point: Option<(f64, f64, u8)>,
     messages: u64,
 }
 
 fn num(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite())
-}
-
-fn valid_ll(lat: Option<f64>, lon: Option<f64>) -> Option<(f64, f64)> {
-    match (lat, lon) {
-        (Some(a), Some(b)) if a.abs() > 1e-6 && b.abs() > 1e-6 && a.abs() <= 90.0 && b.abs() <= 180.0 => Some((a, b)),
-        _ => None,
-    }
 }
 
 impl Aggregator {
@@ -157,42 +140,11 @@ impl Aggregator {
             Some("telemetry") => {
                 let matched = msg.get("match").and_then(|m| m.as_bool()).unwrap_or(false);
                 self.tel_times.push_back((now, matched));
-                let ins = valid_ll(num(&msg, "ins_lat"), num(&msg, "ins_lon"));
-                let cor = if msg.get("has_corrected").and_then(|x| x.as_bool()).unwrap_or(false) {
-                    valid_ll(num(&msg, "corrected_lat"), num(&msg, "corrected_lon"))
-                } else {
-                    None
-                };
-                if let Some((lat, lon)) = ins {
-                    self.add_point(now, lat, lon, 0);
-                }
-                if matched {
-                    if let Some((lat, lon)) = cor {
-                        self.add_point(now, lat, lon, 1);
-                    }
-                }
                 self.last_tel = Some((now, msg));
             }
             _ => {}
         }
         self.trim(now);
-    }
-
-    fn add_point(&mut self, t: f64, lat: f64, lon: f64, kind: u8) {
-        // INS points thinned to one per 0.5 s or 1 m; match points always kept
-        if kind == 0 {
-            if let Some((plat, plon, _)) = self.last_point.filter(|p| p.2 == 0) {
-                let d = ((lat - plat) * 111_000.0).hypot((lon - plon) * 111_000.0 * lat.to_radians().cos());
-                if d < 1.0 && self.pending.last().map(|p| t - p.t < 0.5).unwrap_or(false) {
-                    return;
-                }
-            }
-            self.last_point = Some((lat, lon, 0));
-        }
-        self.pending.push(TrackPoint { t, lat, lon, kind });
-        if self.pending.len() > 4000 {
-            self.pending.drain(..1000);
-        }
     }
 
     fn trim(&mut self, now: f64) {
@@ -207,7 +159,7 @@ impl Aggregator {
         }
     }
 
-    /// The view at `now`; takes the new track points.
+    /// The view at `now`.
     pub fn view(&mut self, now: f64, streaming: bool) -> LiveView {
         self.trim(now);
         let mut v = LiveView { streaming, since_unix: self.since, messages: self.messages, ..Default::default() };
@@ -238,65 +190,47 @@ impl Aggregator {
         for (_, p) in &self.phases {
             *v.phases.entry(p.clone()).or_default() += 1;
         }
-        v.new_points = std::mem::take(&mut self.pending);
         v
     }
 }
 
-// ─────────────────────────────── demo ───────────────────────────────
-
-/// A synthetic BASIR that flies the Kashan_2 route recorded in the fixture run.
-pub struct DemoFeed {
-    track: Vec<(f64, f64, f64)>,
-    i: usize,
-    packets: f64,
-    bytes: f64,
-    frame: u64,
-}
-
-const DEMO_TRACK: &str = include_str!("../../../fixtures/demo_track.json");
-
-impl Default for DemoFeed {
-    fn default() -> Self {
-        let track: Vec<(f64, f64, f64)> = serde_json::from_str::<Vec<[f64; 3]>>(DEMO_TRACK)
-            .map(|v| v.into_iter().map(|p| (p[0], p[1], p[2])).collect())
-            .unwrap_or_default();
-        DemoFeed { track, i: 0, packets: 0.0, bytes: 0.0, frame: 162_000 }
+/// One SSE `data:` payload. BASIR prints a non-finite double as `nan`/`inf` and the bridge's Python
+/// re-emits what it parsed as `NaN`/`Infinity`; neither is JSON, so such a value reads as null
+/// instead of costing the whole message.
+pub fn parse_payload(data: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(data) {
+        return Some(v);
     }
-}
-
-impl DemoFeed {
-    /// The messages of the next `dt` seconds.
-    pub fn step(&mut self, dt: f64) -> Vec<Value> {
-        let mut out = Vec::new();
-        if self.track.is_empty() {
-            return out;
+    const BARE: [&str; 8] = ["-Infinity", "Infinity", "-NaN", "NaN", "-nan", "nan", "-inf", "inf"];
+    let mut out = String::with_capacity(data.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i..].chars().next()?;
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += c.len_utf8();
+            continue;
         }
-        self.packets += 100.0 * dt;
-        self.bytes += 6800.0 * dt;
-        self.frame += (100.0 * dt) as u64;
-        out.push(serde_json::json!({
-            "type": "status", "state": "MOHAJER rx", "frame": self.frame, "match": false,
-            "mohajer_packets_rx": self.packets.round(), "serial_bytes_rx": self.bytes.round(),
-            "streamer_state": 1, "matchers_loaded": true, "enabled_matchers": 1, "dataset_hit": true,
-            "image_found": true, "duplicate_fc": false, "coalescing_active": false,
-            "link_invalid_frames": 0, "camera_miss_count": 0, "camera_restart_count": 0, "camera_error": ""
-        }));
-        self.i = (self.i + 1) % self.track.len();
-        let (lat, lon, agl) = self.track[self.i];
-        let matched = self.i % 10 < 7;
-        let e = 0.00004 * ((self.i as f64) / 7.0).sin();
-        out.push(serde_json::json!({
-            "type": "telemetry", "state": if matched { "TRACKING" } else { "LOST_WAIT" }, "frame": self.frame,
-            "match": matched, "matcher": "loma_trt", "ins_lat": lat + e, "ins_lon": lon - e, "ins_alt": agl + 900.0,
-            "has_ins_raw": true, "ins_raw_lat": lat + e, "ins_raw_lon": lon - e, "ins_raw_alt": agl + 900.0,
-            "has_raw": matched, "raw_lat": lat, "raw_lon": lon, "has_corrected": matched,
-            "corrected_lat": lat, "corrected_lon": lon, "offset_n": e * 111000.0, "offset_e": -e * 92000.0,
-            "stable_matches": if matched { 12 } else { 0 }, "seconds_since_match": if matched { 0.3 } else { 2.1 },
-            "camera_serial_dt_ms": 4.6, "agl_m": agl, "search_radius": 0.0, "ins_jumps": 0
-        }));
-        out
+        if c == '"' {
+            in_str = true;
+        } else if let Some(t) = BARE.iter().find(|t| data[i..].starts_with(**t)) {
+            out.push_str("null");
+            i += t.len();
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
     }
+    serde_json::from_str::<Value>(&out).ok()
 }
 
 #[cfg(test)]
@@ -324,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_track_and_match_ratio() {
+    fn telemetry_match_ratio() {
         let mut a = Aggregator::default();
         for i in 0..10 {
             let m = i % 2 == 0;
@@ -333,9 +267,16 @@ mod tests {
         }
         let v = a.view(10.5, true);
         assert_eq!(v.match_ratio, Some(0.5));
-        assert_eq!(v.new_points.iter().filter(|p| p.kind == 1).count(), 5);
-        assert!(v.new_points.iter().filter(|p| p.kind == 0).count() >= 9);
-        assert!(a.view(10.6, true).new_points.is_empty(), "points are handed over once");
+        assert!(v.telemetry.is_some() && v.telemetry_age_s.unwrap() < 0.1);
+    }
+
+    #[test]
+    fn a_nan_costs_the_value_not_the_message() {
+        let v = parse_payload(r#"{"type":"telemetry","ins_lat":nan,"agl_m":-inf,"note":"nan \"inf\" waiting MOHAJER…","x":NaN,"y":Infinity,"z":1.5}"#).unwrap();
+        assert!(v["ins_lat"].is_null() && v["agl_m"].is_null() && v["x"].is_null() && v["y"].is_null());
+        assert_eq!(v["note"], "nan \"inf\" waiting MOHAJER…", "strings are left alone, UTF-8 too");
+        assert_eq!(v["z"], 1.5);
+        assert!(parse_payload("{broken").is_none());
     }
 
     #[tokio::test]
@@ -361,17 +302,4 @@ mod tests {
         assert_eq!(got, vec!["status", "telemetry"]);
     }
 
-    #[test]
-    fn demo_feed_moves() {
-        let mut d = DemoFeed::default();
-        let mut a = Aggregator::default();
-        for i in 0..30 {
-            for m in d.step(0.25) {
-                a.push(i as f64 * 0.25, m);
-            }
-        }
-        let v = a.view(7.5, true);
-        assert!(v.mohajer_hz.unwrap() > 90.0);
-        assert!(!v.new_points.is_empty());
-    }
 }
