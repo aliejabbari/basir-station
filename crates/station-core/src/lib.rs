@@ -20,6 +20,7 @@ pub mod features;
 pub mod flash;
 pub mod fleet;
 pub mod gitsrc;
+pub mod ground;
 pub mod kit;
 pub mod live;
 pub mod maps;

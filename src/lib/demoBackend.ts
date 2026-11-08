@@ -51,6 +51,11 @@ import type {
   KeyChange,
   KnownBoard,
   LiveView,
+  GroundView,
+  ReplayCmd,
+  ReplayInfo,
+  ReplaySource,
+  TrailPt,
   LocalNet,
   LogTail,
   Plan,
@@ -81,6 +86,15 @@ interface DemoBoardData {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface DemoGround {
+  info: ReplayInfo;
+  run: NonNullable<GroundView["run"]>;
+  feed: GroundView["feed"];
+  marks: [number, number][];
+  duration: number;
+  views: { at: number; v: Record<string, unknown> }[];
+}
 
 export class BrowserBackend implements Backend {
   readonly kind = "browser" as const;
@@ -437,57 +451,51 @@ export class BrowserBackend implements Backend {
   };
 
   acceptHostKey = async () => {};
+  // ── ground control: a recorded board run (src/demo/ground.json, written by the real core:
+  // `cargo run -p station-core --example demo_ground`), played as the board's live view and as a replay
   private liveCbs = new Set<(k: string, v: LiveView) => void>();
   private liveTimers = new Map<string, number>();
+  private groundData: Promise<DemoGround> = import("../demo/ground.json").then((m) => m.default as unknown as DemoGround);
+  private replays = new Map<string, { t: number; playing: boolean; speed: number; last: number; cursor: number; timer: number; marksSent: boolean }>();
+  private replaySeq = 0;
+
+  /** The view of the demo run at `t` seconds into it; `from` is the view index already sent (its trail points too). */
+  private groundAt(d: DemoGround, t: number, from: number): { view: LiveView; cursor: number } {
+    let k = from;
+    const trail: TrailPt[] = [];
+    while (k + 1 < d.views.length && d.views[k + 1].at <= t) {
+      k++;
+      trail.push(...((d.views[k].v.trail as TrailPt[] | undefined) ?? []));
+    }
+    const base = d.views[Math.max(0, k)];
+    const dt = Math.max(0, t - base.at);
+    const g = { ...(base.v as unknown as GroundView), run: d.run, feed: d.feed, trail, reset: from < 0 };
+    if (g.frame) g.frame = { ...g.frame, age_s: g.frame.age_s + dt };
+    if (g.sent) g.sent = { ...g.sent, age_s: g.sent.age_s + dt };
+    const view: LiveView = {
+      streaming: true, since_unix: null, status: null, telemetry: null, status_age_s: null, telemetry_age_s: null, mohajer_hz: null,
+      serial_kbps: null, invalid_per_s: null, telemetry_hz: null, match_ratio: null, phases: {}, messages: 0, error: null, ground: g,
+    };
+    return { view, cursor: k };
+  }
+
   startLive = async (boardKey: string) => {
     if (this.liveTimers.has(boardKey)) return;
-    const track: [number, number, number][] = (await import("../../fixtures/demo_track.json")).default as [number, number, number][];
-    let i = 0;
-    let packets = 0;
-    let bytes = 0;
-    const tel: { t: number; m: boolean }[] = [];
-    const since = Date.now() / 1000;
+    const d = await this.groundData;
+    let start = Date.now() / 1000;
+    let cursor = -1;
     const id = window.setInterval(() => {
-      const now = Date.now() / 1000;
-      const pts = [];
-      for (let k = 0; k < 2; k++) {
-        i = (i + 1) % track.length;
-        const [lat, lon] = track[i];
-        const m = i % 10 < 7;
-        tel.push({ t: now, m });
-        const e = 0.00004 * Math.sin(i / 7);
-        pts.push({ t: now, lat: lat + e, lon: lon - e, kind: 0 });
-        if (m) pts.push({ t: now, lat, lon, kind: 1 });
+      let t = Date.now() / 1000 - start;
+      if (t > d.duration) {
+        start = Date.now() / 1000;
+        t = 0;
+        cursor = -1;
       }
-      while (tel.length && now - tel[0].t > 30) tel.shift();
-      packets += 25 + Math.round(Math.random() * 2 - 1);
-      bytes += 1700;
-      const [lat, lon, agl] = track[i];
-      const matched = i % 10 < 7;
-      const view: LiveView = {
-        streaming: true,
-        since_unix: since,
-        status: { type: "status", state: "MOHAJER rx", frame: 162000 + packets, mohajer_packets_rx: packets, serial_bytes_rx: bytes, link_invalid_frames: 0, camera_error: "" },
-        telemetry: {
-          type: "telemetry", state: matched ? "TRACKING" : "LOST_WAIT", match: matched, matcher: "loma_trt",
-          ins_lat: lat, ins_lon: lon, corrected_lat: lat, corrected_lon: lon, agl_m: agl,
-          seconds_since_match: matched ? 0.3 : 2.1, stable_matches: matched ? 12 : 0, camera_serial_dt_ms: 4.6, ins_jumps: 0,
-          offset_n: 4.4 * Math.sin(i / 7), offset_e: -3.7 * Math.sin(i / 7),
-        },
-        status_age_s: 0.05,
-        telemetry_age_s: 0.05,
-        mohajer_hz: 99 + Math.random() * 2,
-        serial_kbps: 54.4,
-        invalid_per_s: 0,
-        telemetry_hz: 8,
-        match_ratio: tel.filter((x) => x.m).length / Math.max(tel.length, 1),
-        phases: { "MOHAJER rx": 1000 },
-        new_points: pts,
-        messages: packets,
-        error: null,
-      };
-      this.liveCbs.forEach((cb) => cb(boardKey, view));
-    }, 250);
+      const r = this.groundAt(d, t, cursor);
+      cursor = r.cursor;
+      if (r.view.ground) r.view.ground = { ...r.view.ground, run: { ...d.run, alive: true }, feed: { ...d.feed, connected: true } };
+      this.liveCbs.forEach((cb) => cb(boardKey, r.view));
+    }, 100);
     this.liveTimers.set(boardKey, id);
   };
   stopLive = async (boardKey: string) => {
@@ -498,6 +506,53 @@ export class BrowserBackend implements Backend {
   onLive = async (cb: (k: string, v: LiveView) => void) => {
     this.liveCbs.add(cb);
     return () => this.liveCbs.delete(cb);
+  };
+  replayOpen = async (source: ReplaySource): Promise<ReplayInfo> => {
+    const d = await this.groundData;
+    await sleep(400);
+    const id = `demo-${++this.replaySeq}`;
+    const st = { t: 0, playing: true, speed: 1, last: Date.now() / 1000, cursor: -1, timer: 0, marksSent: false };
+    const key = `replay:${id}`;
+    st.timer = window.setInterval(() => {
+      const now = Date.now() / 1000;
+      if (st.playing) st.t = Math.min(d.duration, st.t + (now - st.last) * st.speed);
+      st.last = now;
+      if (st.t >= d.duration) st.playing = false;
+      const r = this.groundAt(d, st.t, st.cursor);
+      st.cursor = r.cursor;
+      const g = r.view.ground!;
+      g.replay = { t: d.info.t0 + st.t, t0: d.info.t0, t1: d.info.t0 + d.duration, playing: st.playing, speed: st.speed, frames: d.views.length, marks: st.marksSent ? [] : d.marks };
+      st.marksSent = true;
+      this.liveCbs.forEach((cb) => cb(key, r.view));
+    }, 100);
+    this.replays.set(id, st);
+    const name = source.kind === "local" ? source.path.split("/").pop() || d.info.name : source.dir.split("/").pop() || d.info.name;
+    return { ...d.info, id, name, dir: source.kind === "local" ? source.path : source.dir, t1: d.info.t0 + d.duration };
+  };
+  replayControl = async (id: string, cmd: ReplayCmd) => {
+    const st = this.replays.get(id);
+    const d = await this.groundData;
+    if (!st) throw { code: "not_found", message: id } as ErrorInfo;
+    if (cmd.op === "play") {
+      if (st.t >= d.duration) {
+        st.t = 0;
+        st.cursor = -1;
+        st.marksSent = false;
+      }
+      st.playing = true;
+    } else if (cmd.op === "pause") st.playing = false;
+    else if (cmd.op === "speed") st.speed = cmd.x;
+    else if (cmd.op === "seek") {
+      // rebuilt from the start: the trail up to that moment comes in one view
+      st.t = Math.max(0, Math.min(d.duration, cmd.t - d.info.t0));
+      st.cursor = -1;
+      st.marksSent = false;
+    }
+  };
+  replayClose = async (id: string) => {
+    const st = this.replays.get(id);
+    if (st) window.clearInterval(st.timer);
+    this.replays.delete(id);
   };
   tileUrl = () => null;
 

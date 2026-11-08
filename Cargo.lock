@@ -4709,6 +4709,7 @@ name = "station-core"
 version = "0.6.0"
 dependencies = [
  "crc32fast",
+ "flate2",
  "futures",
  "if-addrs",
  "md5 0.7.0",

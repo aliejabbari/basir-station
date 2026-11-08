@@ -75,6 +75,32 @@
   --c-info-soft: rgb(96 165 250 / 0.12);
 }
 
+/* ground control: instruments over satellite imagery stay dark in either theme */
+.gcs-dark {
+  color-scheme: dark;
+  --c-bg: #0a0e13;
+  --c-panel: #0d1218;
+  --c-card: #121922;
+  --c-raised: #19222e;
+  --c-line: #1f2a37;
+  --c-line-strong: #2c3a4c;
+  --c-fg: #e6edf5;
+  --c-muted: #9aabbd;
+  --c-dim: #64758a;
+  --c-accent: #22d3ee;
+  --c-accent-fg: #03222a;
+  --c-accent-soft: rgb(34 211 238 / 0.12);
+  --c-ok: #34d399;
+  --c-ok-soft: rgb(52 211 153 / 0.12);
+  --c-warn: #fbbf24;
+  --c-warn-soft: rgb(251 191 36 / 0.12);
+  --c-crit: #fb7185;
+  --c-crit-soft: rgb(251 113 133 / 0.13);
+  --c-info: #60a5fa;
+  --c-info-soft: rgb(96 165 250 / 0.12);
+  color: var(--c-fg);
+}
+
 :root[data-theme="light"] {
   color-scheme: light;
   --c-bg: #f3f5f8;

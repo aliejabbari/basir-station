@@ -20,6 +20,8 @@ if-addrs = "0.15"
 md5 = "0.7"
 crc32fast = "1"
 sha2 = "0.10"
+# the bundled demo runs and gzipped run files
+flate2 = "1"
 
 # Windows: which adapters are wired Ethernet (IfType, description) for the board search
 [target.'cfg(windows)'.dependencies]

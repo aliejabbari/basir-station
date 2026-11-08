@@ -12,7 +12,7 @@ import { useStore } from "./lib/store";
 import RecordingsPage from "./pages/Recordings";
 import SoftwarePage from "./pages/Software";
 import StatusPage from "./pages/Status";
-// the map and chart libraries load only when the Live page is opened
+// the map libraries load only when a page with a map is opened
 const LivePage = lazy(() => import("./pages/Live"));
 const MapPage = lazy(() => import("./pages/Map"));
 const CameraPage = lazy(() => import("./pages/Camera"));
@@ -123,6 +123,16 @@ export default function App() {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar />
+        {page === "live" ? (
+          // ground control fills the window: the map is the page (it works without a board, for replays)
+          <main ref={mainRef} className="relative min-h-0 flex-1 overflow-hidden">
+            <ErrorBoundary resetKey={`${page}${connected}`}>
+              <Suspense fallback={<div className="skeleton h-full" />}>
+                <LivePage />
+              </Suspense>
+            </ErrorBoundary>
+          </main>
+        ) : (
         <main ref={mainRef} className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[1360px] px-6 py-6">
             <NetworkBanner />
@@ -131,11 +141,6 @@ export default function App() {
               {!connected && <BoardsHome />}
               {connected && page === "status" && <StatusPage />}
               {connected && page === "recordings" && <RecordingsPage />}
-              {connected && page === "live" && (
-                <Suspense fallback={<div className="skeleton h-64" />}>
-                  <LivePage />
-                </Suspense>
-              )}
               {connected && page === "map" && (
                 <Suspense fallback={<div className="skeleton h-64" />}>
                   <MapPage />
@@ -150,6 +155,7 @@ export default function App() {
             </ErrorBoundary>
           </div>
         </main>
+        )}
       </div>
       <DownloadsDock />
       <Wizard />
