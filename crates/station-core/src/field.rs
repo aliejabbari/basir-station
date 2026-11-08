@@ -742,6 +742,46 @@ mod tests {
         assert_eq!(a("/home/vns/Desktop/Important_temp/run_outputs/run_20260907_123456_170", "/x", None), None);
     }
 
+    fn fixture() -> ProbeReport {
+        let p = format!("{}/../../fixtures/probe_vns_full.json", env!("CARGO_MANIFEST_DIR"));
+        ProbeReport::parse(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_a_board_that_runs_its_serial_hil_config_can_be_switched() {
+        // vns as it was read: BASIR runs the flight config through the Basir_HIL link
+        let r = fixture();
+        assert_eq!(mode(&r), (Mode::Flight, Some("flight_active")));
+        let v = view(&r, None, FieldBoard::default(), "connected");
+        assert_eq!((v.mode, v.read_only, v.running_config.as_deref()), (Mode::Flight, Some("flight_active"), Some("serial_hil_imx_flight.cfg")));
+        assert!(!v.basir_runs_it, "BASIR runs the flight config, not the serial HIL");
+        assert_eq!(v.current.as_ref().and_then(|c| c.name.as_deref()), Some("Kashan_2"), "what the serial-HIL config would replay is shown");
+        // the camera logger records instead of BASIR
+        let mut l = r.clone();
+        for u in l.services.as_mut().unwrap().units.iter_mut() {
+            match u.name.as_deref() {
+                Some("camera_logger.service") => {
+                    u.active = Some("active".into());
+                    u.enabled = Some("enabled".into());
+                }
+                Some("basir-hil.service") => u.active = Some("inactive".into()),
+                _ => {}
+            }
+        }
+        assert_eq!(mode(&l), (Mode::Logger, Some("logger")));
+        // no BASIR service at all
+        let mut n = r.clone();
+        n.services.as_mut().unwrap().units.retain(|u| u.name.as_deref() != Some("basir-hil.service"));
+        assert_eq!(mode(&n), (Mode::NoBasir, Some("no_basir")));
+        // a plan on any of them is refused before it reads anything
+        for b in [&r, &l, &n] {
+            let mut p = actions::empty_plan(b, Action::SwitchHilDataset { data_file: "/x/timestamps.txt".into(), images_dir: None, tiles_root: None, dem_path: None });
+            let e = plan_switch(b, &mut p, &SwitchRequest { data_file: "/x/timestamps.txt".into(), ..Default::default() }, &[]).unwrap_err();
+            assert_eq!(e.code(), "field.read_only");
+            assert!(p.steps.is_empty());
+        }
+    }
+
     fn info(name: &str, maps: &[(&str, u64)], dems: &[(&str, u64)]) -> HilDatasetInfo {
         let file = format!("/home/vns/Desktop/moj/data/{name}/timestamps.txt");
         HilDatasetInfo {

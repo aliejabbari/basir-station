@@ -1,5 +1,7 @@
 # Builds the BASIR Station installers for Windows (.exe) and Ubuntu (.deb)
-# on GitHub's machines, on every pushed tag v* or by hand (Actions > build > Run workflow).
+# on GitHub's machines, on every pushed tag v* or by hand (Actions > build > Run workflow),
+# and the installers of BASIR Station HIL, the field edition (job `field`), with the boards'
+# candidate passwords from the repository secret BASIR_FIELD_PASSWORDS.
 name: build
 
 on:
@@ -65,7 +67,10 @@ jobs:
         run: pip3 install numpy "opencv-python-headless==4.10.0.84"
 
       - name: Core tests
-        run: cargo test -p station-core
+        shell: bash
+        run: |
+          cargo test -p station-core
+          cargo test -p basir-station
 
       - name: Bundle
         run: npx tauri build
@@ -109,3 +114,123 @@ jobs:
           files=(target/release/bundle/nsis/*.exe target/release/bundle/deb/*.deb)
           echo "uploading: ${files[*]}"
           gh release upload "${{ github.ref_name }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
+
+  # BASIR Station HIL, the field edition: its own installers (product name, bundle identifier, install folder,
+  # shortcuts and uninstaller of its own), built like the full app's (static CRT, offline WebView2, per-user).
+  # The boards' candidate passwords come from the repository secret BASIR_FIELD_PASSWORDS (one per line) and
+  # go into the program only; nothing prints them, and the build stops without them.
+  field:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-22.04
+            name: ubuntu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ubuntu build packages
+        if: matrix.name == 'ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: field
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: The boards' passwords are set
+        shell: bash
+        env:
+          BASIR_FIELD_PASSWORDS: ${{ secrets.BASIR_FIELD_PASSWORDS }}
+        run: |
+          if [ -z "$BASIR_FIELD_PASSWORDS" ]; then
+            echo "::error::The repository secret BASIR_FIELD_PASSWORDS is not set (Settings > Secrets and variables > Actions): one candidate password per line."
+            exit 1
+          fi
+          echo "candidate passwords: $(printf '%s\n' "$BASIR_FIELD_PASSWORDS" | grep -c '[^[:space:]]')"
+
+      - name: Field edition tests
+        shell: bash
+        run: |
+          cargo test -p station-core --lib field
+          cargo test -p basir-station --features field
+          npm run test:field-bundle
+
+      - name: Bundle
+        env:
+          BASIR_FIELD_PASSWORDS: ${{ secrets.BASIR_FIELD_PASSWORDS }}
+        run: npx tauri build --config src-tauri/tauri.field.conf.json
+
+      # installed the way an operator does (silent, per user, no admin), next to nothing of the full Station:
+      # no VC++ runtime needed, it starts and stays up, its data has its own folder, and it uninstalls
+      - name: Install, start and uninstall on Windows
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "target/release/bundle/nsis/*HIL*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "no BASIR Station HIL installer was built" }
+          Write-Host "installer: $($setup.Name)"
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA" -Recurse -Filter "basir-station-hil.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "the program was not installed" }
+          Write-Host "installed: $($exe.FullName)"
+          if (-not (Test-Path (Join-Path $exe.DirectoryName "uninstall.exe"))) { throw "no uninstaller beside the program" }
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin /dependents $exe.FullName
+          Write-Host ($deps -join "`n")
+          if ($deps -match "VCRUNTIME140") { throw "still needs the VC++ runtime" }
+          $p = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "the program exited with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "started and stayed up for 15 s"
+          if (-not (Test-Path "$env:LOCALAPPDATA\ir.basir.station.hil")) { throw "no data folder of its own" }
+          if (Test-Path "$env:LOCALAPPDATA\ir.basir.station") { throw "it wrote into the full Station's folder" }
+          Start-Sleep -Seconds 2
+          Start-Process (Join-Path $exe.DirectoryName "uninstall.exe") -ArgumentList "/S" -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path $exe.FullName); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $exe.FullName) { throw "the uninstaller left the program" }
+          Write-Host "uninstalled"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: basir-station-hil-${{ matrix.name }}
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+      # a tag build puts its installers on the tag's release, beside the full app's (their names say HIL)
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(target/release/bundle/nsis/*HIL*.exe target/release/bundle/deb/*HIL*.deb)
+          echo "uploading: ${files[*]}"
+          gh release upload "${{ github.ref_name }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
+
+      # the program carries the passwords (masked): its build is not kept in the cache
+      - name: Leave no field build in the cache
+        if: always()
+        shell: bash
+        run: |
+          rm -rf target/release/bundle target/release/basir-station* target/release/build/basir-station-* \
+            target/release/deps/*basir_station* target/release/.fingerprint/basir-station-*
