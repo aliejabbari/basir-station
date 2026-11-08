@@ -130,6 +130,7 @@ impl Station {
                 files: plan.entries.clone(),
                 est_bytes: plan.bytes,
                 fix_meta: false,
+                meta_zooms: None,
                 mode: maptransfer::Mode::Raw,
                 overwrite: false,
             };

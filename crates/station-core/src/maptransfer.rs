@@ -88,6 +88,9 @@ pub struct Spec {
     pub est_bytes: u64,
     /// Re-derive the target's metadata.json at the end.
     pub fix_meta: bool,
+    /// With `fix_meta`: name exactly these levels in metadata.json (minzoom/maxzoom = their range)
+    /// instead of every level on disk, and do it even when nothing new arrived.
+    pub meta_zooms: Option<Vec<u32>>,
     pub mode: Mode,
     /// Replace good files the target already has (otherwise they are kept and compared).
     pub overwrite: bool,
@@ -212,10 +215,11 @@ pub async fn run(spec: Spec, mut cancel: watch::Receiver<bool>, report: &(dyn Fn
     }
     // even after a cancel the tiles that arrived are real, so the metadata follows them
     let arrived = if spec.mode == Mode::Raw { p.files_done } else { p.verified.saturating_sub(p.kept) };
-    if spec.fix_meta && arrived > 0 {
+    let limited = spec.meta_zooms.as_ref().filter(|z| !z.is_empty());
+    if spec.fix_meta && (arrived > 0 || (limited.is_some() && p.state == "done")) {
         p.phase = "meta".into();
         report(&p);
-        match fix_meta(&spec.dst).await {
+        match fix_meta_for(&spec.dst, limited.map(|z| z.as_slice())).await {
             Ok(m) => p.meta = Some(m),
             Err(e) => p.meta = Some(format!("metadata.json: {e}")),
         }
@@ -228,9 +232,16 @@ pub async fn run(spec: Spec, mut cancel: watch::Receiver<bool>, report: &(dyn Fn
 
 /// Rewrite metadata.json from the tiles present (the old one is kept as metadata.json.bak).
 pub async fn fix_meta(side: &Side) -> Result<String> {
+    fix_meta_for(side, None).await
+}
+
+/// `fix_meta`, or with `only` a metadata.json naming exactly those levels (`maps::derive_meta_for`).
+pub async fn fix_meta_for(side: &Side, only: Option<&[u32]>) -> Result<String> {
+    let zl = only.filter(|z| !z.is_empty()).map(|z| z.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
     match side {
         Side::Board { session, root } => {
-            let out = session.exec(&format!("python3 - --fix-meta {}", shell_quote(root)), Some(MAPS_SCRIPT.as_bytes()), std::time::Duration::from_secs(900)).await?;
+            let extra = zl.as_ref().map(|z| format!(" --zooms {}", shell_quote(z))).unwrap_or_default();
+            let out = session.exec(&format!("python3 - --fix-meta {}{extra}", shell_quote(root)), Some(MAPS_SCRIPT.as_bytes()), std::time::Duration::from_secs(900)).await?;
             if out.ok() {
                 Ok(out.stdout_text().trim().to_string())
             } else {
@@ -239,9 +250,10 @@ pub async fn fix_meta(side: &Side) -> Result<String> {
         }
         Side::Local(root) => {
             let root = root.clone();
+            let only: Option<Vec<u32>> = only.filter(|z| !z.is_empty()).map(|z| z.to_vec());
             tokio::task::spawn_blocking(move || {
                 let idx = maps::scan_local(&root, &|_, _| {});
-                let meta = maps::derive_meta(&idx).ok_or_else(|| Error::Other("no tiles".into()))?;
+                let meta = maps::derive_meta_for(&idx, only.as_deref()).ok_or_else(|| Error::Other("no tiles".into()))?;
                 // the same minimal reader BASIR uses must find what was written
                 let text = serde_json::to_string_pretty(&meta).unwrap_or_default();
                 let path = root.join("metadata.json");
@@ -1278,7 +1290,7 @@ mod tests {
         }
         files.push("18/7/7.png".into()); // vanished meanwhile: skipped, not fatal
         let (_tx, rx) = watch::channel(false);
-        let spec = Spec { id: "t".into(), src: Side::Local(a.clone()), dst: Side::Local(b.clone()), files: files.clone(), est_bytes: 1213, fix_meta: true, mode: Mode::Raw, overwrite: false };
+        let spec = Spec { id: "t".into(), src: Side::Local(a.clone()), dst: Side::Local(b.clone()), files: files.clone(), est_bytes: 1213, fix_meta: true, meta_zooms: None, mode: Mode::Raw, overwrite: false };
         let p = run(spec, rx, &|_| {}).await;
         assert_eq!(p.state, "done", "{:?}", p.error);
         for f in &files[..4] {
@@ -1318,7 +1330,7 @@ mod tests {
         files.extend((1..=4).map(|i| format!("18/200/{i}.png")));
         files.push("18/200/9.png".into());
         let (_tx, rx) = watch::channel(false);
-        let spec = Spec { id: "s".into(), src: Side::Local(a.clone()), dst: Side::Local(b.clone()), files, est_bytes: 0, fix_meta: true, mode: Mode::Tiles, overwrite: false };
+        let spec = Spec { id: "s".into(), src: Side::Local(a.clone()), dst: Side::Local(b.clone()), files, est_bytes: 0, fix_meta: true, meta_zooms: None, mode: Mode::Tiles, overwrite: false };
         let p = run(spec, rx, &|_| {}).await;
         assert_eq!(p.state, "done", "{:?}", p.error);
         assert_eq!((p.sent, p.verified, p.kept, p.rejected_source, p.rejected_target, p.mismatched, p.lost, p.vanished), (30, 30, 1, 4, 0, 0, 0, 1), "{:?}", p.problems);

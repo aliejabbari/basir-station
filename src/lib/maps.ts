@@ -1,6 +1,7 @@
 // Tile arithmetic for the map page: the same run-length index the core compares, read here only to
 // draw it (cell fill per screen tile) and to pick real tiles as the imagery under the coverage.
 
+import { regionCols } from "./region";
 import type { Region, Runs, TileIndex, ZoomCompare, ZoomIndex } from "./types";
 
 export const tile2lon = (x: number, z: number) => (x / 2 ** z) * 360 - 180;
@@ -181,49 +182,6 @@ export const zoomsOf = (idx: TileIndex | null | undefined) =>
 
 // ─── the core's comparison, for the browser demo only ───
 
-function regionCols(region: Region, z: number): Cols | null {
-  if (region.kind === "all") return null;
-  const m: Cols = new Map();
-  if (region.kind === "box") {
-    const [w, s, e, n] = region.bbox;
-    const xa = lon2tile(w, z);
-    const xb = lon2tile(e, z);
-    const ya = lat2tile(n, z);
-    const yb = lat2tile(s, z);
-    for (let x = Math.min(xa, xb); x <= Math.max(xa, xb); x++) m.set(x, [[Math.min(ya, yb), Math.max(ya, yb)]]);
-    return m;
-  }
-  const r = region.ring;
-  let last: [number, number] | null = null;
-  for (const [lat, lon] of region.points) {
-    const tx = lon2tile(lon, z);
-    const ty = lat2tile(lat, z);
-    // filled between points, one step per tile, as the core does
-    const steps = last ? Math.max(Math.abs(tx - last[0]), Math.abs(ty - last[1])) : 0;
-    for (let s = 0; s <= steps; s++) {
-      const cx = last && steps ? last[0] + Math.trunc(((tx - last[0]) * s) / steps) : tx;
-      const cy = last && steps ? last[1] + Math.trunc(((ty - last[1]) * s) / steps) : ty;
-      for (let x = cx - r; x <= cx + r; x++) {
-        const rs = m.get(x) ?? [];
-        rs.push([cy - r, cy + r]);
-        m.set(x, rs);
-      }
-    }
-    last = [tx, ty];
-  }
-  for (const [x, rs] of m) {
-    rs.sort((p, q) => p[0] - q[0]);
-    const merged: Runs = [];
-    for (const q of rs) {
-      const last = merged[merged.length - 1];
-      if (last && q[0] <= last[1] + 1) last[1] = Math.max(last[1], q[1]);
-      else merged.push([q[0], q[1]]);
-    }
-    m.set(x, merged);
-  }
-  return m;
-}
-
 const clip = (c: Cols, reg: Cols | null): Cols => {
   if (!reg) return c;
   const out: Cols = new Map();
@@ -253,6 +211,14 @@ const and = (a: Cols, b: Cols): Cols => {
   }
   return out;
 };
+
+/** Tiles of a region at zoom z that none of the indexes holds (`maps::holes`); null for the whole map. */
+export function holesOf(region: Region, z: number, copies: (TileIndex | null | undefined)[]): Cols | null {
+  let left = regionCols(region, z);
+  if (!left) return null;
+  for (const c of copies) if (c) left = sub(left, colsOf(c.zooms[String(z)]));
+  return left;
+}
 
 export function compare(source: TileIndex, target: TileIndex | null, region: Region): ZoomCompare[] {
   const zs = new Set([...zoomsOf(source), ...zoomsOf(target)]);

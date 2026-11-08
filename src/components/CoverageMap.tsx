@@ -1,11 +1,27 @@
 import "leaflet/dist/leaflet.css";
 
 import L from "leaflet";
-import { BoxSelect, Globe, Image as ImageIcon, Maximize } from "lucide-react";
+import { BoxSelect, Globe, Image as ImageIcon, Maximize, Pentagon, Route, SquareDashed, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cellGrid, colsOf, nearestTile, type Cols } from "../lib/maps";
-import type { ZoomIndex } from "../lib/types";
+import { zoneRings } from "../lib/region";
+import type { AreaShape, LatLon, ZoomIndex } from "../lib/types";
+
+/** What a click on the map does: nothing (pan, select), or draw a shape. */
+export type DrawTool = "none" | "polygon" | "route" | "rect" | "hole";
+
+export interface DrawLabels {
+  polygon: string;
+  route: string;
+  rect: string;
+  hole: string;
+  remove: string;
+  hint: Record<Exclude<DrawTool, "none">, string>;
+  editHint: string;
+  holes: string;
+  area: string;
+}
 
 /** One copy of the map as drawn: its tiles at the shown zoom and where its imagery comes from. */
 export interface Layer {
@@ -40,9 +56,17 @@ export function CoverageMap({
   dems,
   route,
   corridor,
-  box,
-  onBox,
+  shapes,
+  selected,
+  onSelect,
+  onShapes,
+  tool,
+  onTool,
+  newShape,
+  holes,
+  fitTo,
   labels,
+  draw,
 }: {
   z: number;
   a: Layer;
@@ -53,20 +77,33 @@ export function CoverageMap({
   route: [number, number][] | null;
   /** The corridor around the route that a copy covers, as [lat, lon] rings (`corridorRings`). */
   corridor?: [number, number][][] | null;
-  box: [number, number, number, number] | null;
-  onBox: (bbox: [number, number, number, number] | null) => void;
+  /** The area selection, drawn and editable (null: no drawing on this map). */
+  shapes: AreaShape[] | null;
+  selected: string | null;
+  onSelect: (id: string | null) => void;
+  onShapes: (next: AreaShape[]) => void;
+  tool: DrawTool;
+  onTool: (t: DrawTool) => void;
+  /** A new shape of this kind from these points (the page names it and picks its widths). */
+  newShape: (kind: "polygon" | "route" | "rect", pts: LatLon[]) => AreaShape;
+  /** Tiles of the area at zoom z that no copy has, drawn red. */
+  holes: Cols | null;
+  /** Show this box (west, south, east, north) whenever `key` changes. */
+  fitTo: { bbox: [number, number, number, number]; key: number } | null;
   labels: { both: string; a: string; b: string; onlyA: string; imagery: string; satellite: string; select: string; fit: string; dem: string; route: string; corridor?: string };
+  draw: DrawLabels;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const cover = useRef<L.GridLayer | null>(null);
   const ground = useRef<L.GridLayer | null>(null);
   const overlays = useRef<L.LayerGroup | null>(null);
-  const boxLayer = useRef<L.Rectangle | null>(null);
+  const shapeLayer = useRef<L.LayerGroup | null>(null);
+  const handleLayer = useRef<L.LayerGroup | null>(null);
+  const holeLayer = useRef<L.GridLayer | null>(null);
   const [imagery, setImagery] = useState(!basemap);
   const [satellite, setSatellite] = useState(true);
   const sat = useRef<L.TileLayer | null>(null);
-  const [selecting, setSelecting] = useState(false);
   const colsA = useMemo(() => colsOf(a.zi), [a.zi]);
   const colsB = useMemo(() => (b ? colsOf(b.zi) : null), [b]);
 
@@ -75,6 +112,8 @@ export function CoverageMap({
     const m = L.map(host.current, { zoomControl: true, attributionControl: false, minZoom: 3, maxZoom: 20, zoomSnap: 0.5, preferCanvas: true });
     m.setView([32.6, 51.7], 9);
     overlays.current = L.layerGroup().addTo(m);
+    shapeLayer.current = L.layerGroup().addTo(m);
+    handleLayer.current = L.layerGroup().addTo(m);
     map.current = m;
     return () => {
       m.remove();
@@ -254,34 +293,273 @@ export function CoverageMap({
     if (route?.length) L.polyline(route, { color: "#f472b6", weight: 3, opacity: 0.95 }).bindTooltip(labels.route).addTo(g);
   }, [dems, route, corridor, labels.dem, labels.route]);
 
-  // the selected box
+  // the holes: tiles of the area nobody has, red
   useEffect(() => {
     const m = map.current;
     if (!m) return;
-    boxLayer.current?.remove();
-    boxLayer.current = null;
-    if (box) {
-      const [w, s, e, n] = box;
-      boxLayer.current = L.rectangle(
-        [
-          [s, w],
-          [n, e],
-        ],
-        { color: "#ffffff", weight: 2, fillOpacity: 0.06 },
-      ).addTo(m);
-    }
-  }, [box]);
+    holeLayer.current?.remove();
+    holeLayer.current = null;
+    if (!holes?.size) return;
+    const Holes = L.GridLayer.extend({
+      createTile(coords: L.Coords) {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 256;
+        const ctx = canvas.getContext("2d")!;
+        const g = cellGrid(coords.z, coords.x, coords.y, z, holes, null);
+        const cell = 256 / g.c;
+        const full = g.k * g.k;
+        for (let i = 0; i < g.c; i++)
+          for (let j = 0; j < g.c; j++) {
+            const f = g.a[i * g.c + j] / full;
+            if (f <= 0) continue;
+            ctx.fillStyle = `rgba(239,68,68,${(0.35 + 0.45 * Math.min(1, f)).toFixed(3)})`;
+            ctx.fillRect(j * cell, i * cell, cell, cell);
+          }
+        return canvas;
+      },
+    });
+    holeLayer.current = new (Holes as unknown as new (o: L.GridLayerOptions) => L.GridLayer)({ maxZoom: 20, updateWhenZooming: false, zIndex: 5 });
+    holeLayer.current.addTo(m);
+  }, [holes, z]);
 
-  // drawing a box: press, drag, release
+  // a box to show (an imported or chosen area)
   useEffect(() => {
     const m = map.current;
-    if (!m || !selecting) return;
+    if (!m || !fitTo) return;
+    const [w, s, e, n] = fitTo.bbox;
+    m.fitBounds(
+      [
+        [s, w],
+        [n, e],
+      ],
+      { padding: [30, 30], maxZoom: 17 },
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitTo?.key]);
+
+  // the area's shapes; the selected one with its handles
+  const live = useRef<{ shapes: AreaShape[] }>({ shapes: shapes ?? [] });
+  live.current.shapes = shapes ?? [];
+  useEffect(() => {
+    const g = shapeLayer.current;
+    const hg = handleLayer.current;
+    const m = map.current;
+    if (!g || !hg || !m) return;
+    g.clearLayers();
+    hg.clearLayers();
+    if (!shapes) return;
+    const interactive = tool === "none";
+    const geom: Record<string, L.Polyline<GeoJSON.Geometry>> = {};
+    for (const sh of shapes) {
+      const on = sh.id === selected;
+      const color = on ? "#fde047" : "#ffffff";
+      const zone = zoneRings(sh);
+      if (zone.length) L.polygon(zone.map((r) => [r]), { color, weight: 1, opacity: 0.55, dashArray: "4 4", fillOpacity: on ? 0.1 : 0.06, fillRule: "nonzero", interactive: false }).addTo(g);
+      let layer: L.Polyline<GeoJSON.Geometry>;
+      if (sh.kind === "polygon") layer = L.polygon(sh.rings, { color, weight: on ? 3 : 2, fillOpacity: on ? 0.12 : 0.07, fillRule: "evenodd", interactive });
+      else if (sh.kind === "rect") {
+        const [w, s, e, n] = sh.bbox;
+        layer = L.polygon([[s, w], [s, e], [n, e], [n, w]], { color, weight: on ? 3 : 2, fillOpacity: on ? 0.12 : 0.07, interactive });
+      } else layer = L.polyline(sh.points, { color, weight: on ? 4 : 3, opacity: 0.95, interactive });
+      layer.bindTooltip(sh.name, { sticky: true });
+      layer.on("click", (e: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(e);
+        onSelect(sh.id);
+      });
+      layer.addTo(g);
+      geom[sh.id] = layer;
+    }
+    const sel = shapes.find((x) => x.id === selected);
+    if (!sel || tool !== "none") return;
+    // handles: corners to drag, midpoints to add a corner, right-click a corner to remove it
+    const dot = (main: boolean) =>
+      L.divIcon({
+        className: "",
+        iconSize: main ? [14, 14] : [10, 10],
+        html: `<div style="width:100%;height:100%;border-radius:50%;background:${main ? "#fde047" : "rgba(253,224,71,.45)"};border:2px solid #111827;box-shadow:0 0 0 1px #fde047;cursor:${main ? "move" : "copy"}"></div>`,
+      });
+    const commit = (next: AreaShape) => onShapes(live.current.shapes.map((x) => (x.id === next.id ? next : x)));
+    const rings: LatLon[][] = sel.kind === "polygon" ? sel.rings : sel.kind === "corridor" ? [sel.points] : [];
+    const closed = sel.kind === "polygon";
+    if (sel.kind === "rect") {
+      const [w, s, e, n] = sel.bbox;
+      const corners: LatLon[] = [
+        [s, w],
+        [s, e],
+        [n, e],
+        [n, w],
+      ];
+      corners.forEach((c, i) => {
+        const mk = L.marker(c, { icon: dot(true), draggable: true, keyboard: false }).addTo(hg);
+        const opposite = corners[(i + 2) % 4];
+        const box = (ll: L.LatLng): [number, number, number, number] => [Math.min(ll.lng, opposite[1]), Math.min(ll.lat, opposite[0]), Math.max(ll.lng, opposite[1]), Math.max(ll.lat, opposite[0])];
+        mk.on("drag", (ev) => {
+          const [w2, s2, e2, n2] = box((ev as L.LeafletMouseEvent).latlng);
+          (geom[sel.id] as L.Polygon).setLatLngs([[s2, w2], [s2, e2], [n2, e2], [n2, w2]]);
+        });
+        mk.on("dragend", () => commit({ ...sel, bbox: box(mk.getLatLng()) }));
+      });
+      return;
+    }
+    rings.forEach((ring, ri) => {
+      const pts = ring.slice();
+      const minPts = closed ? 3 : 2;
+      const setRing = (r: LatLon[]): AreaShape =>
+        sel.kind === "polygon" ? { ...sel, rings: sel.rings.map((x, k) => (k === ri ? r : x)) } : sel.kind === "corridor" ? { ...sel, points: r } : sel;
+      const redraw = (r: LatLon[]) => {
+        const l = geom[sel.id];
+        if (sel.kind === "polygon") (l as L.Polygon).setLatLngs(sel.rings.map((x, k) => (k === ri ? r : x)));
+        else l.setLatLngs(r);
+      };
+      pts.forEach((p, i) => {
+        const mk = L.marker(p, { icon: dot(true), draggable: true, keyboard: false }).addTo(hg);
+        mk.on("drag", (ev) => {
+          const ll = (ev as L.LeafletMouseEvent).latlng;
+          const r = pts.slice();
+          r[i] = [ll.lat, ll.lng];
+          redraw(r);
+        });
+        mk.on("dragend", () => {
+          const ll = mk.getLatLng();
+          const r = pts.slice();
+          r[i] = [ll.lat, ll.lng];
+          commit(setRing(r));
+        });
+        mk.on("contextmenu", (ev) => {
+          L.DomEvent.stopPropagation(ev);
+          if (pts.length <= minPts) return;
+          commit(setRing(pts.filter((_, k) => k !== i)));
+        });
+      });
+      const n = closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < n; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        const mid: LatLon = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        const mk = L.marker(mid, { icon: dot(false), draggable: true, keyboard: false }).addTo(hg);
+        const withNew = (ll: L.LatLng) => [...pts.slice(0, i + 1), [ll.lat, ll.lng] as LatLon, ...pts.slice(i + 1)];
+        mk.on("drag", (ev) => redraw(withNew((ev as L.LeafletMouseEvent).latlng)));
+        mk.on("dragend", () => commit(setRing(withNew(mk.getLatLng()))));
+        mk.on("click", (ev) => {
+          L.DomEvent.stopPropagation(ev);
+          commit(setRing(withNew(mk.getLatLng())));
+        });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapes, selected, tool]);
+
+  // a click on empty ground lets go of the selected shape
+  useEffect(() => {
+    const m = map.current;
+    if (!m || tool !== "none") return;
+    const click = () => onSelect(null);
+    m.on("click", click);
+    return () => {
+      m.off("click", click);
+    };
+  }, [tool, onSelect]);
+
+  // the selected shape goes with Delete
+  useEffect(() => {
+    if (tool !== "none" || !selected) return;
+    const key = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (e.key === "Delete") {
+        onShapes(live.current.shapes.filter((x) => x.id !== selected));
+        onSelect(null);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [tool, selected, onShapes, onSelect]);
+
+  // drawing a polygon, a hole or a route: click by click; double-click or Enter ends it,
+  // Backspace takes the last corner back, Escape gives up
+  useEffect(() => {
+    const m = map.current;
+    if (!m || (tool !== "polygon" && tool !== "route" && tool !== "hole")) return;
+    m.doubleClickZoom.disable();
+    const pts: LatLon[] = [];
+    const g = L.layerGroup().addTo(m);
+    let cursor: L.LatLng | null = null;
+    const closed = tool !== "route";
+    const paint = () => {
+      g.clearLayers();
+      const line: LatLon[] = cursor ? [...pts, [cursor.lat, cursor.lng]] : pts.slice();
+      if (closed && line.length >= 3) L.polygon(line, { color: "#fde047", weight: 2, dashArray: "5 5", fillOpacity: 0.08, interactive: false }).addTo(g);
+      else if (line.length >= 2) L.polyline(line, { color: "#fde047", weight: 3, dashArray: "5 5", interactive: false }).addTo(g);
+      pts.forEach((p, i) => L.circleMarker(p, { radius: i === 0 ? 6 : 4, color: "#111827", weight: 2, fillColor: "#fde047", fillOpacity: 1, interactive: false }).addTo(g));
+    };
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      const need = closed ? 3 : 2;
+      if (pts.length >= need) {
+        if (tool === "hole") {
+          const sel = live.current.shapes.find((x) => x.id === selected && x.kind === "polygon");
+          if (sel && sel.kind === "polygon") onShapes(live.current.shapes.map((x) => (x.id === sel.id ? { ...sel, rings: [...sel.rings, pts.slice()] } : x)));
+        } else {
+          const sh = newShape(tool === "polygon" ? "polygon" : "route", pts.slice());
+          onShapes([...live.current.shapes, sh]);
+          onSelect(sh.id);
+        }
+      }
+      onTool("none");
+    };
+    const click = (e: L.LeafletMouseEvent) => {
+      // the second click of a double-click ends the shape (also where no dblclick event comes)
+      if ((e.originalEvent as MouseEvent | undefined)?.detail === 2 && pts.length) return finish();
+      const last = pts[pts.length - 1];
+      // the second click of a double-click is no new corner
+      if (last && m.latLngToContainerPoint(L.latLng(last[0], last[1])).distanceTo(e.containerPoint) < 4) return;
+      // a click on the first corner closes the outline
+      if (closed && pts.length >= 3 && m.latLngToContainerPoint(L.latLng(pts[0][0], pts[0][1])).distanceTo(e.containerPoint) < 8) return finish();
+      pts.push([e.latlng.lat, e.latlng.lng]);
+      paint();
+    };
+    const move = (e: L.LeafletMouseEvent) => {
+      cursor = e.latlng;
+      paint();
+    };
+    const dbl = (e: L.LeafletMouseEvent) => {
+      L.DomEvent.stop(e.originalEvent);
+      finish();
+    };
+    const key = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (e.key === "Enter") finish();
+      else if (e.key === "Escape") onTool("none");
+      else if (e.key === "Backspace" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z")) {
+        e.preventDefault();
+        pts.pop();
+        paint();
+      }
+    };
+    m.on("click", click).on("mousemove", move).on("dblclick", dbl);
+    window.addEventListener("keydown", key);
+    return () => {
+      m.off("click", click).off("mousemove", move).off("dblclick", dbl);
+      window.removeEventListener("keydown", key);
+      g.remove();
+      m.doubleClickZoom.enable();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool]);
+
+  // drawing a rectangle: press, drag, release
+  useEffect(() => {
+    const m = map.current;
+    if (!m || tool !== "rect") return;
     m.dragging.disable();
     let start: L.LatLng | null = null;
     let rect: L.Rectangle | null = null;
     const down = (e: L.LeafletMouseEvent) => {
       start = e.latlng;
-      rect = L.rectangle(L.latLngBounds(start, start), { color: "#ffffff", weight: 2, dashArray: "4 4", fillOpacity: 0.05 }).addTo(m);
+      rect = L.rectangle(L.latLngBounds(start, start), { color: "#fde047", weight: 2, dashArray: "4 4", fillOpacity: 0.05 }).addTo(m);
     };
     const move = (e: L.LeafletMouseEvent) => {
       if (start && rect) rect.setBounds(L.latLngBounds(start, e.latlng));
@@ -290,31 +568,73 @@ export function CoverageMap({
       if (start) {
         const bb = L.latLngBounds(start, e.latlng);
         rect?.remove();
-        if (Math.abs(bb.getEast() - bb.getWest()) > 1e-5) onBox([bb.getWest(), bb.getSouth(), bb.getEast(), bb.getNorth()]);
+        if (Math.abs(bb.getEast() - bb.getWest()) > 1e-5 && Math.abs(bb.getNorth() - bb.getSouth()) > 1e-5) {
+          const sh = newShape("rect", [
+            [bb.getSouth(), bb.getWest()],
+            [bb.getNorth(), bb.getEast()],
+          ]);
+          onShapes([...live.current.shapes, sh]);
+          onSelect(sh.id);
+        }
       }
       start = null;
       rect = null;
-      setSelecting(false);
+      onTool("none");
     };
+    const key = (e: KeyboardEvent) => e.key === "Escape" && onTool("none");
     m.on("mousedown", down).on("mousemove", move).on("mouseup", up);
+    window.addEventListener("keydown", key);
     return () => {
       m.off("mousedown", down).off("mousemove", move).off("mouseup", up);
+      window.removeEventListener("keydown", key);
       m.dragging.enable();
       rect?.remove();
     };
-  }, [selecting, onBox]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool]);
 
   const btn = (on: boolean) =>
     `flex items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] shadow ${on ? "border-accent bg-accent text-accent-fg" : "border-line bg-card text-fg"}`;
+  const selectedPolygon = !!shapes?.some((x) => x.id === selected && x.kind === "polygon");
   const chip = (rgb: readonly number[]) => <span className="inline-block size-2.5 rounded-sm" style={{ background: `rgb(${rgb.join(",")})` }} />;
   return (
     <div className="relative h-full min-h-[460px] overflow-hidden rounded-xl border border-line" dir="ltr">
-      <div ref={host} className="absolute inset-0 bg-[var(--c-bg)]" style={{ cursor: selecting ? "crosshair" : undefined }} />
+      <div ref={host} className="absolute inset-0 bg-[var(--c-bg)]" style={{ cursor: tool !== "none" ? "crosshair" : undefined }} />
       <div className="absolute end-2 top-2 z-[500] flex flex-col items-end gap-1.5">
-        <button className={btn(selecting)} onClick={() => setSelecting(!selecting)}>
-          <BoxSelect className="size-3.5" />
-          {labels.select}
-        </button>
+        {shapes && (
+          <>
+            <button className={btn(tool === "polygon")} onClick={() => onTool(tool === "polygon" ? "none" : "polygon")}>
+              <Pentagon className="size-3.5" />
+              {draw.polygon}
+            </button>
+            <button className={btn(tool === "route")} onClick={() => onTool(tool === "route" ? "none" : "route")}>
+              <Route className="size-3.5" />
+              {draw.route}
+            </button>
+            <button className={btn(tool === "rect")} onClick={() => onTool(tool === "rect" ? "none" : "rect")}>
+              <BoxSelect className="size-3.5" />
+              {draw.rect}
+            </button>
+            {selectedPolygon && (
+              <button className={btn(tool === "hole")} onClick={() => onTool(tool === "hole" ? "none" : "hole")}>
+                <SquareDashed className="size-3.5" />
+                {draw.hole}
+              </button>
+            )}
+            {selected && tool === "none" && (
+              <button
+                className={btn(false)}
+                onClick={() => {
+                  onShapes((shapes ?? []).filter((x) => x.id !== selected));
+                  onSelect(null);
+                }}
+              >
+                <Trash2 className="size-3.5" />
+                {draw.remove}
+              </button>
+            )}
+          </>
+        )}
         {basemap && (
           <button className={btn(satellite)} onClick={() => setSatellite(!satellite)}>
             <Globe className="size-3.5" />
@@ -330,6 +650,11 @@ export function CoverageMap({
           {labels.fit}
         </button>
       </div>
+      {shapes && (tool !== "none" || selected) && (
+        <div className="pointer-events-none absolute start-1/2 top-2 z-[500] max-w-[60%] -translate-x-1/2 rounded-md border border-line bg-card/95 px-2.5 py-1 text-center text-[11.5px] text-fg shadow" dir="auto">
+          {tool !== "none" ? draw.hint[tool] : draw.editHint}
+        </div>
+      )}
       <div className="absolute bottom-2 start-2 z-[500] flex flex-wrap gap-3 rounded-md border border-line bg-card/90 px-2.5 py-1 text-[11.5px] text-muted">
         {b ? (
           <>
@@ -342,6 +667,8 @@ export function CoverageMap({
         )}
         {route && <span className="flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 rounded bg-[#f472b6]" />{labels.route}</span>}
         {corridor?.length && labels.corridor ? <span className="flex items-center gap-1.5"><span className="inline-block size-2.5 rounded-sm border border-[#f472b6] bg-[#f472b6]/20" />{labels.corridor}</span> : null}
+        {shapes?.length ? <span className="flex items-center gap-1.5"><span className="inline-block size-2.5 rounded-sm border border-white bg-white/20" />{draw.area}</span> : null}
+        {holes?.size ? <span className="flex items-center gap-1.5"><span className="inline-block size-2.5 rounded-sm bg-[#ef4444]" />{draw.holes}</span> : null}
       </div>
     </div>
   );

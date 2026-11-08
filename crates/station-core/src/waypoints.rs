@@ -223,7 +223,7 @@ fn parse_plan(t: &str) -> Result<(Vec<[f64; 2]>, usize, Vec<String>), String> {
 // ───────────────────────────── XML (KML, GPX) ─────────────────────────────
 
 /// The text between every `<…name>` and its closing tag, namespace prefixes ignored.
-fn elements<'a>(t: &'a str, name: &str) -> Vec<&'a str> {
+pub(crate) fn elements<'a>(t: &'a str, name: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(i) = t[at..].find('<') {
@@ -317,7 +317,7 @@ fn parse_kml(t: &str) -> (Vec<[f64; 2]>, usize) {
     (pts, skipped)
 }
 
-fn strip_comments(t: &str) -> String {
+pub(crate) fn strip_comments(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut rest = t;
     while let Some(i) = rest.find("<!--") {

@@ -42,7 +42,7 @@ mod software_ops;
 mod wizard_ops;
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
-pub use maps_ops::{MapCopy, MapSide};
+pub use maps_ops::{Holes, MapCopy, MapScan, MapSide};
 
 /// Where the station reports what happens, to the UI.
 pub trait Events: Send + Sync + 'static {
@@ -52,6 +52,8 @@ pub trait Events: Send + Sync + 'static {
     fn live(&self, board_key: &str, view: &LiveView);
     fn download(&self, progress: &download::Progress);
     fn map_copy(&self, _progress: &crate::maptransfer::Progress) {}
+    /// A folder on this computer is being scanned for the map page.
+    fn map_scan(&self, _progress: &maps_ops::MapScan) {}
     /// A root script on this computer (kit preparation, flash) moved on.
     fn root_job(&self, _progress: &crate::rootjob::JobProgress) {}
 }
@@ -209,6 +211,8 @@ pub struct Station {
     settings_read: Mutex<HashMap<(String, String), ConfigSummary>>,
     /// The new-board wizard's records (`wizards.json`).
     wizards: Mutex<crate::wizard::Store>,
+    /// Named map areas (`areas.json`).
+    areas: Mutex<crate::areas::Store>,
     /// Root scripts on this computer, by id: the last progress of each.
     root_jobs: Mutex<HashMap<String, crate::rootjob::JobProgress>>,
     events: Arc<dyn Events>,
@@ -257,6 +261,7 @@ impl Station {
         let data_dir = data_dir.into();
         let fleet = fleet::Store::load(data_dir.join("boards.json"));
         let wizards = crate::wizard::Store::load(data_dir.join("wizards.json"));
+        let areas = crate::areas::Store::load(data_dir.join("areas.json"));
         Arc::new(Station {
             data_dir,
             downloads: Mutex::new(HashMap::new()),
@@ -270,6 +275,7 @@ impl Station {
             local_tiles: Mutex::new(HashMap::new()),
             settings_read: Mutex::new(HashMap::new()),
             wizards: Mutex::new(wizards),
+            areas: Mutex::new(areas),
             root_jobs: Mutex::new(HashMap::new()),
             events,
             secrets,

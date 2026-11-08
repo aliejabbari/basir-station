@@ -288,6 +288,7 @@ impl Station {
             files: vec![name.clone()],
             est_bytes: md.len(),
             fix_meta: false,
+            meta_zooms: None,
             mode: Mode::Files,
             overwrite: true,
         };

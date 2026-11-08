@@ -629,7 +629,7 @@ def extent(idx, zooms=None):
 
 
 # ─────────────────────────────── metadata ───────────────────────────────────
-def derive_meta(idx, base=None):
+def derive_meta(idx, base=None, only=None):
     """
     The metadata.json this tree should have.
 
@@ -637,27 +637,39 @@ def derive_meta(idx, base=None):
     minzoom is silent: the loader simply ignores the levels below it and the
     map looks like it was never copied. So they are derived from what is on
     disk, never carried over. bounds/center follow the true tile extent.
+
+    `only` (a list of levels chosen in BASIR Station) names exactly those
+    levels: minzoom/maxzoom become their lowest and highest, so BASIR ignores
+    the other levels on disk, and bounds follow their tiles.
     """
     meta = dict(base or {})
     zs = sorted((int(z) for z in idx.get("zooms", {})))
     if not zs:
         return meta
-    ext = extent(idx)
+    lo, hi = (min(only), max(only)) if only else (zs[0], zs[-1])
+    inside = [z for z in zs if lo <= z <= hi]
+    ext = extent(idx, [z for z in range(lo, hi + 1)]) if only else extent(idx)
+    if ext is None:
+        ext = extent(idx)
     meta.setdefault("name", "merged-map")
-    meta.setdefault("format", idx["zooms"][str(zs[0])].get("ext", ".png").lstrip("."))
+    meta.setdefault("format", idx["zooms"][str((inside or zs)[0])].get("ext", ".png").lstrip("."))
     meta.setdefault("profile", "mercator")
     # an integer: BASIR reads the number after `"tilesize":`, and a quoted "256" reads as none
     meta["tilesize"] = 256
     meta.setdefault("scheme", "xyz")
     meta.setdefault("type", "overlay")
-    meta["minzoom"] = zs[0]
-    meta["maxzoom"] = zs[-1]
+    meta["minzoom"] = lo
+    meta["maxzoom"] = hi
     if ext:
         w, s, e, n = ext
         meta["bounds"] = "%.14f,%.14f,%.14f,%.14f" % (w, s, e, n)
         meta["center"] = "%.14f,%.14f" % ((w + e) / 2.0, (s + n) / 2.0)
-    meta["derived_note"] = ("minzoom/maxzoom/bounds derived from the tiles present "
-                            "on this unit by basir-agent map inventory")
+    if only:
+        meta["derived_note"] = ("minzoom/maxzoom set to the levels chosen in BASIR Station; "
+                                "bounds derived from their tiles on this unit")
+    else:
+        meta["derived_note"] = ("minzoom/maxzoom/bounds derived from the tiles present "
+                                "on this unit by basir-agent map inventory")
     return meta
 
 
@@ -903,7 +915,7 @@ def _selftest():
     print("map_index selftest OK")
 
 
-def _fix_meta(root):
+def _fix_meta(root, only=None):
     """
     Rewrite metadata.json from the tiles present. Used by the provisioner.
 
@@ -917,7 +929,7 @@ def _fix_meta(root):
     if not idx["ok"]:
         print("map_index: %s" % idx["error"])
         return 1
-    meta = derive_meta(idx, idx.get("meta"))
+    meta = derive_meta(idx, idx.get("meta"), only)
     path = os.path.join(root, "metadata.json")
     if os.path.exists(path):
         try:
@@ -1011,7 +1023,10 @@ if __name__ == "__main__":
     elif len(sys.argv) > 2 and sys.argv[1] == "--inventory":
         json.dump(inventory(sys.argv[2], sys.argv[3:]), sys.stdout, separators=(",", ":"))
     elif len(sys.argv) > 2 and sys.argv[1] == "--fix-meta":
-        sys.exit(_fix_meta(sys.argv[2]))
+        only = None
+        if len(sys.argv) > 4 and sys.argv[3] == "--zooms":
+            only = sorted(set(int(z) for z in sys.argv[4].split(",") if z.strip().isdigit()))
+        sys.exit(_fix_meta(sys.argv[2], only or None))
     elif len(sys.argv) > 1:
         i = scan(sys.argv[1])
         print(json.dumps({k: v for k, v in i.items() if k != "zooms"}, indent=1)[:800])

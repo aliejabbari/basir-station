@@ -35,6 +35,7 @@ pub mod station;
 pub mod tilecheck;
 pub mod warnings;
 pub mod waypoints;
+pub mod areas;
 pub mod wizard;
 
 pub use error::{Error, ErrorInfo, Result};

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>Abyek areas</name>
+  <!-- a commented polygon must not count: <Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>1,1 2,2 3,1</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark> -->
+  <Placemark>
+    <name>Abyek 15 km</name>
+    <Polygon>
+      <outerBoundaryIs><LinearRing><coordinates>
+        50.40,36.00,0 50.60,36.00,0 50.60,36.15,0 50.50,36.08,0 50.40,36.15,0 50.40,36.00,0
+      </coordinates></LinearRing></outerBoundaryIs>
+      <innerBoundaryIs><LinearRing><coordinates>50.45,36.02 50.48,36.02 50.48,36.04 50.45,36.04 50.45,36.02</coordinates></LinearRing></innerBoundaryIs>
+    </Polygon>
+  </Placemark>
+  <Placemark>
+    <name>Two fields</name>
+    <MultiGeometry>
+      <Polygon><outerBoundaryIs><LinearRing><coordinates>50.70,36.00 50.75,36.00 50.75,36.05 50.70,36.00</coordinates></LinearRing></outerBoundaryIs></Polygon>
+      <Polygon><outerBoundaryIs><LinearRing><coordinates>50.80,36.00 50.85,36.00 50.85,36.05 50.80,36.00</coordinates></LinearRing></outerBoundaryIs></Polygon>
+    </MultiGeometry>
+  </Placemark>
+  <Placemark>
+    <name>Transit</name>
+    <LineString><tessellate>1</tessellate><coordinates>50.30,35.90,1200 50.40,36.00,1200</coordinates></LineString>
+  </Placemark>
+  <Placemark><name>Home</name><Point><coordinates>50.30,35.90,0</coordinates></Point></Placemark>
+</Document>
+</kml>
