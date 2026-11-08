@@ -22,19 +22,19 @@ use crate::cfg;
 use crate::maps::Inventory;
 use crate::model::{Binary, Build, ConfigSummary, ProbeReport};
 
+/// The form's groups, in display order: the autopilot link, the camera (where frames come from, the speed the
+/// camera gives), the map and DEM, the matching (matchers, the classical stage, Masih) and what a run records.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
     Link,
-    Frames,
-    Matchers,
-    Classical,
-    Stages,
+    Camera,
     Map,
-    Logging,
+    Matching,
+    Recording,
 }
 
-pub const GROUPS: &[Group] = &[Group::Link, Group::Frames, Group::Matchers, Group::Classical, Group::Stages, Group::Map, Group::Logging];
+pub const GROUPS: &[Group] = &[Group::Link, Group::Camera, Group::Map, Group::Matching, Group::Recording];
 
 /// What the board can offer for a path setting.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -123,55 +123,53 @@ const SCHEMA: &[Def] = &[
     d("link.poori_port", Fixed("poori.port"), G::Link, KindDef::HeaderPort, "/dev/ttyTHS1").needs_key().when("poori.enabled", true),
     d("link.rx_crc16", Fixed("poori.rx_crc16"), G::Link, KindDef::Choice(CRC16), "auto").needs_key().when("poori.enabled", true),
     d("link.tx_crc16", Fixed("poori.tx_crc16"), G::Link, KindDef::Choice(CRC16), "auto").needs_key().when("poori.enabled", true),
-    // where the frames come from
-    d("frames.live_camera", Fixed("hil_camera_serial.enabled"), G::Frames, KindDef::Bool, "false"),
-    d("frames.data_file", Fixed("data.file"), G::Frames, KindDef::Path(PathWhat::Dataset), "").when("hil_camera_serial.enabled", false),
-    // matchers: one switch per [matcher.N], the LoMa engine of a LoMa matcher
-    d("matcher.enabled", Matcher("enabled"), G::Matchers, KindDef::Bool, "true"),
-    d("matcher.loma_engine_path", Matcher("loma_engine_path"), G::Matchers, KindDef::Path(PathWhat::Engine), "").when("{m}.enabled", true),
-    // the classical stage
-    d("classical.enabled", Fixed("classical.enabled"), G::Classical, KindDef::Bool, "false").needs_key(),
-    d("classical.mode", Fixed("classical.mode"), G::Classical, KindDef::Choice(CLASSICAL_MODE), "always").needs_key().when("classical.enabled", true),
-    d("classical.filter", Fixed("classical.filter"), G::Classical, KindDef::Bool, "false").needs_key().when("classical.enabled", true),
-    d("classical.mosaic_source", Fixed("classical.mosaic_source"), G::Classical, KindDef::Choice(MOSAIC_SOURCE), "file").needs_key().when("classical.enabled", true),
-    d("classical.filter_threshold", Fixed("classical.filter_threshold"), G::Classical, KindDef::Float { min: 0.93, max: 0.9999, step: 0.0001, unit: "" }, "0.9696")
-        .needs_key()
-        .when("classical.filter", true)
-        .validated("0.9696"),
-    d("classical.filter_threshold_low", Fixed("classical.filter_threshold_low"), G::Classical, KindDef::Float { min: 0.95, max: 0.9999, step: 0.0001, unit: "" }, "0.997")
-        .needs_key()
-        .when("classical.filter", true)
-        .validated("0.997"),
-    d("classical.filter_low_agl_m", Fixed("classical.filter_low_agl_m"), G::Classical, KindDef::Float { min: 0.0, max: 500.0, step: 10.0, unit: "m" }, "200")
-        .needs_key()
-        .when("classical.filter", true)
-        .validated("200"),
-    d("classical.edge_reject_m", Fixed("classical.edge_reject_m"), G::Classical, KindDef::Float { min: 20.0, max: 200.0, step: 5.0, unit: "m" }, "60")
-        .needs_key()
-        .when("classical.enabled", true)
-        .validated("60"),
-    d("classical.gate_c", Fixed("classical.gate_c"), G::Classical, KindDef::Float { min: 90.0, max: 250.0, step: 1.0, unit: "" }, "110")
-        .needs_key()
-        .when("classical.enabled", true)
-        .validated("110"),
-    // the other stages
-    d("stages.masih", Fixed("masih.enabled"), G::Stages, KindDef::Bool, "false").needs_key(),
-    d("stages.ground_speed", Fixed("ground_speed.enabled"), G::Stages, KindDef::Bool, "false").needs_key(),
+    // the camera: where the frames come from, the speed it gives
+    d("frames.live_camera", Fixed("hil_camera_serial.enabled"), G::Camera, KindDef::Bool, "false"),
+    d("frames.data_file", Fixed("data.file"), G::Camera, KindDef::Path(PathWhat::Dataset), "").when("hil_camera_serial.enabled", false),
+    d("stages.ground_speed", Fixed("ground_speed.enabled"), G::Camera, KindDef::Bool, "false").needs_key(),
     // the map
     d("map.tiles_root", Fixed("map.tiles_root"), G::Map, KindDef::Path(PathWhat::Tiles), ""),
     d("map.dem_path", Fixed("map.dem_path"), G::Map, KindDef::Path(PathWhat::Dem), ""),
     d("map.min_zoom", Fixed("map.min_zoom"), G::Map, KindDef::Int { min: 10, max: 21, step: 1, unit: "" }, "0"),
     d("map.max_zoom", Fixed("map.max_zoom"), G::Map, KindDef::Int { min: 10, max: 21, step: 1, unit: "" }, "23"),
     d("map.default_zoom", Fixed("map.default_zoom"), G::Map, KindDef::Int { min: 10, max: 21, step: 1, unit: "" }, "20"),
-    // what a run keeps
-    d("logging.frame_log", Fixed("hil_camera_serial.frame_log"), G::Logging, KindDef::Bool, "false").needs_key().when("hil_camera_serial.enabled", true),
-    d("logging.frame_log_every", Fixed("hil_camera_serial.frame_log_every"), G::Logging, KindDef::Int { min: 1, max: 20, step: 1, unit: "frames" }, "1")
+    // matching: one switch per [matcher.N], the LoMa engine of a LoMa matcher, the classical stage, Masih
+    d("matcher.enabled", Matcher("enabled"), G::Matching, KindDef::Bool, "true"),
+    d("matcher.loma_engine_path", Matcher("loma_engine_path"), G::Matching, KindDef::Path(PathWhat::Engine), "").when("{m}.enabled", true),
+    d("classical.enabled", Fixed("classical.enabled"), G::Matching, KindDef::Bool, "false").needs_key(),
+    d("classical.mode", Fixed("classical.mode"), G::Matching, KindDef::Choice(CLASSICAL_MODE), "always").needs_key().when("classical.enabled", true),
+    d("classical.filter", Fixed("classical.filter"), G::Matching, KindDef::Bool, "false").needs_key().when("classical.enabled", true),
+    d("classical.mosaic_source", Fixed("classical.mosaic_source"), G::Matching, KindDef::Choice(MOSAIC_SOURCE), "file").needs_key().when("classical.enabled", true),
+    d("classical.filter_threshold", Fixed("classical.filter_threshold"), G::Matching, KindDef::Float { min: 0.93, max: 0.9999, step: 0.0001, unit: "" }, "0.9696")
+        .needs_key()
+        .when("classical.filter", true)
+        .validated("0.9696"),
+    d("classical.filter_threshold_low", Fixed("classical.filter_threshold_low"), G::Matching, KindDef::Float { min: 0.95, max: 0.9999, step: 0.0001, unit: "" }, "0.997")
+        .needs_key()
+        .when("classical.filter", true)
+        .validated("0.997"),
+    d("classical.filter_low_agl_m", Fixed("classical.filter_low_agl_m"), G::Matching, KindDef::Float { min: 0.0, max: 500.0, step: 10.0, unit: "m" }, "200")
+        .needs_key()
+        .when("classical.filter", true)
+        .validated("200"),
+    d("classical.edge_reject_m", Fixed("classical.edge_reject_m"), G::Matching, KindDef::Float { min: 20.0, max: 200.0, step: 5.0, unit: "m" }, "60")
+        .needs_key()
+        .when("classical.enabled", true)
+        .validated("60"),
+    d("classical.gate_c", Fixed("classical.gate_c"), G::Matching, KindDef::Float { min: 90.0, max: 250.0, step: 1.0, unit: "" }, "110")
+        .needs_key()
+        .when("classical.enabled", true)
+        .validated("110"),
+    d("stages.masih", Fixed("masih.enabled"), G::Matching, KindDef::Bool, "false").needs_key(),
+    // what a run records
+    d("logging.frame_log", Fixed("hil_camera_serial.frame_log"), G::Recording, KindDef::Bool, "false").needs_key().when("hil_camera_serial.enabled", true),
+    d("logging.frame_log_every", Fixed("hil_camera_serial.frame_log_every"), G::Recording, KindDef::Int { min: 1, max: 20, step: 1, unit: "frames" }, "1")
         .needs_key()
         .when("hil_camera_serial.frame_log", true),
-    d("logging.frame_log_quality", Fixed("hil_camera_serial.frame_log_quality"), G::Logging, KindDef::Int { min: 50, max: 100, step: 1, unit: "" }, "92")
+    d("logging.frame_log_quality", Fixed("hil_camera_serial.frame_log_quality"), G::Recording, KindDef::Int { min: 50, max: 100, step: 1, unit: "" }, "92")
         .needs_key()
         .when("hil_camera_serial.frame_log", true),
-    d("logging.run_archive_root", Fixed("processing.run_archive_root"), G::Logging, KindDef::Path(PathWhat::Dir), ""),
+    d("logging.run_archive_root", Fixed("processing.run_archive_root"), G::Recording, KindDef::Path(PathWhat::Dir), ""),
 ];
 
 /// BASIR reads `[matcher.1]` … `[matcher.8]` and stops at the first one without a `name`.
@@ -282,6 +280,47 @@ pub struct Settings {
     /// What a write of this config also changes so its link keys name that UART at the protocol's
     /// speed (`link_fix`), with the pending changes applied. Empty when the config is right already.
     pub link_fix: Vec<KeyChange>,
+    /// This config's role on the board (`configs`): the flight config or the serial-HIL config.
+    pub role: Option<crate::configs::Role>,
+    /// The serial-HIL config a write of this (flight) config also goes into, all but `data_source_keys`.
+    pub mirror_to: Option<String>,
+    /// The keys in which the serial-HIL config differs from the flight config (never written into both).
+    pub data_source_keys: Vec<&'static str>,
+    /// The camera calibration this config carries, shown in the camera group (written from the camera page).
+    pub calibration: Calib,
+}
+
+/// A config's camera calibration as the form shows it: its label and date, the principal point, the focal lengths.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Calib {
+    pub label: Option<String>,
+    pub date: Option<String>,
+    pub cx: Option<f64>,
+    pub cy: Option<f64>,
+    pub fx: Option<f64>,
+    pub fy: Option<f64>,
+    pub fov_x: Option<f64>,
+    pub fov_y: Option<f64>,
+}
+
+fn calib_of(c: &ConfigSummary, kv: &BTreeMap<String, String>) -> Calib {
+    let n = |k: &str| kv.get(k).and_then(|v| v.trim().parse::<f64>().ok());
+    let date = c
+        .text
+        .as_deref()
+        .and_then(|t| t.lines().take(40).find_map(|l| l.find("(calibrated ").map(|p| l[p + 12..].chars().take(10).collect::<String>())))
+        .filter(|d| d.len() == 10)
+        .or_else(|| c.label.as_deref().and_then(|l| l.split('_').nth(1)).map(String::from));
+    Calib {
+        label: c.label.clone(),
+        date,
+        cx: n("map.lens_cx"),
+        cy: n("map.lens_cy"),
+        fx: n("ground_speed.fx").or_else(|| n("classical.fx")),
+        fy: n("ground_speed.fy").or_else(|| n("classical.fy")),
+        fov_x: n("map.lens_fov_x"),
+        fov_y: n("map.lens_fov_y"),
+    }
 }
 
 /// MOHAJER's line speed; Poori is defined at 115200 (BASIR forces it).
@@ -693,7 +732,34 @@ pub fn evaluate(r: &ProbeReport, c: &ConfigSummary, inv: Option<&Inventory>, cha
         .collect();
     let active = crate::derive::active_build(r).and_then(|a| a.config_real).as_deref() == Some(c.path.as_str());
     let fix = link_fix(r, &cx.next, bin);
-    Settings { config: c.path.clone(), build: build.map(|b| b.name.clone()), binary_scanned: bin.is_some(), active, groups, checks, errors, changes: norm, header_uart: cx.header.clone(), link_fix: fix }
+    let roles = crate::configs::board_roles(r);
+    let role = roles.as_ref().and_then(|x| {
+        if x.flight.as_ref().is_some_and(|f| f.path == c.path) {
+            Some(crate::configs::Role::Flight)
+        } else if x.hil.as_ref().is_some_and(|h| h.path == c.path) {
+            Some(crate::configs::Role::SerialHil)
+        } else {
+            None
+        }
+    });
+    let mirror_to = crate::configs::mirror_target(r, &c.path).map(|h| h.name);
+    let calibration = calib_of(c, &cx.now);
+    Settings {
+        config: c.path.clone(),
+        build: build.map(|b| b.name.clone()),
+        binary_scanned: bin.is_some(),
+        active,
+        groups,
+        checks,
+        errors,
+        changes: norm,
+        header_uart: cx.header.clone(),
+        link_fix: fix,
+        role,
+        mirror_to,
+        data_source_keys: crate::configs::DATA_SOURCE_KEYS.to_vec(),
+        calibration,
+    }
 }
 
 fn num(cx: &Ctx, key: &str, default: f64) -> f64 {
@@ -998,7 +1064,7 @@ mod tests {
         assert_eq!(port.kind, Kind::HeaderPort { port: Some("/dev/ttyTHS1".into()), controller: Some("3100000.serial".into()), reason: "header_uart" });
         assert!(s.link_fix.is_empty() && !codes(&s).contains(&"port_not_header"), "{:?} {:?}", s.link_fix, s.checks);
         // one switch per matcher, the LoMa engine right after its switch
-        let m: Vec<&str> = s.groups.iter().find(|g| g.id == Group::Matchers).unwrap().settings.iter().map(|x| x.key.as_str()).collect();
+        let m: Vec<&str> = s.groups.iter().find(|g| g.id == Group::Matching).unwrap().settings.iter().map(|x| x.key.as_str()).filter(|k| k.starts_with("matcher.")).collect();
         assert_eq!(m, vec!["matcher.1.enabled", "matcher.2.enabled", "matcher.3.enabled", "matcher.4.enabled", "matcher.4.loma_engine_path"]);
         assert_eq!(find(&s, "matcher.4.enabled").params["type"], "loma_trt");
         assert_eq!(find(&s, "matcher.4.loma_engine_path").when, Some(When { key: "matcher.4.enabled".into(), value: true }));
@@ -1038,7 +1104,7 @@ mod tests {
             assert_eq!(find(&s, "classical.mosaic_source").value, "file");
             assert_eq!(find(&s, "hil_camera_serial.frame_log_every").value, "1");
             // three matchers, LightGlue on; MOHAJER on ttyTHS1 at 10 Hz; ground speed on
-            let m: Vec<&str> = s.groups.iter().find(|g| g.id == Group::Matchers).unwrap().settings.iter().map(|x| x.key.as_str()).collect();
+            let m: Vec<&str> = s.groups.iter().find(|g| g.id == Group::Matching).unwrap().settings.iter().map(|x| x.key.as_str()).filter(|k| k.starts_with("matcher.")).collect();
             assert_eq!(m, vec!["matcher.1.enabled", "matcher.2.enabled", "matcher.3.enabled"], "{name}");
             assert_eq!(find(&s, "matcher.2.enabled").value, "true");
             assert_eq!(find(&s, "hil_serial.tx_rate_hz").value, "10.0");

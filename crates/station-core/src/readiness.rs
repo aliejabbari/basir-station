@@ -142,6 +142,17 @@ pub fn evaluate(r: &ProbeReport, active: Option<&ActiveBuild>, ws: &[Warning], s
                "dataset": kv.and_then(|k| k.get("data.file")).filter(|_| mode == "dataset")}),
     ));
 
+    // 3b. the config folder: the flight config and the serial-HIL config, nothing else (`configs`); more is set
+    // aside with one click, so a board flashed or set up before Station kept to two gets there too
+    if let Some((roles, moves)) = crate::configs::service_extras(r) {
+        let configs = moves.iter().filter(|m| m.kind == "config").count();
+        checks.push(check(
+            "configs",
+            if !moves.is_empty() || roles.flight.is_none() { State::Warn } else { State::Ok },
+            json!({"build": roles.build, "flight": roles.flight.map(|p| p.name), "hil": roles.hil.map(|p| p.name), "extras": moves.len(), "configs": configs}),
+        ));
+    }
+
     // 4. the UART to the autopilot (MOHAJER or Poori, whichever this config and build run)
     let protocol = link_protocol(r, kv, build);
     let port = kv.and_then(|k| link_port(k, protocol));
@@ -411,6 +422,24 @@ mod tests {
         let again = evaluate(&r, derive::active_build(&r).as_ref(), &ws, t, Some(&prev));
         assert_eq!(state(&again, "mohajer"), State::Warn);
         assert_eq!(config_mode(&[("data.file".to_string(), "/x".to_string())].into_iter().collect()), "dataset");
+    }
+
+    /// More than the two configs in the active build: attention, with the clean-up as the fix; two: fine.
+    #[test]
+    fn the_config_folder_holds_its_two() {
+        let mut r = fixture("probe_vns_full.json");
+        let t = r.identity.as_ref().unwrap().time_unix.unwrap();
+        let rd = ready(&r, t);
+        let c = check_of(&rd, "configs");
+        assert_eq!(c.state, State::Warn);
+        assert_eq!((c.params["build"].clone(), c.params["flight"].clone(), c.params["hil"].clone()), (json!("Basir_HIL_06314e5"), json!("serial_hil_imx_flight.cfg"), json!("serial_hil_dataset.cfg")));
+        assert!(c.params["configs"].as_u64().unwrap() > 50, "{:?}", c.params);
+        let b = r.builds.as_mut().unwrap().builds.iter_mut().find(|b| b.name == "Basir_HIL_06314e5").unwrap();
+        b.configs.retain(|c| c.name.starts_with("serial_hil_imx_flight") || c.name == "serial_hil_dataset.cfg");
+        b.config_backups.clear();
+        let rd = ready(&r, t);
+        assert_eq!(state(&rd, "configs"), State::Ok);
+        assert_eq!(check_of(&rd, "configs").params["extras"], json!(0));
     }
 
     #[test]

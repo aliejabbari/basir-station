@@ -1408,6 +1408,84 @@ async fn software_copy_from_a_local_archive() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// BASIR copied from one board to another (the Software page's copy, two folders of this computer here): the
+/// source board's whole config folder arrives, and the target ends with its flight config and the serial-HIL
+/// config made from it; the rest is set aside beside the builds, nothing deleted.
+#[tokio::test]
+async fn a_copy_from_another_board_ends_with_two_configs() {
+    use station_core::configs::{FLIGHT_NAME, HIL_NAME};
+    use station_core::restore::Root;
+    use station_core::software_copy::{self, CopySpec};
+    use tokio::sync::watch;
+
+    let port = start_server().await;
+    let src_s = Arc::new(ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap());
+    let dst_s = Arc::new(ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap());
+    let base = std::env::temp_dir().join(format!("copy_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let put = |p: &std::path::Path, b: &[u8]| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    };
+    // the source board: the build the service runs, with BASIR's git configs and what deletions left
+    let (src, dst) = (base.join("src"), base.join("dst"));
+    let smoj = src.join("home/vns/Desktop/moj");
+    let b = smoj.join("Basir_HIL_06314e5");
+    put(&b.join("run_basir_hil.sh"), b"#!/bin/bash\nBASE_DIR=\"/home/vns/Desktop/moj/Basir_HIL\"\nCONFIG=\"$BASE_DIR/config/serial_hil_imx_flight.cfg\"\nexec ./build/basir \"$CONFIG\" --no-viz\n");
+    put(&b.join("build/basir"), &vec![7u8; 100_000]);
+    let flight = "# TAKI_2026-10-18_HADI1\n[data]\nfile = /home/vns/Desktop/moj/data/Kashan_2/timestamps.txt\nimages_dir = /home/vns/Desktop/moj/data/Kashan_2\n\n[map]\ntiles_root = /home/vns/Desktop/moj/data/map/tiles\ndem_path = /home/vns/Desktop/moj/data/map/DEM/esfahan.tif\n\n[hil_camera_serial]\nenabled = true\n";
+    put(&b.join(format!("config/{FLIGHT_NAME}")), flight.as_bytes());
+    for i in 0..20 {
+        put(&b.join(format!("config/kashan_{i}.cfg")), b"[map]\nlens_cx = 1\n");
+    }
+    put(&b.join("config/serial_hil_imx_flight.cfg.20261021-162640.station.bak"), b"old\n");
+    put(&b.join("config/.deleted_20261101-101010/two.cfg"), b"[old]\n");
+    put(&smoj.join("runtime_libs/libnvinfer.so.10"), &vec![1u8; 50_000]);
+    // the target board: its own recording, map and DEM
+    let dmoj = dst.join("home/vns/Desktop/moj");
+    put(&dmoj.join("data/Kashan_2/timestamps.txt"), b"frame_index\tcamera_unix\n0\t1.0\n");
+    put(&dmoj.join("data/Kashan_2/frame_000000.jpg"), b"jpeg");
+    put(&dmoj.join("data/map/tiles/18/1/1.png"), b"png");
+    put(&dmoj.join("data/map/DEM/esfahan.tif"), b"dem");
+    let spec = CopySpec {
+        id: "copy1".into(),
+        src: src_s.clone(),
+        dst: dst_s.clone(),
+        src_moj: smoj.display().to_string(),
+        dst_moj: dmoj.display().to_string(),
+        build: "Basir_HIL_06314e5".into(),
+        entries: vec!["Basir_HIL_06314e5".into(), "runtime_libs".into()],
+        units: vec![],
+        bytes: 150_000,
+        replaces: false,
+        root: Root::AsUser,
+        src_fs: src.display().to_string(),
+        dst_fs: dst.display().to_string(),
+    };
+    let (_tx, rx) = watch::channel(false);
+    let p = software_copy::run(spec, rx, &|_: &station_core::maptransfer::Progress| {}).await;
+    assert_eq!(p.state, "done", "{:?}", p.error);
+    let meta = p.meta.clone().unwrap_or_default();
+    assert!(meta.contains("configs: serial_hil_imx_flight.cfg + serial_hil_dataset.cfg (made), 22 set aside"), "{meta}");
+    assert_eq!(std::fs::read_link(dmoj.join("Basir_HIL")).unwrap(), std::path::PathBuf::from("Basir_HIL_06314e5"));
+    assert!(dmoj.join("runtime_libs/libnvinfer.so.10").is_file());
+    let cdir = dmoj.join("Basir_HIL_06314e5/config");
+    let mut left: Vec<String> = std::fs::read_dir(&cdir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, vec![HIL_NAME, FLIGHT_NAME]);
+    let (fk, hk) = (station_core::cfg::parse(flight).kv, station_core::cfg::parse(&std::fs::read_to_string(cdir.join(HIL_NAME)).unwrap()).kv);
+    assert!(station_core::configs::sync_diff(&fk, &hk).is_empty() && hk["hil_camera_serial.enabled"] == "false");
+    let arch: Vec<std::path::PathBuf> = std::fs::read_dir(dmoj.join(".config_archive")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(arch.len(), 1);
+    assert_eq!(std::fs::read_dir(&arch[0]).unwrap().count(), 22);
+    assert_eq!(std::fs::read_to_string(arch[0].join(".deleted_20261101-101010/two.cfg")).unwrap(), "[old]\n");
+    // the source board is left as it was
+    assert_eq!(std::fs::read_dir(b.join("config")).unwrap().count(), 23);
+    src_s.close().await;
+    dst_s.close().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The camera driver's root steps on a "board" (a folder): the module and the overlay land with
 /// their md5, extlinux.conf is edited only if it is still what was read, and what is replaced is kept.
 #[tokio::test]

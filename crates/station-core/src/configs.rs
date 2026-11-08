@@ -537,6 +537,12 @@ pub fn view(r: &ProbeReport) -> ConfigsView {
     v
 }
 
+/// The service build's roles and what a clean-up of it would set aside (the readiness item).
+pub fn service_extras(r: &ProbeReport) -> Option<(BuildRoles, Vec<Move>)> {
+    let b = service_build(r)?;
+    Some((build_roles(r, b), tidy_moves(r, b, "")))
+}
+
 // ─────────────────────────────── the clean-up ───────────────────────────────
 
 /// One thing set aside (or brought back).
@@ -1478,6 +1484,15 @@ mod tests {
         let r = board(&[(FLIGHT_NAME, FLIGHT), (HIL_NAME, &hil)], FLIGHT_NAME);
         let (fp, hp) = (format!("{DIR}/config/{FLIGHT_NAME}"), format!("{DIR}/config/{HIL_NAME}"));
         let files = vec![ft(&fp, FLIGHT), ft(&hp, &hil)];
+        // the form says where a write goes, which keys stay apart, and the calibration it carries
+        let fc = r.build("Basir_HIL_7948b22").unwrap().config(&fp).unwrap().clone();
+        let form = crate::cfg_settings::evaluate(&r, &fc, None, &[]);
+        assert_eq!((form.role, form.mirror_to.as_deref()), (Some(Role::Flight), Some(HIL_NAME)));
+        assert_eq!(form.data_source_keys, DATA_SOURCE_KEYS.to_vec());
+        assert_eq!((form.calibration.label.as_deref(), form.calibration.date.as_deref(), form.calibration.cx), (Some("TAKI_2026-10-27_HADI2"), Some("2026-10-27"), Some(745.47)));
+        let hc = r.build("Basir_HIL_7948b22").unwrap().config(&hp).unwrap().clone();
+        let hform = crate::cfg_settings::evaluate(&r, &hc, None, &[]);
+        assert_eq!((hform.role, hform.mirror_to), (Some(Role::SerialHil), None));
         let changes = vec![kc("poori.enabled", "true"), kc("map.lens_cx", "744.1"), kc("ground_speed.fx", "951.2"), kc("classical.gate_c", "120"), kc("data.file", "/home/vns/x.txt"), kc("map.tiles_root", "/home/vns/tiles")];
         let a = Action::SetConfigValues { config: fp.clone(), changes: changes.clone(), restart: None, sync: None };
         assert_eq!(actions::files_needed(&r, &a), vec![fp.clone(), hp.clone()], "the plan reads both");

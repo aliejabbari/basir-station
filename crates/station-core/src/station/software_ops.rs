@@ -11,12 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use super::{Link, Station};
 use crate::error::{Error, Result};
-use crate::maptransfer::{self, Side, Spec};
+use crate::maptransfer;
 use crate::ssh::{shell_quote, Credential, Session};
 
 const MOJ_PARTS: [&str; 5] = ["runtime_libs", "libs", "LoMa", "gdal_dev", "switch_basir.sh"];
@@ -108,65 +107,26 @@ impl Station {
         self.map_copies.lock().await.insert(id.clone(), tx);
         let me = self.clone();
         let task = id.clone();
+        let spec = crate::software_copy::CopySpec {
+            id: id.clone(),
+            src,
+            dst,
+            src_moj: plan.moj.clone(),
+            dst_moj: plan.moj.clone(),
+            build: plan.build.clone(),
+            entries: plan.entries.clone(),
+            units: plan.units.clone(),
+            bytes: plan.bytes,
+            replaces: plan.replaces,
+            root: crate::restore::Root::Sudo(pw),
+            src_fs: "/".into(),
+            dst_fs: "/".into(),
+        };
         tokio::spawn(async move {
             let events = me.events.clone();
             let report = move |p: &maptransfer::Progress| events.map_copy(p);
-            let moj = shell_quote(&plan.moj);
-            let stamp = crate::probe::now_unix() as u64;
-            let fail = |p: &mut maptransfer::Progress, e: String| {
-                p.state = "failed".into();
-                p.error = Some(e);
-            };
-            // 1. an older copy of the same build is kept, not overwritten
-            if plan.replaces {
-                let b = shell_quote(&plan.build);
-                let _ = dst.exec(&format!("cd {moj} && mv {b} {b}.prev_{stamp}"), None, Duration::from_secs(60)).await;
-            }
-            let _ = dst.exec(&format!("mkdir -p {moj}"), None, Duration::from_secs(20)).await;
-            // 2. the files
-            let spec = Spec {
-                id: task.clone(),
-                src: Side::Board { session: src.clone(), root: plan.moj.clone() },
-                dst: Side::Board { session: dst.clone(), root: plan.moj.clone() },
-                files: plan.entries.clone(),
-                est_bytes: plan.bytes,
-                fix_meta: false,
-                meta_zooms: None,
-                mode: maptransfer::Mode::Raw,
-                overwrite: false,
-            };
-            let mut p = maptransfer::run(spec, rx, &report).await;
-            if p.state == "done" {
-                // 3. the units, into /etc on the target (sudo reads its password line, tar gets the rest)
-                if let Err(e) = copy_units(&src, &dst, &plan.units, &pw).await {
-                    fail(&mut p, e.to_string());
-                }
-            }
-            if p.state == "done" {
-                // 4. the service runs the copied build, at boot too
-                let link = format!("cd {moj} && ln -sfn {} Basir_HIL && echo \"$(date '+%F %T') -> {} (copied by BASIR Station)\" >> basir_symlink_history.txt", shell_quote(&plan.build), plan.build);
-                let r = dst.exec(&link, None, Duration::from_secs(30)).await;
-                let units = plan.units.join(" ");
-                let cmd = format!("sudo -S -p '' -- sh -c {}", shell_quote(&format!("systemctl daemon-reload && systemctl enable {units} && {{ {}; }}", crate::actions::restart_bridge_and_basir())));
-                let s = dst.exec(&cmd, Some(format!("{pw}\n").as_bytes()), Duration::from_secs(120)).await;
-                match (r, s) {
-                    (Ok(a), Ok(b)) if a.ok() && b.ok() => {
-                        // the copied build brings the source board's whole config folder: two configs stay
-                        let configs = match crate::configs::after_install(&dst, None, &plan.build, "station").await {
-                            Ok(o) => format!(" · configs: {} + {}, {} set aside", o.flight.unwrap_or_else(|| "-".into()), o.hil.map(|h| format!("{} ({h})", crate::configs::HIL_NAME)).unwrap_or_else(|| format!("no serial HIL ({})", o.hil_why.unwrap_or_default())), o.archived),
-                            Err(e) => {
-                                tracing::warn!("configs after the copy: {e}");
-                                String::new()
-                            }
-                        };
-                        p.meta = Some(format!("Basir_HIL -> {}{configs}", plan.build));
-                    }
-                    (Ok(a), Ok(b)) => fail(&mut p, format!("{} {}", a.stderr_text(), b.stderr_text()).trim().to_string()),
-                    (Err(e), _) | (_, Err(e)) => fail(&mut p, e.to_string()),
-                }
-            }
+            let p = crate::software_copy::run(spec, rx, &report).await;
             tracing::info!(id = %task, state = %p.state, bytes = p.bytes, error = ?p.error, "software copy finished");
-            report(&p);
             me.map_copies.lock().await.remove(&task);
             if let Ok(b) = me.board(&plan.to).await {
                 if let Ok(snap) = me.refresh_board(&b, true).await {
@@ -175,28 +135,5 @@ impl Station {
             }
         });
         Ok(id)
-    }
-}
-
-async fn copy_units(src: &Session, dst: &Session, units: &[String], pw: &str) -> Result<()> {
-    if units.is_empty() {
-        return Ok(());
-    }
-    let list = units.iter().map(|u| shell_quote(&format!("etc/systemd/system/{u}"))).collect::<Vec<_>>().join(" ");
-    let mut from = src.spawn(&format!("tar -C / -cf - {list}")).await?;
-    from.close_stdin().await?;
-    let mut to = dst.spawn("sudo -S -p '' tar -C / -xf -").await?;
-    let mut w = to.stdin();
-    let io = |e: std::io::Error| Error::Ssh(e.to_string());
-    w.write_all(format!("{pw}\n").as_bytes()).await.map_err(io)?;
-    while let Some(chunk) = from.next_stdout().await {
-        w.write_all(&chunk).await.map_err(io)?;
-    }
-    w.flush().await.map_err(io)?;
-    drop(w);
-    to.close_stdin().await?;
-    match (from.exit, to.finish().await) {
-        (Some(0), Some(0)) => Ok(()),
-        (a, b) => Err(Error::Other(format!("units ({a:?}/{b:?}): {} {}", from.stderr_text(), to.stderr_text()))),
     }
 }

@@ -1656,7 +1656,8 @@ mod tests {
     fn the_autopilot_port_is_fixed_to_the_header_uart() {
         let r = fixture("probe_vns_full.json");
         let cfg_path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
-        let files = [ft(cfg_path, "[streamer]\nport = /dev/ttyTHS2\nbaud_rate = 115200\n[map]\nmax_zoom = 18\n")];
+        let hil_path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_dataset.cfg";
+        let files = [ft(cfg_path, "[streamer]\nport = /dev/ttyTHS2\nbaud_rate = 115200\n[map]\nmax_zoom = 18\n"), ft(hil_path, "[streamer]\nport = /dev/ttyUSB1\n[hil_camera_serial]\nenabled = false\n")];
         // naming another port is refused
         let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "streamer.port".into(), value: "/dev/ttyUSB0".into() }], restart: Some(false), sync: None };
         assert!(plan(&r, &a, &files, 0.0).is_err());
@@ -1666,6 +1667,10 @@ mod tests {
         let Step::EditFile { content, .. } = &p.steps[0] else { panic!() };
         let kv = cfg::parse(content).kv;
         assert_eq!((kv["streamer.port"].as_str(), kv["streamer.baud_rate"].as_str(), kv["map.max_zoom"].as_str()), ("/dev/ttyTHS1", "921600", "19"));
+        // the serial HIL config gets the change and the same port, the fix said once
+        let Step::EditFile { path, content, .. } = &p.steps[1] else { panic!("{:?}", p.steps) };
+        let hk = cfg::parse(content).kv;
+        assert_eq!((path.as_str(), hk["streamer.port"].as_str(), hk["map.max_zoom"].as_str()), (hil_path, "/dev/ttyTHS1", "19"));
         assert!(p.notes.iter().any(|n| n.code == "config.link_fixed"), "{:?}", p.notes);
         // PrepareUart frees exactly that UART
         let p = plan(&r, &Action::PrepareUart, &[], 0.0).unwrap();
@@ -1842,9 +1847,14 @@ mod tests {
         let text = "# the flight config\n# Camera calibration TAKI_2026-10-18_HADI1 (old)\n[map]\nlens_cx = 745.47\nlens_cy = 579.29\n\n[ground_speed]\nfx = 950.48\n";
         let c = Calibration { fx: 951.2, fy: 950.9, cx: 744.1, cy: 580.3, dist: vec![0.07, -0.09, 0.0, 0.0, 0.03], rms: 0.27, fov_x: 74.9, fov_y: 59.6, method: "ro".into(), views: 31, width: 1456, height: 1088, sigma_px: Some(1.2), date: "2026-10-27".into() };
         let a = Action::ApplyCalibration { config: cfg.into(), label: "TAKI_2026-10-27_HADI2".into(), calibration: c.clone() };
-        let p = plan(&r, &a, &[ft(cfg, text)], 0.0).unwrap();
+        let hil = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_dataset.cfg";
+        let hil_text = "# BASIR Station: serial HIL config, made from serial_hil_imx_flight.cfg.\n[map]\nlens_cx = 745.47\n[hil_camera_serial]\nenabled = false\n";
+        let p = plan(&r, &a, &[ft(cfg, text), ft(hil, hil_text)], 0.0).unwrap();
         let Step::EditFile { content, .. } = &p.steps[0] else { panic!() };
         assert!(content.starts_with("# Camera calibration TAKI_2026-10-27_HADI2 (calibrated 2026-10-27)"), "{content}");
+        // the board's serial HIL config: the same camera, the same keys
+        let Step::EditFile { path, content: hc, .. } = &p.steps[1] else { panic!() };
+        assert_eq!((path.as_str(), cfg::parse(hc).kv["map.lens_cx"].as_str()), (hil, "744.10"));
         let kv = cfg::parse(content).kv;
         for (k, v) in [("map.lens_cx", "744.10"), ("map.lens_cy", "580.30"), ("map.lens_dfov", "0"), ("map.lens_fov_x", "74.90"), ("ground_speed.fx", "951.20"), ("classical.cy", "580.30"), ("classical.image_w", "1456")] {
             assert_eq!(kv.get(k).map(String::as_str), Some(v), "{k}");
@@ -1852,12 +1862,12 @@ mod tests {
         assert_eq!(kv.get("classical.dist").map(String::as_str), Some("0.070000, -0.090000, 0.000000, 0.000000, 0.030000"));
         assert!(p.notes.iter().any(|n| n.code == "calib.change"));
         // applied again: one station header, not two
-        let p2 = plan(&r, &a, &[ft(cfg, content)], 0.0).unwrap();
+        let p2 = plan(&r, &a, &[ft(cfg, content), ft(hil, hil_text)], 0.0).unwrap();
         let Step::EditFile { content: c2, .. } = &p2.steps[0] else { panic!() };
         assert_eq!(c2.matches("Written by BASIR Station").count(), 1);
-        assert!(plan(&r, &Action::ApplyCalibration { config: cfg.into(), label: "taki".into(), calibration: c.clone() }, &[ft(cfg, text)], 0.0).is_err());
+        assert!(plan(&r, &Action::ApplyCalibration { config: cfg.into(), label: "taki".into(), calibration: c.clone() }, &[ft(cfg, text), ft(hil, hil_text)], 0.0).is_err());
         let bad = Calibration { cx: 5000.0, ..c };
-        assert!(plan(&r, &Action::ApplyCalibration { config: cfg.into(), label: "TAKI_2026-10-27_HADI2".into(), calibration: bad }, &[ft(cfg, text)], 0.0).is_err());
+        assert!(plan(&r, &Action::ApplyCalibration { config: cfg.into(), label: "TAKI_2026-10-27_HADI2".into(), calibration: bad }, &[ft(cfg, text), ft(hil, hil_text)], 0.0).is_err());
         assert!(valid_label("2PORT_2026-10-18_HADI1") && !valid_label("TAKI_2026-1-18_HADI1"));
     }
 
@@ -1885,7 +1895,8 @@ mod tests {
             KeyChange { key: "hil_serial.tx_rate_hz".into(), value: "20".into() },
         ];
         // the service runs this config: by default BASIR restarts on it, the form asks for no restart
-        let a = Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: Some(false), sync: None };
+        // (the board's serial HIL config is left out here: `configs` tests the write into both)
+        let a = Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: Some(false), sync: Some(false) };
         let p = plan(&r, &a, &[ft(cfg, text)], 0.0).unwrap();
         assert_eq!(p.steps.len(), 1, "one edit, no restart");
         assert!(p.notes.iter().any(|n| n.code == "config.restart_later"));
@@ -1898,7 +1909,7 @@ mod tests {
         assert_eq!((kv["classical.enabled"].as_str(), kv["matcher.4.enabled"].as_str()), ("true", "false"));
         assert_eq!(diff.iter().filter(|d| d.op == '+').count(), 6, "{diff:?}");
         // without the flag the restart is part of the plan, as for any edit of the running config
-        let p = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: None, sync: None }, &[ft(cfg, text)], 0.0).unwrap();
+        let p = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: None, sync: Some(false) }, &[ft(cfg, text)], 0.0).unwrap();
         assert!(matches!(&p.steps[1], Step::Sudo { command, .. } if command == "systemctl restart basir-hil.service"));
         // a value outside the form's limits is refused, whoever sends it
         let bad = vec![KeyChange { key: "classical.gate_c".into(), value: "12".into() }];

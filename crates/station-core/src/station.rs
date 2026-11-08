@@ -1293,13 +1293,14 @@ mod tests {
         assert_eq!(compat.unknown_keys, vec!["classical.mosaic_source"]);
         // the settings form of the running config, and of it with pending changes; a demo plan of them
         let form = st.config_settings("demo-vns", &c.path, &[]).await.unwrap();
-        assert!(form.active && form.changes.is_empty() && form.groups.len() == 7, "{:?}", form.groups.iter().map(|g| g.id).collect::<Vec<_>>());
+        assert!(form.active && form.changes.is_empty() && form.groups.len() == 5, "{:?}", form.groups.iter().map(|g| g.id).collect::<Vec<_>>());
+        assert_eq!(form.mirror_to.as_deref(), Some("serial_hil_dataset.cfg"), "the demo board has its serial HIL config");
         let ch = vec![actions::KeyChange { key: "masih.enabled".into(), value: "off".into() }, actions::KeyChange { key: "map.max_zoom".into(), value: "17".into() }];
         let form = st.config_settings("demo-vns", &c.path, &ch).await.unwrap();
         assert_eq!(form.changes, vec![actions::KeyChange { key: "masih.enabled".into(), value: "false".into() }, ch[1].clone()]);
         assert!(form.checks.iter().any(|k| k.code == "zoom_order"));
         let plan = st.plan_action("demo-vns", Action::SetConfigValues { config: c.path.clone(), changes: form.changes.clone(), restart: Some(false), sync: None }).await.unwrap();
-        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps.len(), 2, "the flight config and its serial HIL config");
         // recordings, with the analyses the demo probe carries
         let roots = st.recordings("demo-vns").await.unwrap();
         let all: Vec<_> = roots.iter().flat_map(|r| r.items.iter()).collect();

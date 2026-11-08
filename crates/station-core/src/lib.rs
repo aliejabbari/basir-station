@@ -35,6 +35,7 @@ pub mod restore;
 pub mod rootjob;
 pub mod setup;
 pub mod snapshot;
+pub mod software_copy;
 pub mod ssh;
 pub mod station;
 pub mod tilecheck;

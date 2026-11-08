@@ -223,6 +223,13 @@ async fn config_settings(s: State<'_, AppState>, board_key: String, config_path:
     s.station.config_settings(&board_key, &config_path, &changes.unwrap_or_default()).await.map_err(Into::into)
 }
 
+/// Before a serial-HIL config names a recording, a map and a DEM: are they on the board, and do the map and
+/// DEM lie under the recording's track?
+#[tauri::command]
+async fn serial_hil_check(s: State<'_, AppState>, board_key: String, source: station_core::configs::HilSource) -> Res<station_core::configs::HilCheck> {
+    s.station.serial_hil_check(&board_key, source).await.map_err(Into::into)
+}
+
 #[tauri::command]
 async fn config_diff(s: State<'_, AppState>, board_key: String, a: String, b: String) -> Res<Diff> {
     s.station.config_diff(&board_key, &a, &b).await.map_err(Into::into)
@@ -870,6 +877,7 @@ pub fn run() {
             config_compat,
             config_diff,
             config_settings,
+            serial_hil_check,
             tail_log,
             list_recordings,
             analyze_recording,

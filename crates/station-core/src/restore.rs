@@ -554,9 +554,7 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     if spec.delete_archive {
         let _ = session.exec(&format!("rm -f {rq}"), None, Duration::from_secs(30)).await;
     }
-    let configs = configs_note
-        .map(|o| format!(" · configs: {} + {}, {} set aside", o.flight.unwrap_or_else(|| "-".into()), o.hil.map(|h| format!("{} ({h})", crate::configs::HIL_NAME)).unwrap_or_else(|| format!("no serial HIL ({})", o.hil_why.unwrap_or_default())), o.archived))
-        .unwrap_or_default();
+    let configs = configs_note.map(|o| crate::software_copy::configs_line(&o)).unwrap_or_default();
     p.meta = Some(format!("Basir_HIL -> {build_name} · md5 {md5}{configs}"));
     Ok(())
 }
