@@ -716,7 +716,14 @@ pub(crate) fn plan_restore(r: &ProbeReport, p: &mut Plan, archive: &str) -> Resu
         let dst = format!("{cdir}/{e}");
         actions::safe_path(&src)?;
         actions::safe_path(&dst)?;
-        p.steps.push(Step::ArchiveMove { path: src, dst, what: if e.ends_with(".cfg") { "config" } else { "backup" } });
+        let what = if e.ends_with(".cfg") {
+            "config"
+        } else if e.starts_with(".deleted_") {
+            "folder"
+        } else {
+            "backup"
+        };
+        p.steps.push(Step::ArchiveMove { path: src, dst, what });
     }
     if p.steps.is_empty() {
         return Err(Error::Other(format!("nothing in {} can go back: every name is taken in {cdir}", a.name)));

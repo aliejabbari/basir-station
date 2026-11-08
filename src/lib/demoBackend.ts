@@ -471,7 +471,7 @@ export class BrowserBackend implements Backend {
       if (!a || !a.build) throw { code: "demo.plan", message: action.archive } as ErrorInfo;
       const dir = s.report.builds?.builds.find((x) => x.name === a.build);
       const cdir = `${dir?.real ?? dir?.path}/config`;
-      const steps: Plan["steps"] = a.moved.map((p) => ({ kind: "archive_move", path: `${a.path}/${p.split("/").pop()}`, dst: `${cdir}/${p.split("/").pop()}`, what: p.endsWith(".cfg") ? "config" : "backup" }));
+      const steps: Plan["steps"] = a.moved.map((p) => ({ kind: "archive_move", path: `${a.path}/${p.split("/").pop()}`, dst: `${cdir}/${p.split("/").pop()}`, what: p.endsWith(".cfg") ? "config" : (p.split("/").pop() ?? "").startsWith(".deleted_") ? "folder" : "backup" }));
       steps.push({ kind: "remove_empty_dir", path: a.path });
       return plan(steps, [{ code: "configs.restore", params: { count: a.moved.length, build: a.build, archive: a.name } }]);
     }

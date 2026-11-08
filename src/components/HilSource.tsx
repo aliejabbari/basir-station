@@ -12,8 +12,6 @@ import { Button, Dialog, inputCls, Mono, Segmented } from "./ui";
 // from a recording the board listed, or from two paths on the board, and the map and DEM of that area. Every path
 // is checked on the board and the map's coverage measured before the plan; the plan checks them again.
 
-const recName = (p: string | null | undefined) => (p ?? "").split("/").slice(-2).join("/");
-
 /** Tile folders and DEM files the board listed, with the ones the two configs name. */
 function choices(s: Snapshot) {
   const cards = [s.configs.hil, s.configs.flight];
@@ -142,7 +140,7 @@ export function HilSourceDialog({ boardKey, s, onClose }: { boardKey: string; s:
                 <select className={clsx(inputCls, "mono h-8 text-[12.5px]")} dir="ltr" value={rec} onChange={(e) => setRec(e.target.value)}>
                   {recs.map((r) => (
                     <option key={r.entry.path} value={r.entry.path}>
-                      {`${r.entry.name} · ${f.int(r.entry.images)} img${r.recommended ? " ★" : ""}`}
+                      {`${r.entry.name} · ${r.entry.images} img${r.recommended ? " ★" : ""}`}
                     </option>
                   ))}
                 </select>
@@ -204,7 +202,6 @@ export function HilSourceDialog({ boardKey, s, onClose }: { boardKey: string; s:
             </li>
           </ul>
         )}
-        {mode === "recording" && rec && <p className="text-[12px] text-dim">{recName(rec)}</p>}
         {err && <p className="text-[12.5px] text-crit">{err}</p>}
       </div>
     </Dialog>
