@@ -157,6 +157,23 @@ async fn scan_network(s: State<'_, AppState>, port: u16) -> Res<Vec<FoundView>> 
     Ok(s.station.scan(if port == 0 { 22 } else { port }).await)
 }
 
+/// Find boards and name them without a password (host key, saved boards, optionally this computer's SSH keys).
+#[tauri::command]
+async fn scan_boards(s: State<'_, AppState>, port: u16, try_keys: bool) -> Res<Vec<station_core::station::BoardFound>> {
+    Ok(s.station.scan_boards(port, try_keys).await)
+}
+
+#[tauri::command]
+async fn cancel_scan(s: State<'_, AppState>) -> Res<()> {
+    s.station.cancel_scan().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn recording_sizes(s: State<'_, AppState>, board_key: String, paths: Vec<String>) -> Res<Vec<station_core::model::DirSize>> {
+    s.station.recording_sizes(&board_key, paths).await.map_err(Into::into)
+}
+
 #[tauri::command]
 async fn connect(s: State<'_, AppState>, profile_id: String, password: Option<String>) -> Res<ConnectResult> {
     s.station.connect(&profile_id, password).await.map_err(|e| {
@@ -781,6 +798,9 @@ pub fn run() {
             known_boards,
             local_networks,
             scan_network,
+            scan_boards,
+            cancel_scan,
+            recording_sizes,
             connect,
             disconnect,
             refresh,

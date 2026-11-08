@@ -92,13 +92,47 @@ async fn try_host(ip: Ipv4Addr, port: u16, timeout: Duration, via: String) -> Op
     Some(Found { ip, port, banner, rtt_ms, via, likely_board })
 }
 
+/// BASIR boards live on 10.0.0.x: this /24 is always scanned, even when no interface of this computer
+/// has an address in it (then the connects go out through the default route and simply time out).
+pub const BOARD_NET: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 0);
+
+/// Does this computer have an IPv4 address in 10.0.0.0/24 (the boards' subnet) on any interface?
+pub fn on_board_net(nets: &[LocalNet]) -> bool {
+    nets.iter().any(|n| u32::from(n.addr) & 0xffff_ff00 == u32::from(BOARD_NET))
+}
+
+/// The subnets a board search covers: this computer's own, and 10.0.0.0/24 when none of them is it.
+pub fn search_nets(mut nets: Vec<LocalNet>) -> Vec<LocalNet> {
+    let covers = nets.iter().any(|n| n.hosts().first().map(|h| u32::from(*h) & 0xffff_ff00 == u32::from(BOARD_NET)).unwrap_or(false));
+    if !covers {
+        nets.push(LocalNet { iface: "10.0.0.0/24".into(), addr: BOARD_NET, prefix: 24 });
+    }
+    nets
+}
+
 /// Scan the given subnets for an open `port`. `progress(done, total)` is called as hosts finish.
 pub async fn scan<F>(nets: &[LocalNet], port: u16, timeout: Duration, concurrency: usize, progress: F) -> Vec<Found>
 where
     F: Fn(usize, usize) + Send + Sync + 'static,
 {
-    let jobs: Vec<(Ipv4Addr, String)> =
-        nets.iter().flat_map(|n| n.hosts().into_iter().map(move |h| (h, n.iface.clone()))).collect();
+    let (_keep, stop) = tokio::sync::watch::channel(false);
+    scan_until(nets, port, timeout, concurrency, progress, stop).await
+}
+
+/// `scan`, ended early (with what was found so far) when `stop` turns true. Each address is tried once,
+/// at most `concurrency` at a time, so a search never floods the network.
+pub async fn scan_until<F>(nets: &[LocalNet], port: u16, timeout: Duration, concurrency: usize, progress: F, mut stop: tokio::sync::watch::Receiver<bool>) -> Vec<Found>
+where
+    F: Fn(usize, usize) + Send + Sync + 'static,
+{
+    let mut jobs: Vec<(Ipv4Addr, String)> = Vec::new();
+    for n in nets {
+        for h in n.hosts() {
+            if !jobs.iter().any(|(ip, _)| *ip == h) {
+                jobs.push((h, n.iface.clone()));
+            }
+        }
+    }
     let total = jobs.len();
     let done = Arc::new(AtomicUsize::new(0));
     let progress = Arc::new(progress);
@@ -114,6 +148,13 @@ where
             }
         })
         .buffer_unordered(concurrency.max(1))
+        .take_until(async move {
+            while !*stop.borrow() {
+                if stop.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
         .filter_map(|x| async move { x })
         .collect()
         .await;
@@ -141,6 +182,38 @@ mod tests {
         let h = n.hosts();
         assert_eq!(h.len(), 253);
         assert!(h.iter().all(|a| a.octets()[2] == 5));
+    }
+
+    #[test]
+    fn the_board_subnet_is_always_searched() {
+        let home = LocalNet { iface: "wlan0".into(), addr: Ipv4Addr::new(192, 168, 1, 20), prefix: 24 };
+        assert!(!on_board_net(&[home.clone()]));
+        let nets = search_nets(vec![home.clone()]);
+        assert_eq!(nets.len(), 2);
+        let h = nets[1].hosts();
+        assert_eq!((h.len(), h[0], h[253]), (254, Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 254)));
+        // a computer already on 10.0.0.0/24 (or on a /16 around it) is not given it twice
+        let eth = LocalNet { iface: "eth0".into(), addr: Ipv4Addr::new(10, 0, 0, 1), prefix: 24 };
+        assert!(on_board_net(&[eth.clone()]));
+        assert_eq!(search_nets(vec![home, eth]).len(), 2);
+        let wide = LocalNet { iface: "eth0".into(), addr: Ipv4Addr::new(10, 0, 0, 77), prefix: 16 };
+        assert_eq!(search_nets(vec![wide]).len(), 1);
+        // an address elsewhere in 10/8 is not on the boards' subnet
+        assert!(!on_board_net(&[LocalNet { iface: "eth0".into(), addr: Ipv4Addr::new(10, 0, 1, 5), prefix: 24 }]));
+    }
+
+    #[tokio::test]
+    async fn a_scan_stops_when_asked() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // TEST-NET-1 never answers: without the stop this would take 253 × 2 s / 4
+        let nets = [LocalNet { iface: "x".into(), addr: Ipv4Addr::new(192, 0, 2, 1), prefix: 24 }];
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tx.send(true);
+        });
+        let t0 = Instant::now();
+        let found = scan_until(&nets, 22, Duration::from_secs(2), 4, |_, _| {}, rx).await;
+        assert!(found.is_empty() && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }
 
     #[tokio::test]

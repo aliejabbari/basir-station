@@ -71,6 +71,12 @@ pub enum Action {
     PrepareUart,
     /// install the IMX296 camera driver (module + the carrier's overlay, `camera_driver`) and reboot
     InstallCameraDriver { carrier: String },
+    /// shut the board down (`poweroff`) or restart it (`reboot`); BASIR is stopped first
+    Power { op: String },
+    /// delete recordings (BASIR run folders, logger sessions) for good; never one being written
+    DeleteRecordings { paths: Vec<String> },
+    /// move configs into a `.deleted_<time>` folder beside them; never the one the service runs
+    DeleteConfigs { configs: Vec<String> },
 }
 
 /// A lens calibration from the camera page (`calib_result.json`'s chosen solution).
@@ -164,7 +170,7 @@ fn plan_calibration(r: &ProbeReport, p: &mut Plan, config: &str, label: &str, c:
         body.push_str(lines[i]);
         i += 1;
     }
-    text = format!("{header}{body}");
+    text = fix_link(r, p, format!("{header}{body}"), r.builds().iter().find(|b| b.alias_of.is_none() && b.configs.iter().any(|c| c.path == config)));
     let was = |k: &str| old.get(k).and_then(|v| v.trim().parse::<f64>().ok());
     p.notes.push(note(
         "calib.change",
@@ -235,7 +241,26 @@ pub enum Step {
         #[serde(skip)]
         content: String,
     },
+    /// A recording folder deleted for good (`root` is the run root it must sit in). The board refuses
+    /// it at run time if anything in it was written in the last `GUARD_S` seconds or a process holds a
+    /// file in it open.
+    DeleteDir {
+        path: String,
+        root: String,
+        /// `basir` or `logger`
+        what: String,
+        bytes: u64,
+        files: u64,
+        images: u64,
+        /// The size was measured on the board (false: only the key files were counted).
+        measured: bool,
+    },
+    /// A file moved (renamed) into a backup folder, not deleted.
+    TrashFile { path: String, dst: String },
 }
+
+/// A recording written to within this many seconds counts as being written.
+pub const GUARD_S: f64 = 30.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Note {
@@ -623,7 +648,7 @@ fn plan_prepare_hil(r: &ProbeReport, p: &mut Plan, recording: &str, name: &str, 
         base_name,
         bf.md5.as_deref().unwrap_or("?").chars().take(8).collect::<String>()
     );
-    text = format!("{header}{text}");
+    text = fix_link(r, p, format!("{header}{text}"), Some(b));
     let mut preview = line_diff("", &text, 0);
     if preview.len() > 40 {
         preview.truncate(40);
@@ -645,6 +670,169 @@ fn plan_prepare_hil(r: &ProbeReport, p: &mut Plan, recording: &str, name: &str, 
     if live {
         p.notes.push(note("hil.mohajer_live", json!({})));
     }
+    Ok(())
+}
+
+/// Put a config's link on the board's 40-pin header UART at the protocol's speed (`cfg_settings::link_fix`):
+/// every config the station writes talks to the autopilot on that UART, MOHAJER or Poori. A note lists
+/// what changed.
+fn fix_link(r: &ProbeReport, p: &mut Plan, text: String, owner: Option<&Build>) -> String {
+    let fix = crate::cfg_settings::link_fix(r, &cfg::parse(&text).kv, owner.and_then(|b| b.main_binary()).filter(|b| b.scanned()));
+    if fix.is_empty() {
+        return text;
+    }
+    let mut text = text;
+    for ch in &fix {
+        if let Some((section, key)) = ch.key.rsplit_once('.') {
+            text = cfg::set_value(&text, section, key, &ch.value);
+        }
+    }
+    let uart = crate::setup::header_uart(r).port;
+    p.notes.push(note("config.link_fixed", json!({"keys": fix.iter().map(|c| format!("{} = {}", c.key, c.value)).collect::<Vec<_>>(), "uart": uart})));
+    text
+}
+
+/// The config keys that name the autopilot's serial port.
+pub const PORT_KEYS: &[&str] = &["streamer.port", "hil_serial.port", "poori.port"];
+
+/// Shut down or restart the board: BASIR's units stop first (cleanly, their logs closed), then the
+/// power command runs a few seconds later from systemd, so the station gets its answer before the link goes.
+fn plan_power(r: &ProbeReport, p: &mut Plan, op: &str) -> Result<()> {
+    let verb = match op {
+        "poweroff" | "reboot" => op,
+        other => return Err(Error::Other(format!("unknown power operation {other}"))),
+    };
+    let running: Vec<&str> = ["basir-hil.service", "basir-bridge.service", "camera_logger.service"]
+        .into_iter()
+        .filter(|u| r.unit(u).map(|x| x.is_active()).unwrap_or(false))
+        .collect();
+    p.notes.push(note(if verb == "poweroff" { "power.poweroff" } else { "power.reboot" }, json!({"units": running})));
+    let live = r.unit(SERVICE).map(|u| u.is_active()).unwrap_or(false) && r.runtime.as_ref().and_then(|x| x.mohajer_pkts).unwrap_or(0) > 0;
+    if live {
+        p.notes.push(note("power.mohajer_live", json!({})));
+    }
+    let stop = if running.is_empty() { String::new() } else { format!("systemctl stop {}; ", running.join(" ")) };
+    p.steps.push(Step::Sudo {
+        what: if verb == "poweroff" { "poweroff" } else { "reboot" },
+        // systemd runs it 3 s later, after this answer is home; without systemd-run, a detached shell does
+        command: format!("{stop}sync; systemd-run --on-active=3 --unit=basir-station-{verb}-$(date +%s) systemctl {verb} || {{ nohup sh -c 'sleep 3; systemctl {verb}' >/dev/null 2>&1 & }}"),
+    });
+    Ok(())
+}
+
+/// Recordings that are being written now, with who writes them: the run folder of a running BASIR, the
+/// session of a running camera logger, and the recording a running HIL replays.
+pub fn busy_recordings(r: &ProbeReport) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    let active = |u: &str| r.unit(u).map(|x| x.is_active()).unwrap_or(false);
+    if active(SERVICE) {
+        if let Some(d) = r.runtime.as_ref().and_then(|x| x.run_dir.clone()) {
+            out.push((d, "basir"));
+        }
+        // a HIL replays a recording: its [data] files are inside it
+        let kv = derive::active_build(r).and_then(|a| crate::warnings::active_config(r, Some(&a)).and_then(|c| c.kv.clone()));
+        for k in ["data.file", "data.images_dir"] {
+            if let Some(v) = kv.as_ref().and_then(|kv| kv.get(k)).filter(|v| v.starts_with('/')) {
+                for e in r.runs.iter().flatten().flat_map(|x| x.runs.iter()) {
+                    if v == &e.path || v.starts_with(&format!("{}/", e.path)) {
+                        out.push((e.path.clone(), "replay"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(l) = r.logger.as_ref().filter(|l| l.active) {
+        if let Some(s) = &l.session {
+            out.push((s.clone(), "logger"));
+        }
+    }
+    out
+}
+
+fn plan_delete_recordings(r: &ProbeReport, p: &mut Plan, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Err(Error::Other("no recording chosen".into()));
+    }
+    let busy = busy_recordings(r);
+    let (mut bytes, mut images, mut n) = (0u64, 0u64, 0usize);
+    let mut seen = Vec::new();
+    for path in paths {
+        let path = safe_path(path)?.trim_end_matches('/').to_string();
+        if seen.contains(&path) {
+            continue;
+        }
+        seen.push(path.clone());
+        // only a folder the board listed as a recording, directly under one of its run roots
+        let (root, e) = r
+            .runs
+            .iter()
+            .flatten()
+            .find_map(|root| root.runs.iter().find(|e| e.path == path).map(|e| (root, e)))
+            .ok_or_else(|| Error::NotFound(format!("{path} is not a recording the board listed")))?;
+        if root.root.trim_end_matches('/').len() < 2 || !path.starts_with(&format!("{}/", root.root.trim_end_matches('/'))) || path[root.root.trim_end_matches('/').len() + 1..].contains('/') {
+            return Err(Error::Other(format!("{path} is not directly in {}", root.root)));
+        }
+        if let Some((_, who)) = busy.iter().find(|(b, _)| b == &path || b.starts_with(&format!("{path}/"))) {
+            let code = match *who {
+                "logger" => "delete.skipped_logger",
+                "replay" => "delete.skipped_replay",
+                _ => "delete.skipped_basir",
+            };
+            p.notes.push(note(code, json!({"path": path})));
+            continue;
+        }
+        let size = r.sizes.iter().flatten().find(|s| s.path == path);
+        if let Some(age) = size.and_then(|s| s.newest_age_s).filter(|a| *a < GUARD_S) {
+            p.notes.push(note("delete.skipped_recent", json!({"path": path, "age_s": age})));
+            continue;
+        }
+        let (b, files, imgs, measured) = match size {
+            Some(s) if s.exists => (s.bytes, s.files, s.images, s.complete),
+            _ => (e.total_file_bytes(), e.files.len() as u64 + e.images, e.images + e.ir_images, false),
+        };
+        bytes += b;
+        images += imgs;
+        n += 1;
+        p.steps.push(Step::DeleteDir { path: path.clone(), root: root.root.clone(), what: e.kind.clone(), bytes: b, files, images: imgs, measured });
+    }
+    if n == 0 {
+        return Err(Error::Other("every chosen recording is being written now; nothing to delete".into()));
+    }
+    p.notes.insert(0, note("delete.permanent", json!({"count": n, "bytes": bytes, "images": images})));
+    Ok(())
+}
+
+fn plan_delete_configs(r: &ProbeReport, p: &mut Plan, configs: &[String], station_unix: f64) -> Result<()> {
+    if configs.is_empty() {
+        return Err(Error::Other("no config chosen".into()));
+    }
+    let active = derive::active_build(r);
+    let active_real = active.as_ref().and_then(|a| a.config_real.clone());
+    let stamp = chrono_stamp(station_unix);
+    let mut dirs: Vec<String> = Vec::new();
+    for c in configs {
+        let c = safe_path(c)?.to_string();
+        let owner = owner_build(r, &c).ok_or_else(|| Error::NotFound(format!("{c} is not a config the board listed")))?;
+        if active_real.as_deref() == Some(c.as_str()) {
+            return Err(Error::Other(format!("{c} is the config basir-hil runs; it cannot be deleted")));
+        }
+        // a build's run script that names it would no longer start
+        for b in r.builds().iter().filter(|b| b.alias_of.is_none()) {
+            if let Some(cfg_path) = b.run_script.as_ref().and_then(|rs| rs.vars.get("CONFIG")) {
+                if derive::resolve_alias(cfg_path, r.builds()) == c {
+                    return Err(Error::Other(format!("{c} is the config {}'s run script starts; it cannot be deleted", b.name)));
+                }
+            }
+        }
+        let (dir, name) = c.rsplit_once('/').ok_or_else(|| Error::Other(format!("not a path: {c}")))?;
+        let trash = format!("{dir}/.deleted_{stamp}");
+        if !dirs.contains(&trash) {
+            dirs.push(trash.clone());
+        }
+        let _ = owner;
+        p.steps.push(Step::TrashFile { path: c.clone(), dst: format!("{trash}/{name}") });
+    }
+    p.notes.push(note("configs.trash", json!({"count": p.steps.len(), "dirs": dirs})));
     Ok(())
 }
 
@@ -687,6 +875,15 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             if changes.is_empty() {
                 return Err(Error::Other("no change to make".into()));
             }
+            // the autopilot's port is the 40-pin header's UART, a hardware fact: no edit names another one
+            let uart = crate::setup::header_uart(r).port;
+            for ch in changes {
+                if PORT_KEYS.contains(&ch.key.as_str()) {
+                    if let Some(u) = uart.as_deref().filter(|u| *u != ch.value.trim()) {
+                        return Err(Error::Other(format!("{}: the autopilot's port is fixed to the 40-pin header UART {u}", ch.key)));
+                    }
+                }
+            }
             for ch in changes {
                 let (section, key) = ch.key.rsplit_once('.').ok_or_else(|| Error::Other(format!("not section.key: {}", ch.key)))?;
                 if section.is_empty() || key.is_empty() || !ch.key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
@@ -715,6 +912,8 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                 text = cfg::set_value(&text, section, key, &value);
             }
             let owner = r.builds().iter().find(|b| b.configs.iter().any(|c| c.path == *config));
+            // every write leaves the link on the header UART at the protocol's speed, for MOHAJER and Poori
+            text = fix_link(r, &mut p, text, owner);
             if let Some(bin) = owner.and_then(|b| b.main_binary()).filter(|b| b.scanned()) {
                 let compat = cfg::compatibility(&cfg::parse(&text).kv, bin);
                 let unknown: Vec<&String> = compat.unknown_keys.iter().filter(|k| changes.iter().any(|c| &c.key == *k)).collect();
@@ -822,7 +1021,8 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             p.notes.push(note("uart.relogin", json!({"user": user})));
             // a login prompt on the MOHAJER pins would eat its packets: the serial getty on that line goes,
             // and whatever other unit runs one there (nvgetty on the Nano); a console elsewhere (ttyTCU0) stays
-            let port = crate::setup::mohajer_port(r).unwrap_or_else(|| "/dev/ttyTHS1".into());
+            let header = crate::setup::header_uart(r);
+            let port = header.port.clone().ok_or_else(|| Error::Other(format!("the 40-pin header UART of this board is not known ({}); the station does not guess one", header.reason)))?;
             let tty = port.trim_start_matches("/dev/").to_string();
             if !tty.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(Error::Other(format!("unexpected serial port {port}")));
@@ -842,6 +1042,9 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
         }
         // planned from the board's boot set-up (`camera_driver::plan`), which the station reads first
         Action::InstallCameraDriver { .. } => return Err(Error::Other("the camera driver plan needs the board's boot facts".into())),
+        Action::Power { op } => plan_power(r, &mut p, op)?,
+        Action::DeleteRecordings { paths } => plan_delete_recordings(r, &mut p, paths)?,
+        Action::DeleteConfigs { configs } => plan_delete_configs(r, &mut p, configs, station_unix)?,
     }
     p.needs_sudo = p.steps.iter().any(|s| matches!(s, Step::Sudo { .. }));
     Ok(p)
@@ -885,12 +1088,14 @@ fn b64(s: &[u8]) -> String {
 }
 
 async fn file_ops(session: &Session, ops: Vec<Value>, stamp: &str, opts: &RunOptions) -> Result<Value> {
+    // deleting a logger session (tens of thousands of images) takes a while
+    let deletes = ops.iter().filter(|o| o["op"] == "delete_dir").count() as u64;
     let req = json!({"ops": ops, "stamp": stamp});
     let mut cmd = format!("python3 -I -B - --request {}", b64(req.to_string().as_bytes()));
     if let Some(root) = &opts.root {
         cmd.push_str(&format!(" --root {}", shell_quote(root)));
     }
-    let out = session.exec(&cmd, Some(SCRIPT.as_bytes()), std::time::Duration::from_secs(30)).await?;
+    let out = session.exec(&cmd, Some(SCRIPT.as_bytes()), std::time::Duration::from_secs((30 + 180 * deletes).min(1800))).await?;
     serde_json::from_slice::<Value>(&out.stdout).map_err(|_| Error::Other(format!("actions script: {}", out.stderr_text().trim())))
 }
 
@@ -957,6 +1162,8 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
             Step::CopyFile { src, dst } => batch.push(json!({"op": "copy_file", "src": src, "dst": dst})),
             Step::CreateFile { path, content, .. } => batch.push(json!({"op": "create_file", "path": path, "content_b64": b64(content.as_bytes())})),
             Step::MakeDataset { run, .. } => batch.push(json!({"op": "make_dataset", "run": run})),
+            Step::DeleteDir { path, root, .. } => batch.push(json!({"op": "delete_dir", "path": path, "root": root, "guard_s": GUARD_S})),
+            Step::TrashFile { path, dst } => batch.push(json!({"op": "trash_file", "path": path, "dst": dst})),
             Step::SwitchLink { link, to, history, .. } => {
                 batch.push(json!({"op": "switch_symlink", "link": link, "target": to, "history": history}))
             }
@@ -1014,7 +1221,8 @@ fn audit_home(plan: &Plan) -> Option<String> {
             Step::CopyFile { dst, .. } => dst,
             Step::CreateFile { path, .. } => path,
             Step::SwitchLink { link, .. } => link,
-            Step::MakeDataset { .. } | Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. } => continue,
+            Step::TrashFile { path, .. } => path,
+            Step::MakeDataset { .. } | Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. } | Step::DeleteDir { .. } => continue,
         };
         if let Some(pos) = p.find("/Basir_HIL") {
             return Some(format!("{}/basir_station_audit.log", &p[..pos]));
@@ -1172,6 +1380,97 @@ mod tests {
         let ign = p.notes.iter().find(|n| n.code == "switch.current_config_ignored").unwrap();
         assert_eq!(ign.params["keys"], json!(["classical.mosaic_source"]));
         assert!(plan(&r, &Action::SwitchBuild { to_build: "Basir_HIL_06314e5".into() }, &[], 0.0).is_err(), "already running");
+    }
+
+    #[test]
+    fn power_stops_basir_first_and_answers_before_the_link_goes() {
+        let r = fixture("probe_vns_full.json");
+        for (op, verb) in [("poweroff", "poweroff"), ("reboot", "reboot")] {
+            let p = plan(&r, &Action::Power { op: op.into() }, &[], 0.0).unwrap();
+            assert!(p.needs_sudo);
+            let Step::Sudo { what, command } = &p.steps[0] else { panic!() };
+            assert_eq!(*what, verb);
+            assert!(command.starts_with("systemctl stop basir-hil.service basir-bridge.service; sync; systemd-run --on-active=3"), "{command}");
+            assert!(command.contains(&format!("systemctl {verb} || {{ nohup sh -c 'sleep 3; systemctl {verb}'")), "{command}");
+            assert!(p.notes.iter().any(|n| n.code == format!("power.{verb}")), "{:?}", p.notes);
+            assert!(p.notes.iter().any(|n| n.code == "power.mohajer_live"), "MOHAJER is sending on the fixture board");
+        }
+        assert!(plan(&r, &Action::Power { op: "halt; rm -rf /".into() }, &[], 0.0).is_err());
+    }
+
+    #[test]
+    fn deleting_recordings_never_touches_one_being_written() {
+        let mut r = fixture("probe_vns_full.json");
+        let root = "/home/vns/Desktop/Important_temp/run_outputs";
+        let old = format!("{root}/run_20260907_101912_150");
+        let live = format!("{root}/run_20260907_101912_155");
+        r.runtime.as_mut().unwrap().run_dir = Some(live.clone());
+        let p = plan(&r, &Action::DeleteRecordings { paths: vec![old.clone(), live.clone(), old.clone()] }, &[], 0.0).unwrap();
+        assert_eq!(p.steps.len(), 1, "the run BASIR writes now is left out, a repeat counted once");
+        let Step::DeleteDir { path, root: rr, measured, .. } = &p.steps[0] else { panic!() };
+        assert_eq!((path.as_str(), rr.as_str(), *measured), (old.as_str(), root, false));
+        assert!(p.notes.iter().any(|n| n.code == "delete.skipped_basir" && n.params["path"] == json!(live)));
+        assert_eq!(p.notes[0].code, "delete.permanent");
+        assert!(!p.needs_sudo, "the login user owns the recordings");
+        // measured sizes come with the plan; a folder written seconds ago is left out too
+        r.sizes = Some(vec![
+            crate::model::DirSize { path: old.clone(), exists: true, bytes: 5_000_000, files: 40, images: 30, newest_age_s: Some(4000.0), complete: true },
+        ]);
+        let p = plan(&r, &Action::DeleteRecordings { paths: vec![old.clone()] }, &[], 0.0).unwrap();
+        assert!(matches!(&p.steps[0], Step::DeleteDir { bytes: 5_000_000, images: 30, measured: true, .. }));
+        assert_eq!(p.notes[0].params["bytes"], json!(5_000_000));
+        r.sizes.as_mut().unwrap()[0].newest_age_s = Some(3.0);
+        assert!(plan(&r, &Action::DeleteRecordings { paths: vec![old.clone()] }, &[], 0.0).is_err(), "nothing left to delete");
+        // only listed recordings, nothing else on the board
+        for bad in [root.to_string(), "/home/vns".into(), format!("{root}/run_x"), "/home/vns/Desktop/moj/Basir_HIL_06314e5".into(), format!("{old}/frames")] {
+            assert!(plan(&r, &Action::DeleteRecordings { paths: vec![bad.clone()] }, &[], 0.0).is_err(), "{bad}");
+        }
+        // the session a running logger writes
+        let mut r = fixture("probe_vns_full.json");
+        let sess = "/home/vns/Camera_logger/16_2023-11-21_22-10-00";
+        r.logger = Some(crate::model::LoggerRuntime { active: true, session: Some(sess.into()), ..Default::default() });
+        assert!(busy_recordings(&r).iter().any(|(p, w)| p == sess && *w == "logger"));
+        assert!(plan(&r, &Action::DeleteRecordings { paths: vec![sess.into()] }, &[], 0.0).is_err());
+    }
+
+    #[test]
+    fn deleted_configs_are_kept_and_the_running_one_stays() {
+        let r = fixture("probe_vns_full.json");
+        let active = derive::active_build(&r).and_then(|a| a.config_real).unwrap();
+        assert!(plan(&r, &Action::DeleteConfigs { configs: vec![active.clone()] }, &[], 0.0).is_err());
+        let b = r.build("Basir_HIL_06314e5").unwrap();
+        let other = b.configs.iter().find(|c| c.path != active).unwrap().path.clone();
+        let p = plan(&r, &Action::DeleteConfigs { configs: vec![other.clone()] }, &[], 1_792_600_000.0).unwrap();
+        let Step::TrashFile { path, dst } = &p.steps[0] else { panic!() };
+        assert_eq!(path, &other);
+        let (dir, name) = other.rsplit_once('/').unwrap();
+        assert_eq!(dst, &format!("{dir}/.deleted_20261021-162640/{name}"));
+        assert_eq!(p.notes[0].code, "configs.trash");
+        assert!(plan(&r, &Action::DeleteConfigs { configs: vec!["/etc/passwd".into()] }, &[], 0.0).is_err());
+    }
+
+    #[test]
+    fn the_autopilot_port_is_fixed_to_the_header_uart() {
+        let r = fixture("probe_vns_full.json");
+        let cfg_path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
+        let files = [ft(cfg_path, "[streamer]\nport = /dev/ttyTHS2\nbaud_rate = 115200\n[map]\nmax_zoom = 18\n")];
+        // naming another port is refused
+        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "streamer.port".into(), value: "/dev/ttyUSB0".into() }], restart: Some(false) };
+        assert!(plan(&r, &a, &files, 0.0).is_err());
+        // any other write puts the link on the header UART at MOHAJER's speed, and says so
+        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "map.max_zoom".into(), value: "19".into() }], restart: Some(false) };
+        let p = plan(&r, &a, &files, 0.0).unwrap();
+        let Step::EditFile { content, .. } = &p.steps[0] else { panic!() };
+        let kv = cfg::parse(content).kv;
+        assert_eq!((kv["streamer.port"].as_str(), kv["streamer.baud_rate"].as_str(), kv["map.max_zoom"].as_str()), ("/dev/ttyTHS1", "921600", "19"));
+        assert!(p.notes.iter().any(|n| n.code == "config.link_fixed"), "{:?}", p.notes);
+        // PrepareUart frees exactly that UART
+        let p = plan(&r, &Action::PrepareUart, &[], 0.0).unwrap();
+        let Step::Sudo { command, .. } = &p.steps[0] else { panic!() };
+        assert!(command.starts_with("systemctl disable --now serial-getty@ttyTHS1.service"), "{command}");
+        let mut r2 = r.clone();
+        r2.identity.as_mut().unwrap().model = Some("Unknown carrier".into());
+        assert!(plan(&r2, &Action::PrepareUart, &[], 0.0).is_err(), "an unknown 40-pin UART is never guessed");
     }
 
     #[test]
@@ -1342,7 +1641,7 @@ mod tests {
     fn settings_change_in_one_plan() {
         let r = fixture("probe_vns_full.json");
         let cfg = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
-        let text = "# flight\n[hil_serial]\nenabled = true   # MOHAJER\ntx_rate_hz = 10.0\n\n# the matchers\n[matcher.4]\nname = loma_trt\ntype = loma_trt\nenabled = true\n";
+        let text = "# flight\n[hil_serial]\nenabled = true   # MOHAJER\ntx_rate_hz = 10.0\n\n# the matchers\n[matcher.4]\nname = loma_trt\ntype = loma_trt\nenabled = true\n[streamer]\nport = /dev/ttyTHS1\n";
         let changes = vec![
             KeyChange { key: "matcher.4.enabled".into(), value: "false".into() },
             KeyChange { key: "classical.enabled".into(), value: "on".into() },
@@ -1358,7 +1657,7 @@ mod tests {
         assert_eq!(p.notes.iter().filter(|n| n.code == "config.new_key").count(), 1, "mosaic_source joins it");
         let Step::EditFile { content, diff, .. } = &p.steps[0] else { panic!() };
         assert!(content.starts_with("# flight\n[hil_serial]\nenabled = true   # MOHAJER\ntx_rate_hz = 20\n\n# the matchers\n[matcher.4]\n"), "{content}");
-        assert!(content.ends_with("enabled = false\n\n[classical]\nenabled           = true\nmosaic_source     = tiles\n"), "{content}");
+        assert!(content.ends_with("enabled = false\n[streamer]\nport = /dev/ttyTHS1\n\n[classical]\nenabled           = true\nmosaic_source     = tiles\n"), "{content}");
         let kv = cfg::parse(content).kv;
         assert_eq!((kv["classical.enabled"].as_str(), kv["matcher.4.enabled"].as_str()), ("true", "false"));
         assert_eq!(diff.iter().filter(|d| d.op == '+').count(), 6, "{diff:?}");

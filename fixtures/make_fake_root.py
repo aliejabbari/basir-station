@@ -309,6 +309,10 @@ def main():
     # resolve outside the fake root)
     for d in ("/dev/ttyTHS1", "/dev/ttyTHS2", "/dev/video0", "/dev/pts/1"):
         w(R, d, "")
+    # the UART controllers behind the ttys, as JetPack 6 on Orin names them (pins 8/10 = UARTA)
+    for tty, ctl in (("ttyTHS1", "3100000.serial"), ("ttyTHS2", "3140000.serial")):
+        os.makedirs(R + "/sys/devices/platform/bus@0/" + ctl, exist_ok=True)
+        link(R, "/sys/class/tty/%s/device" % tty, "../../../devices/platform/bus@0/" + ctl)
     if not bad:
         w(R, "/tmp/basir_ui_pty", "")
     elif os.path.lexists(R + "/tmp/basir_ui_pty"):

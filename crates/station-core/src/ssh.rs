@@ -174,6 +174,23 @@ impl Session {
         Ok(Session { handle, target: target.clone(), host_key, connected_at: Instant::now(), auth_method: method })
     }
 
+    /// The server's host key, from a key exchange only: nothing is sent to authenticate (finding boards
+    /// on the network matches it against the boards seen before).
+    pub async fn host_key(target: &Target, timeout: Duration) -> Result<HostKey> {
+        let config = Arc::new(client::Config { inactivity_timeout: Some(timeout), nodelay: true, ..Default::default() });
+        let seen = Arc::new(Mutex::new(None));
+        let addr = target.addr();
+        let fut = client::connect(config, addr.clone(), Recorder { seen: seen.clone() });
+        let handle = match tokio::time::timeout(timeout, fut).await {
+            Err(_) => return Err(Error::Timeout { what: "connect".into(), addr }),
+            Ok(Err(e)) => return Err(map_connect_err(e, target)),
+            Ok(Ok(h)) => h,
+        };
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        let k = seen.lock().ok().and_then(|s| s.clone());
+        k.ok_or_else(|| Error::Ssh("no host key".into()))
+    }
+
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }

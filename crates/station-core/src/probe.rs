@@ -36,6 +36,8 @@ pub struct Request {
     pub dem_path: String,
     pub logs: Vec<String>,
     pub files: Vec<String>,
+    /// Folders whose size (bytes, files, images) and last write to measure (recordings to delete).
+    pub sizes: Vec<String>,
     pub log_lines: u32,
     pub budget_s: f64,
 }
@@ -59,6 +61,7 @@ impl Request {
             dem_path: String::new(),
             logs: vec![],
             files: vec![],
+            sizes: vec![],
             log_lines: 200,
             budget_s: 10.0,
         }
@@ -107,6 +110,10 @@ impl Request {
         for f in &self.files {
             a.push("--file".into());
             a.push(f.clone());
+        }
+        for d in &self.sizes {
+            a.push("--size".into());
+            a.push(d.clone());
         }
         if !self.logs.is_empty() {
             a.push("--log-lines".into());

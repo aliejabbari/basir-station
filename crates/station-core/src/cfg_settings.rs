@@ -65,6 +65,9 @@ enum KindDef {
     Int { min: i64, max: i64, step: i64, unit: &'static str },
     Float { min: f64, max: f64, step: f64, unit: &'static str },
     Path(PathWhat),
+    /// The autopilot's serial port: always the 40-pin header's UART (`setup::header_uart`), shown and
+    /// never chosen.
+    HeaderPort,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,9 +118,9 @@ use KeyDef::{Fixed, Matcher, MohajerPort};
 const SCHEMA: &[Def] = &[
     // the link to the autopilot
     d("link.protocol", Fixed("poori.enabled"), G::Link, KindDef::Choice(PROTOCOL), "false").needs_key(),
-    d("link.mohajer_port", MohajerPort, G::Link, KindDef::Path(PathWhat::Serial), "/dev/ttyUSB0").when("poori.enabled", false),
+    d("link.mohajer_port", MohajerPort, G::Link, KindDef::HeaderPort, "/dev/ttyUSB0").when("poori.enabled", false),
     d("link.tx_rate_hz", Fixed("hil_serial.tx_rate_hz"), G::Link, KindDef::Float { min: 0.0, max: 50.0, step: 0.5, unit: "hz" }, "0").needs_key().when("poori.enabled", false),
-    d("link.poori_port", Fixed("poori.port"), G::Link, KindDef::Path(PathWhat::Serial), "/dev/ttyTHS1").needs_key().when("poori.enabled", true),
+    d("link.poori_port", Fixed("poori.port"), G::Link, KindDef::HeaderPort, "/dev/ttyTHS1").needs_key().when("poori.enabled", true),
     d("link.rx_crc16", Fixed("poori.rx_crc16"), G::Link, KindDef::Choice(CRC16), "auto").needs_key().when("poori.enabled", true),
     d("link.tx_crc16", Fixed("poori.tx_crc16"), G::Link, KindDef::Choice(CRC16), "auto").needs_key().when("poori.enabled", true),
     // where the frames come from
@@ -223,6 +226,9 @@ pub enum Kind {
     Float { min: f64, max: f64, step: f64, unit: &'static str },
     /// Pick one of `options` or type another (an absolute path, a device under `/dev`).
     Path { what: PathWhat, options: Vec<Opt> },
+    /// Not a choice: the 40-pin header's UART of this board (`port`), or `None` with the reason the
+    /// station cannot know it (`setup::HeaderUart::reason`).
+    HeaderPort { port: Option<String>, controller: Option<String>, reason: &'static str },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -271,6 +277,51 @@ pub struct Settings {
     pub errors: Vec<Check>,
     /// The pending changes that really change something, normalised (trimmed, switches as true/false).
     pub changes: Vec<KeyChange>,
+    /// The autopilot's UART on this board (the 40-pin header's), as the station resolved it.
+    pub header_uart: crate::setup::HeaderUart,
+    /// What a write of this config also changes so its link keys name that UART at the protocol's
+    /// speed (`link_fix`), with the pending changes applied. Empty when the config is right already.
+    pub link_fix: Vec<KeyChange>,
+}
+
+/// MOHAJER's line speed; Poori is defined at 115200 (BASIR forces it).
+pub const MOHAJER_BAUD: &str = "921600";
+pub const POORI_BAUD: &str = "115200";
+
+/// The changes that make `kv` talk to the autopilot on the board's 40-pin header UART: `streamer.port`
+/// (and `hil_serial.port`, which overrides it when set) for MOHAJER, `poori.port` for Poori, both set
+/// to that UART whatever the protocol, and a speed key that the config sets to something else back to
+/// the protocol's speed. Nothing when the UART is not known (the station never guesses one).
+pub fn link_fix(r: &ProbeReport, kv: &BTreeMap<String, String>, bin: Option<&Binary>) -> Vec<KeyChange> {
+    let Some(port) = crate::setup::header_uart(r).port else { return vec![] };
+    let reads = |k: &str| binary_reads(bin, k);
+    let poori_on = reads("poori.enabled") != Some(false) && read_bool(kv, "poori.enabled", false);
+    let get = |k: &str| kv.get(k).map(|v| v.trim().to_string());
+    let mut out = Vec::new();
+    let mut want = |k: &str, v: &str| {
+        if get(k).as_deref() != Some(v) {
+            out.push(KeyChange { key: k.to_string(), value: v.to_string() });
+        }
+    };
+    want("streamer.port", &port);
+    if get("hil_serial.port").is_some_and(|v| !v.is_empty()) {
+        want("hil_serial.port", &port);
+    }
+    if poori_on || kv.contains_key("poori.port") {
+        want("poori.port", &port);
+    }
+    if poori_on {
+        if kv.contains_key("poori.baud_rate") {
+            want("poori.baud_rate", POORI_BAUD);
+        }
+    } else {
+        for k in ["streamer.baud_rate", "hil_serial.baud_rate"] {
+            if kv.contains_key(k) {
+                want(k, MOHAJER_BAUD);
+            }
+        }
+    }
+    out
 }
 
 // ─────────────────────────────── validation ───────────────────────────────
@@ -353,6 +404,10 @@ pub fn validate_value(key: &str, value: &str) -> Result<String, Check> {
                 return bad("value.not_device", json!({"value": v}));
             }
             Ok(v.to_string())
+        }
+        KindDef::HeaderPort => {
+            let safe = v.starts_with("/dev/") && !v.contains("..") && !v.chars().any(|c| c.is_control() || c.is_whitespace() || "#;\"'".contains(c));
+            if safe { Ok(v.to_string()) } else { bad("value.not_device", json!({"value": v})) }
         }
     }
 }
@@ -468,6 +523,7 @@ fn options(r: &ProbeReport, inv: Option<&Inventory>, what: PathWhat, key: &str) 
 
 struct Ctx<'a> {
     r: &'a ProbeReport,
+    header: crate::setup::HeaderUart,
     c: &'a ConfigSummary,
     inv: Option<&'a Inventory>,
     bin: Option<&'a Binary>,
@@ -528,6 +584,7 @@ fn kind_of(cx: &Ctx, def: &Def, key: &str) -> Kind {
         KindDef::Int { min, max, step, unit } => Kind::Int { min, max, step, unit },
         KindDef::Float { min, max, step, unit } => Kind::Float { min, max, step, unit },
         KindDef::Path(what) => Kind::Path { what, options: options(cx.r, cx.inv, what, key) },
+        KindDef::HeaderPort => Kind::HeaderPort { port: cx.header.port.clone(), controller: cx.header.controller.clone(), reason: cx.header.reason },
     }
 }
 
@@ -593,7 +650,7 @@ pub fn evaluate(r: &ProbeReport, c: &ConfigSummary, inv: Option<&Inventory>, cha
             Err(e) => errors.push(e),
         }
     }
-    let cx = Ctx { r, c, inv, bin, now, next };
+    let cx = Ctx { r, header: crate::setup::header_uart(r), c, inv, bin, now, next };
 
     let mut settings: Vec<Setting> = Vec::new();
     for def in SCHEMA {
@@ -635,7 +692,8 @@ pub fn evaluate(r: &ProbeReport, c: &ConfigSummary, inv: Option<&Inventory>, cha
         .filter(|g| !g.settings.is_empty())
         .collect();
     let active = crate::derive::active_build(r).and_then(|a| a.config_real).as_deref() == Some(c.path.as_str());
-    Settings { config: c.path.clone(), build: build.map(|b| b.name.clone()), binary_scanned: bin.is_some(), active, groups, checks, errors, changes: norm }
+    let fix = link_fix(r, &cx.next, bin);
+    Settings { config: c.path.clone(), build: build.map(|b| b.name.clone()), binary_scanned: bin.is_some(), active, groups, checks, errors, changes: norm, header_uart: cx.header.clone(), link_fix: fix }
 }
 
 fn num(cx: &Ctx, key: &str, default: f64) -> f64 {
@@ -687,18 +745,33 @@ fn cross_checks(cx: &Ctx, settings: &[Setting]) -> Vec<Check> {
     if poori && cx.get("poori.rx_crc16").unwrap_or("auto") == "auto" {
         out.push(check("crc_auto", Level::Info, &["poori.rx_crc16"], json!({})));
     }
-    // the port: the device has to be on the board
+    // the port: always the 40-pin header's UART; a config that names another one is put right on write
     let port_key = if poori { "poori.port".to_string() } else { cx.mohajer_port_key(&cx.next).to_string() };
     let port = cx.get(&port_key).map(|s| s.to_string()).unwrap_or_else(|| if poori { "/dev/ttyTHS1".into() } else { "/dev/ttyUSB0".into() });
-    if let Some(dv) = &cx.r.devices {
-        let known = dv.serial.iter().any(|s| s.path == port) || dv.serial_by_id.iter().any(|l| l.link == port);
-        if !known && (serial_hil || poori) {
-            let shown = if poori { "poori.port" } else { "streamer.port" };
-            let mut keys = vec![port_key.clone()];
-            if !keys.iter().any(|k| k == shown) {
-                keys.push(shown.to_string());
+    let link_used = serial_hil || camera || poori;
+    match &cx.header.port {
+        Some(uart) if &port != uart => out.push(check("port_not_header", if link_used { Level::Warn } else { Level::Info }, &[&port_key], json!({"port": port, "uart": uart}))),
+        Some(_) => {}
+        None => {
+            out.push(check("header_uart_unknown", Level::Warn, &[&port_key], json!({"port": port, "reason": cx.header.reason, "controller": cx.header.controller})));
+            if let Some(dv) = &cx.r.devices {
+                let known = dv.serial.iter().any(|s| s.path == port) || dv.serial_by_id.iter().any(|l| l.link == port);
+                if !known && link_used {
+                    out.push(check("port_missing", Level::Crit, &[&port_key], json!({"port": port})));
+                }
             }
-            out.push(Check { code: "port_missing", level: Level::Crit, keys, params: [("port".to_string(), json!(port))].into() });
+        }
+    }
+    // the speed: MOHAJER runs at 921600, Poori at 115200 (BASIR forces Poori's and says so in its log)
+    if poori {
+        if cx.get("poori.baud_rate").is_some_and(|b| b != POORI_BAUD) {
+            out.push(check("baud_not_protocol", Level::Info, &["poori.port"], json!({"key": "poori.baud_rate", "baud": cx.get("poori.baud_rate"), "want": POORI_BAUD})));
+        }
+    } else {
+        for k in ["streamer.baud_rate", "hil_serial.baud_rate"] {
+            if let Some(b) = cx.get(k).filter(|b| *b != MOHAJER_BAUD) {
+                out.push(check("baud_not_protocol", Level::Warn, &[&port_key], json!({"key": k, "baud": b, "want": MOHAJER_BAUD})));
+            }
         }
     }
 
@@ -918,11 +991,12 @@ mod tests {
         // Poori is not in this build: offered, but disabled
         assert_eq!(find(&s, "poori.enabled").disabled, Some("binary_lacks_key"));
         assert_eq!(find(&s, "poori.enabled").value, "false");
-        // MOHAJER's port is streamer.port, the board's two UARTs are offered
+        // MOHAJER's port is streamer.port: not a choice, the 40-pin header's UART (UARTA on Orin), and the
+        // config names it already
         let port = find(&s, "streamer.port");
         assert_eq!(port.value, "/dev/ttyTHS1");
-        let Kind::Path { options, .. } = &port.kind else { panic!() };
-        assert_eq!(options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(), vec!["/dev/ttyTHS1", "/dev/ttyTHS2"]);
+        assert_eq!(port.kind, Kind::HeaderPort { port: Some("/dev/ttyTHS1".into()), controller: Some("3100000.serial".into()), reason: "header_uart" });
+        assert!(s.link_fix.is_empty() && !codes(&s).contains(&"port_not_header"), "{:?} {:?}", s.link_fix, s.checks);
         // one switch per matcher, the LoMa engine right after its switch
         let m: Vec<&str> = s.groups.iter().find(|g| g.id == Group::Matchers).unwrap().settings.iter().map(|x| x.key.as_str()).collect();
         assert_eq!(m, vec!["matcher.1.enabled", "matcher.2.enabled", "matcher.3.enabled", "matcher.4.enabled", "matcher.4.loma_engine_path"]);
@@ -1041,9 +1115,32 @@ mod tests {
         assert!(!codes(&s).contains(&"camera_ignores_dataset") && !codes(&s).contains(&"dataset_none"));
         let s = evaluate(&r, &c, None, &[kc("hil_camera_serial.enabled", "false"), kc("data.file", "")]);
         assert!(codes(&s).contains(&"dataset_none"));
-        // a port that is not on the board
+        // another port than the header's UART: said, and put right by the write
         let s = evaluate(&r, &c, None, &[kc("streamer.port", "/dev/ttyUSB3")]);
-        assert!(codes(&s).contains(&"port_missing"));
+        assert!(codes(&s).contains(&"port_not_header"), "{:?}", s.checks);
+        assert_eq!(s.link_fix, vec![kc("streamer.port", "/dev/ttyTHS1")]);
+    }
+
+    #[test]
+    fn the_link_always_uses_the_header_uart() {
+        // a Poori build: switching to Poori points poori.port at the same UART, at Poori's speed
+        let (r, c) = board_with("[streamer]\nport = /dev/ttyTHS2\nbaud_rate = 115200\n[hil_serial]\nenabled = true\n[poori]\nenabled = false\nbaud_rate = 9600\n", true);
+        let s = evaluate(&r, &c, None, &[]);
+        assert!(codes(&s).contains(&"port_not_header") && codes(&s).contains(&"baud_not_protocol"), "{:?}", s.checks);
+        assert_eq!(s.link_fix, vec![kc("streamer.port", "/dev/ttyTHS1"), kc("streamer.baud_rate", MOHAJER_BAUD)]);
+        let s = evaluate(&r, &c, None, &[kc("poori.enabled", "true")]);
+        assert_eq!(find(&s, "poori.port").kind, Kind::HeaderPort { port: Some("/dev/ttyTHS1".into()), controller: Some("3100000.serial".into()), reason: "header_uart" });
+        assert_eq!(s.link_fix, vec![kc("streamer.port", "/dev/ttyTHS1"), kc("poori.port", "/dev/ttyTHS1"), kc("poori.baud_rate", POORI_BAUD)]);
+        // hil_serial.port overrides streamer.port in BASIR: it is set too
+        let (r, c) = board_with("[streamer]\nport = /dev/ttyTHS1\n[hil_serial]\nport = /dev/ttyUSB0\n", false);
+        let s = evaluate(&r, &c, None, &[]);
+        assert_eq!(s.link_fix, vec![kc("hil_serial.port", "/dev/ttyTHS1")]);
+        // a board whose 40-pin UART the station cannot tell: nothing is guessed or rewritten
+        let (mut r, c) = board_with("[streamer]\nport = /dev/ttyTHS2\n", false);
+        r.identity.as_mut().unwrap().model = Some("Some other board".into());
+        let s = evaluate(&r, &c, None, &[]);
+        assert!(s.link_fix.is_empty() && s.header_uart.port.is_none() && codes(&s).contains(&"header_uart_unknown"), "{:?}", s.checks);
+        assert_eq!(find(&s, "streamer.port").kind, Kind::HeaderPort { port: None, controller: None, reason: "unknown_model" });
     }
 
     #[test]

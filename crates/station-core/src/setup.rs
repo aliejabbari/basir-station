@@ -104,15 +104,18 @@ pub fn checklist(r: &ProbeReport, station_unix: f64) -> Setup {
     ));
 
     // 5. the UART to MOHAJER: there, open to the user (dialout), and no login prompt on it
-    let port = mohajer_port(r);
+    // (always the 40-pin header's UART, read from sysfs: a fixed hardware fact, never a choice)
+    let header = header_uart(r);
+    let port = header.port.clone();
     let dev = port.as_ref().and_then(|p| r.devices.as_ref().and_then(|d| d.serial.iter().find(|s| &s.path == p)));
     let dialout = id.map(|i| i.groups.iter().any(|g| g == "dialout")).unwrap_or(false);
     let getty = port.as_ref().and_then(|p| r.devices.as_ref().and_then(|d| d.gettys.iter().find(|g| &g.tty == p)));
     items.push(item(
         check(
             "uart_setup",
-            if r.devices.is_none() { State::Unknown } else if dev.is_none() { State::Fail } else if !dialout || getty.is_some() { State::Warn } else { State::Ok },
-            json!({"port": port, "exists": dev.is_some(), "dialout": dialout, "getty": getty.and_then(|g| g.unit.clone())}),
+            if r.devices.is_none() { State::Unknown } else if dev.is_none() { State::Warn } else if !dialout || getty.is_some() { State::Warn } else { State::Ok },
+            json!({"port": port, "exists": dev.is_some(), "dialout": dialout, "getty": getty.and_then(|g| g.unit.clone()),
+                   "known": header.port.is_some(), "reason": header.reason, "controller": header.controller}),
         ),
         if dev.is_some() { Some(Fix::Action { action: Action::PrepareUart }) } else { None },
     ));
@@ -210,48 +213,116 @@ mod tests {
     }
 }
 
-/// The serial line BASIR talks to MOHAJER on: the active config's `streamer.port`, else the 40-pin
-/// header's UART found by its controller (UARTA 3100000 on Orin and Xavier, UARTB 70006040 on the
-/// Nano; the name moved between JetPacks, ttyTHS0 or ttyTHS1), else ttyTHS1, else the first ttyTHS.
-pub fn mohajer_port(r: &ProbeReport) -> Option<String> {
-    let full = r;
-    if let Some(p) = crate::derive::active_build(full)
-        .and_then(|a| crate::warnings::active_config(full, Some(&a)).and_then(|c| c.kv.clone()))
-        .and_then(|kv| kv.get("streamer.port").cloned())
-        .filter(|p| p.starts_with("/dev/"))
-    {
-        return Some(p);
+// ─────────────────────────── the autopilot's UART ───────────────────────────
+
+/// One carrier family's 40-pin header UART: the module family it holds (matched in the board's model
+/// string), the carriers of that family, and the UART controller wired to the header's pins 8 and 10.
+/// These are hardware facts, not settings: BASIR always talks to the autopilot on this UART.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HeaderUartMap {
+    pub family: &'static str,
+    /// Any of these in the model string (`/proc/device-tree/model`) selects this family.
+    #[serde(skip)]
+    pub model_has: &'static [&'static str],
+    /// The carriers of this family whose 40-pin header is known (the fleet's carrier first).
+    pub carriers: &'static [&'static str],
+    /// The controller behind the header's UART, as sysfs names it (`/sys/class/tty/ttyTHSn/device`).
+    pub controller: &'static str,
+    pub pins: &'static str,
+}
+
+/// The 40-pin header UART of each carrier family. On Orin (Orin Nano, Orin NX and their carriers: the
+/// Seeed reComputer A603, the Orin Nano developer kit p3768, the reComputer J401) and on Xavier it is
+/// UARTA, `3100000.serial`; on the Jetson Nano developer kit it is UARTB, `70006040.serial`. JetPack
+/// renamed the tty between releases (ttyTHS0 on JetPack 5 Orin, ttyTHS1 on JetPack 6), so the tty is
+/// always read from sysfs, never guessed from a number.
+pub const HEADER_UARTS: &[HeaderUartMap] = &[
+    HeaderUartMap { family: "orin", model_has: &["Orin"], carriers: &["seeed_a603", "orin_nano_devkit", "recomputer_j401"], controller: "3100000.serial", pins: "8/10" },
+    HeaderUartMap { family: "xavier", model_has: &["Xavier"], carriers: &["xavier_nx_devkit", "agx_xavier_devkit"], controller: "3100000.serial", pins: "8/10" },
+    HeaderUartMap { family: "nano", model_has: &["Jetson Nano", "jetson-nano"], carriers: &["nano_devkit"], controller: "70006040.serial", pins: "8/10" },
+];
+
+/// The UART BASIR uses for the autopilot (MOHAJER or Poori) on this board: the 40-pin header's UART,
+/// found from the board's model and the controllers sysfs reports. `port` is `None` when the station
+/// cannot know it, and `reason` says why; the UI then says so instead of guessing.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HeaderUart {
+    pub port: Option<String>,
+    pub controller: Option<String>,
+    pub family: Option<String>,
+    pub carriers: Vec<String>,
+    pub pins: Option<String>,
+    /// `header_uart` (found), `unknown_model` (no family in the table), `controller_absent` (the
+    /// controller is not among the board's ttys, or the probe read no controllers), `no_devices`.
+    pub reason: &'static str,
+}
+
+pub fn header_uart(r: &ProbeReport) -> HeaderUart {
+    let model = r.identity.as_ref().and_then(|i| i.model.clone()).unwrap_or_default();
+    let mut out = HeaderUart { port: None, controller: None, family: None, carriers: vec![], pins: None, reason: "no_devices" };
+    let Some(map) = HEADER_UARTS.iter().find(|m| m.model_has.iter().any(|k| model.contains(k))) else {
+        out.reason = "unknown_model";
+        return out;
+    };
+    out.family = Some(map.family.to_string());
+    out.carriers = map.carriers.iter().map(|c| c.to_string()).collect();
+    out.controller = Some(map.controller.to_string());
+    out.pins = Some(map.pins.to_string());
+    let Some(dv) = r.devices.as_ref() else { return out };
+    match dv.serial.iter().find(|s| s.path.starts_with("/dev/ttyTHS") && s.controller.as_deref() == Some(map.controller)) {
+        Some(s) => {
+            out.port = Some(s.path.clone());
+            out.reason = "header_uart";
+        }
+        None => out.reason = "controller_absent",
     }
-    let serial = &r.devices.as_ref()?.serial;
-    let ths = || serial.iter().filter(|s| s.path.starts_with("/dev/ttyTHS"));
-    ths()
-        .find(|s| s.controller.as_deref().is_some_and(|c| c.starts_with("3100000.") || c.starts_with("70006040.")))
-        .or_else(|| ths().find(|s| s.path == "/dev/ttyTHS1"))
-        .or_else(|| ths().next())
-        .map(|s| s.path.clone())
+    out
+}
+
+/// The serial line BASIR talks to the autopilot on: the 40-pin header's UART (see `header_uart`).
+pub fn mohajer_port(r: &ProbeReport) -> Option<String> {
+    header_uart(r).port
 }
 
 #[cfg(test)]
 mod port_tests {
     use super::*;
-    use crate::model::{Devices, SerialDev};
+    use crate::model::{Devices, Identity, SerialDev};
 
-    fn board(lines: &[(&str, &str)]) -> ProbeReport {
+    fn board(model: &str, lines: &[(&str, &str)]) -> ProbeReport {
         let serial = lines.iter().map(|(p, c)| SerialDev { path: (*p).into(), controller: Some((*c).into()), ..Default::default() }).collect();
-        ProbeReport { devices: Some(Devices { serial, ..Default::default() }), ..Default::default() }
+        ProbeReport {
+            identity: Some(Identity { model: Some(model.into()), ..Default::default() }),
+            devices: Some(Devices { serial, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    const ORIN: &str = "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super";
+
+    #[test]
+    fn the_40_pin_uart_is_read_from_sysfs() {
+        // JetPack 5 Orin: pins 8/10 were ttyTHS0
+        assert_eq!(mohajer_port(&board(ORIN, &[("/dev/ttyTHS0", "3100000.serial"), ("/dev/ttyTHS1", "3140000.serial")])).as_deref(), Some("/dev/ttyTHS0"));
+        // JetPack 6 Orin (the A603 and the developer kit alike)
+        let h = header_uart(&board(ORIN, &[("/dev/ttyTHS1", "3100000.serial"), ("/dev/ttyTHS2", "3140000.serial"), ("/dev/ttyTCU0", "serial")]));
+        assert_eq!((h.port.as_deref(), h.reason, h.family.as_deref()), (Some("/dev/ttyTHS1"), "header_uart", Some("orin")));
+        assert!(h.carriers.iter().any(|c| c == "seeed_a603"));
+        // Jetson Nano: UARTB
+        assert_eq!(mohajer_port(&board("NVIDIA Jetson Nano Developer Kit", &[("/dev/ttyTHS1", "70006040.serial"), ("/dev/ttyTHS2", "70006200.serial")])).as_deref(), Some("/dev/ttyTHS1"));
     }
 
     #[test]
-    fn the_40_pin_uart_is_found_by_its_controller() {
-        // JetPack 5 Orin: pins 8/10 were ttyTHS0
-        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS0", "3100000.serial"), ("/dev/ttyTHS1", "3140000.serial")])).as_deref(), Some("/dev/ttyTHS0"));
-        // JetPack 6 Orin
-        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS1", "3100000.serial"), ("/dev/ttyTHS2", "3140000.serial"), ("/dev/ttyTCU0", "serial")])).as_deref(), Some("/dev/ttyTHS1"));
-        // Jetson Nano: UARTB
-        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS1", "70006040.serial"), ("/dev/ttyTHS2", "70006200.serial")])).as_deref(), Some("/dev/ttyTHS1"));
-        // unknown controller: ttyTHS1, else the first
-        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS3", "x.serial"), ("/dev/ttyTHS1", "y.serial")])).as_deref(), Some("/dev/ttyTHS1"));
-        assert_eq!(mohajer_port(&board(&[("/dev/ttyTHS3", "x.serial")])).as_deref(), Some("/dev/ttyTHS3"));
-        assert_eq!(mohajer_port(&board(&[])), None);
+    fn nothing_is_guessed() {
+        // a known family without its controller among the ttys: no port, never "ttyTHS1 probably"
+        let h = header_uart(&board(ORIN, &[("/dev/ttyTHS3", "x.serial"), ("/dev/ttyTHS1", "y.serial")]));
+        assert_eq!((h.port, h.reason), (None, "controller_absent"));
+        // an unknown module family
+        let h = header_uart(&board("Raspberry Pi 4", &[("/dev/ttyTHS1", "3100000.serial")]));
+        assert_eq!((h.port, h.reason), (None, "unknown_model"));
+        // no devices read yet
+        let mut r = board(ORIN, &[]);
+        r.devices = None;
+        assert_eq!(header_uart(&r).reason, "no_devices");
     }
 }

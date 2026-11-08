@@ -1384,6 +1384,53 @@ def list_runs(build_report, home):
     return out
 
 
+def dir_size(path, cap=2000000):
+    """What deleting a recording frees: the bytes, files and images under it (walked with scandir, symlinks
+    not followed), and how long ago anything in its top two levels was written (a folder BASIR or the
+    logger still writes into is a few seconds old). Capped at `cap` entries and by the probe's budget."""
+    out = {"path": path, "exists": isdir(path), "bytes": 0, "files": 0, "images": 0, "newest_age_s": None,
+           "complete": True}
+    if not out["exists"]:
+        return out
+    now = time.time()
+    newest = None
+    stack = [(P(path), 0)]
+    seen = 0
+    while stack:
+        d, depth = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            out["complete"] = False
+            continue
+        with it:
+            for e in it:
+                seen += 1
+                if seen >= cap or (seen % 4096 == 0 and not time_left()):
+                    out["complete"] = False
+                    stack = []
+                    break
+                try:
+                    s = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if depth <= 1 and (newest is None or s.st_mtime > newest):
+                    newest = s.st_mtime
+                if e.is_dir(follow_symlinks=False):
+                    stack.append((e.path, depth + 1))
+                    continue
+                out["files"] += 1
+                out["bytes"] += s.st_size
+                if e.name.lower().endswith(IMG_EXT):
+                    out["images"] += 1
+    s = st(path)
+    if s and (newest is None or s["mtime"] > newest):
+        newest = s["mtime"]
+    if newest is not None:
+        out["newest_age_s"] = round(max(now - newest, 0.0), 1)
+    return out
+
+
 def table(path, cols, limit=256 << 20):
     """Chosen columns of a TSV; NUL bytes left by a power loss are dropped."""
     raw = read_bytes(path, limit)
@@ -1941,6 +1988,7 @@ def main(argv=None):
     ap.add_argument("--log", action="append", default=[])
     ap.add_argument("--log-lines", type=int, default=200)
     ap.add_argument("--file", action="append", default=[])
+    ap.add_argument("--size", action="append", default=[])
     ap.add_argument("--budget-s", type=float, default=40.0)
     ap.add_argument("--root", default="")
     ap.add_argument("--selftest", action="store_true")
@@ -2013,6 +2061,8 @@ def main(argv=None):
                        for p in a.log]
     if a.file:
         rep["files"] = [read_file_entry(p) for p in a.file]
+    if a.size:
+        rep["sizes"] = [dir_size(p) for p in a.size]
     rep["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     rep["truncated"] = not time_left()
     out = json.dumps(clean(rep), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
