@@ -345,6 +345,11 @@ function Result({ out, s, f, onClose }: { out: SwitchOutcome; s: FieldStrings; f
       {ok ? <CheckCircle2 className="mt-0.5 size-4 shrink-0" /> : <CircleAlert className="mt-0.5 size-4 shrink-0" />}
       <div className="min-w-0 flex-1">
         <BidiText text={text} />
+        {!out.ok && out.error && out.error.message !== text && (
+          <div className="mt-0.5 text-[12px] text-muted">
+            <Mono text={out.error.message} />
+          </div>
+        )}
         {out.backup && (
           <div className="mt-0.5 text-[12px] text-muted">
             <BidiText text={fill(s.backup, { path: out.backup })} />
@@ -532,6 +537,7 @@ export default function FieldApp() {
   const leave = async () => {
     await field.disconnect();
     setView(null);
+    setRefused([]);
     setChosen(null);
     setOp({ kind: "idle" });
     setPhase({ kind: "searching" });

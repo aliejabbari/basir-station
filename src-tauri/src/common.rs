@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 /// WebKitGTK's DMA-BUF renderer. On some Linux PCs it kills the web content process (SIGSEGV) and the window
 /// freezes: seen on Ubuntu 22.04, Xorg, an Intel iGPU with an NVIDIA RTX card driving the external monitor, with
 /// the ground-control page open. With this set to 1 WebKit draws without it.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const WEBKIT_DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 
 /// The variable to set, given its value as the user left it: none when the user chose one (kept as it is).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn webkit_env(current: Option<&std::ffi::OsStr>) -> Option<(&'static str, &'static str)> {
     current.is_none().then_some((WEBKIT_DMABUF, "1"))
 }

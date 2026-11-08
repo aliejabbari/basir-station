@@ -24,6 +24,8 @@ pub(crate) struct FieldOps {
     started: u64,
     finished: u64,
     switching: bool,
+    /// One search at a time: a second one waits for the first, then finds its board connected.
+    search: Arc<Mutex<()>>,
 }
 
 /// What a search found.
@@ -96,6 +98,8 @@ impl Station {
     /// only one that let the station in. Connected already: that board, nothing searched.
     pub async fn field_search(self: &Arc<Self>, auto: bool) -> Result<FieldSearch> {
         let cfg = self.field_cfg().await?;
+        let one = self.field.lock().await.search.clone();
+        let _one = one.lock().await;
         let hosts = cfg.hosts.iter().map(|h| h.to_string()).collect();
         if let Some(v) = self.field_state().await {
             return Ok(FieldSearch { links: vec![], ifaces: vec![], searched: false, hosts, boards: vec![v.board.clone()], connected: Some(v) });
