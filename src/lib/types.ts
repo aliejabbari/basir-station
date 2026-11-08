@@ -696,6 +696,8 @@ export interface FrameView {
   index: number;
   t: number;
   age_s: number;
+  /** Older than the frames' pace explains: shown grey. */
+  stale: boolean;
   step_s?: number | null;
   pos: LL;
   agl_m?: number | null;
@@ -791,6 +793,8 @@ export interface FeedView {
   connected: boolean;
   bridge: boolean;
   error?: string | null;
+  /** What the board's feed cannot follow (BASIR under another user, no results file yet). */
+  warning?: string | null;
   data_age_s?: number | null;
   delay_s: number;
   log?: string[];

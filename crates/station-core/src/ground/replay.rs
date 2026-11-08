@@ -571,6 +571,7 @@ mod tests {
             }
             let _ = MatchStatus::Match;
         }
+        eprintln!("patch sizes: {exact} of {n} exact, {within} within one 32 px step");
         assert!(n > 500, "{n}");
         assert_eq!(within, n, "every patch within one 32 px step");
         assert!(exact as f64 >= 0.97 * n as f64, "{exact} of {n} exact (AGL is logged at 0.1 m)");

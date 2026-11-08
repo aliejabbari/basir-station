@@ -76,7 +76,7 @@ export default function App() {
         return;
       }
       await st().connect("demo-vns");
-      const steps: [string, number][] = [["status", 6000], ["recordings", 9000], ["map", 20000], ["camera", 6000], ["software", 6000], ["live", 8000]];
+      const steps: [string, number][] = [["status", 6000], ["recordings", 9000], ["map", 20000], ["camera", 6000], ["software", 6000], ["live", 20000]];
       for (const [p, ms] of steps) {
         if (stop) return;
         st().go(p as never);

@@ -168,7 +168,10 @@ impl Feed {
                     g.log_line(&l, now);
                 }
             }
-            FeedMsg::Err { msg } => g.log_line(&format!("[feed/WRN] {msg}"), now),
+            FeedMsg::Err { msg } => {
+                g.feed_warning(&msg, now);
+                g.log_line(&format!("[feed/WRN] {msg}"), now);
+            }
             FeedMsg::Other => {}
         }
     }

@@ -34,7 +34,8 @@ class FakeBoard(object):
     def process(self, pid, start, run_dir, files, cfg_arg="config/serial_hil.cfg"):
         d = "/proc/%d" % pid
         self.write(d + "/comm", "basir\n")
-        self.write(d + "/stat", "%d (basir) S 1 " % pid + " ".join(["0"] * 18) + " %d 0 0\n" % start)
+        # /proc/<pid>/stat: field 22 is the start time (fields 5..21 between it and the ppid)
+        self.write(d + "/stat", "%d (basir) S 1 " % pid + " ".join(["0"] * 17) + " %d 0 0\n" % start)
         self.write(d + "/cmdline", "/home/vns/Basir_HIL/build/basir\0%s\0--no-viz\0" % cfg_arg)
         os.makedirs(self.path(d + "/fd"), exist_ok=True)
         os.symlink("/home/vns/Basir_HIL", self.path(d + "/cwd"))
@@ -91,9 +92,11 @@ class Discovery(unittest.TestCase):
         self.b.write("/run/a/x.tsv", MAIN_H + "\n")
         self.b.process(10, 500, "/run/a", ["x.tsv"])
         self.b.process(11, 900, "/run/a", ["x.tsv"])
-        self.assertEqual(bf.find_basir(), 11)
-        self.b.write("/proc/11/stat", "11 (basir) Z 1 " + " ".join(["0"] * 18) + " 900 0 0\n")
-        self.assertEqual(bf.find_basir(), 10)
+        self.b.process(9, 700, "/run/a", ["x.tsv"])
+        self.assertEqual(bf.proc_start(11), 900)
+        self.assertEqual(bf.find_basir(), 11, "by start time, whatever order /proc lists them in")
+        self.b.write("/proc/11/stat", "11 (basir) Z 1 " + " ".join(["0"] * 17) + " 900 0 0\n")
+        self.assertEqual(bf.find_basir(), 9)
         self.assertFalse(bf.alive(11))
 
 

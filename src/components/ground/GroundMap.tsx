@@ -73,24 +73,25 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     follow,
     layers,
     dirty: true,
-    zooming: false,
     positioned: false,
     blend: 1,
     blendFrom: null as L.LatLng | null,
     blendT0: 0,
     lastDraw: 0,
+    drawMs: 0,
     trailVersion: -1,
     viewAge,
     key: sourceKey,
     raf: 0,
     lastT: 0,
-    drawnCenter: null as L.LatLng | null,
-    drawnZoom: 0,
     fitTo: null as null | ((b: [number, number, number, number]) => void),
   });
   st.current.follow = follow;
   st.current.layers = layers;
   st.current.viewAge = viewAge;
+  // the map and its listeners are made once: they reach the newest callback through a ref
+  const onFollowRef = useRef(onFollow);
+  onFollowRef.current = onFollow;
 
   const gesture = useCallback(() => {
     const s = st.current;
@@ -99,8 +100,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
       s.rot = 0;
       rotor.current.style.transform = "none";
     }
-    if (s.follow.on) onFollow(afterUserGesture(s.follow));
-  }, [onFollow]);
+    if (s.follow.on) onFollowRef.current(afterUserGesture(s.follow));
+  }, []);
 
   // the map, once
   useEffect(() => {
@@ -114,6 +115,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
       zoomDelta: 0.5,
       wheelPxPerZoomLevel: 90,
       fadeAnimation: false,
+      // a zoom is instant: the drawing and the tiles always show the same view (no animation to keep in step)
+      zoomAnimation: false,
     });
     m.setView(DEFAULT_CENTER, 12);
     map.current = m;
@@ -122,30 +125,6 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     };
     m.on("move zoom resize viewreset", mark);
     m.on("dragstart", gesture);
-    // a zoom animation: the canvas's last picture goes along with the tiles, then it is drawn again
-    m.on("zoomanim", (e: L.ZoomAnimEvent) => {
-      const c = canvas.current;
-      const s = st.current;
-      if (!c || !s.drawnCenter) return;
-      const scale = m.getZoomScale(e.zoom, s.drawnZoom);
-      const half = m.getSize().divideBy(2);
-      const a = m.project(s.drawnCenter, e.zoom);
-      const b = m.project(e.center, e.zoom);
-      const tx = a.x - b.x + half.x * (1 - scale);
-      const ty = a.y - b.y + half.y * (1 - scale);
-      c.style.transition = "transform 0.25s cubic-bezier(0, 0, 0.25, 1)";
-      c.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
-      s.zooming = true;
-    });
-    m.on("zoomend", () => {
-      const c = canvas.current;
-      if (c) {
-        c.style.transition = "none";
-        c.style.transform = "none";
-      }
-      st.current.zooming = false;
-      st.current.dirty = true;
-    });
     setReady(true);
     return () => {
       m.remove();
@@ -167,7 +146,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
       r.style.height = `${d}px`;
       r.style.left = `${(w - d) / 2}px`;
       r.style.top = `${(h - d) / 2}px`;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      // the rotor's canvas is large: at most ~2600 px a side, so a HiDPI screen does not cost 20 MP a frame
+      const dpr = Math.min(2, window.devicePixelRatio || 1, 2600 / d);
       c.width = Math.round(d * dpr);
       c.height = Math.round(d * dpr);
       c.style.width = `${d}px`;
@@ -268,6 +248,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
   useEffect(() => {
     const s = st.current;
     if (follow.on && map.current) {
+      // a drag's inertia may still be moving the map: it stops, the glide starts from here
+      map.current.stop();
       s.blend = 0;
       s.blendFrom = map.current.getCenter();
       s.blendT0 = performance.now() / 1000;
@@ -287,6 +269,9 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
       const r = rotor.current;
       if (!m || !c || !r) return;
       const now = performance.now() / 1000;
+      // pan, turn and draw in the same frame, so the drawing never lags the tiles; at 60 a second while a
+      // picture costs little, else 30
+      if (now - s.lastDraw < (s.drawMs < 6 ? 0.012 : 0.03)) return;
       const dt = s.lastT ? Math.min(0.1, now - s.lastT) : 0;
       s.lastT = now;
       // the pose of this instant
@@ -313,7 +298,7 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
       }
       // following: the aircraft in the middle (gliding there first)
       let moving = false;
-      if (pose && s.follow.on && !s.zooming) {
+      if (pose && s.follow.on) {
         let target = L.latLng(pose.pos[0], pose.pos[1]);
         if (s.blend < 1 && s.blendFrom) {
           s.blend = Math.min(1, (now - s.blendT0) / 0.35);
@@ -344,16 +329,13 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
         s.trailVersion = tr.version;
         s.dirty = true;
       }
-      if (s.zooming) return;
       if (!(s.dirty || easing || moving)) return;
-      // at most 40 pictures a second
-      if (now - s.lastDraw < 0.024 && !s.dirty) return;
       const ctx = c.getContext("2d");
       if (!ctx) return;
-      const fa = s.view?.frame ? s.view.frame.age_s + s.viewAge() : null;
-      draw(ctx, m, { view: s.view, pose, stale: fa != null && fa > STALE.frame, trails: tr, layers: s.layers }, c.width / Math.max(1, c.clientWidth || c.width));
-      s.drawnCenter = m.getCenter();
-      s.drawnZoom = m.getZoom();
+      const stale = !!s.view?.frame?.stale || (!s.view?.replay && s.viewAge() > STALE.view);
+      const t0 = performance.now();
+      draw(ctx, m, { view: s.view, pose, stale, trails: tr, layers: s.layers }, c.width / Math.max(1, c.clientWidth || c.width));
+      s.drawMs = 0.8 * s.drawMs + 0.2 * (performance.now() - t0);
       s.lastDraw = now;
       s.dirty = false;
     };
@@ -414,7 +396,7 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     <div ref={viewport} className="absolute inset-0 overflow-hidden bg-[#070b10]">
       <div ref={rotor} className="absolute" dir="ltr" style={{ transformOrigin: "50% 50%" }}>
         <div ref={host} className="absolute inset-0" style={{ background: "#070b10" }} />
-        <canvas ref={canvas} className="pointer-events-none absolute inset-0 z-[450]" style={{ transformOrigin: "0 0" }} aria-hidden />
+        <canvas ref={canvas} className="pointer-events-none absolute inset-0 z-[450]" aria-hidden />
       </div>
       <div className="absolute end-3 top-3 z-[600] flex flex-col gap-1.5" data-ground-tools>
         <button className={btn(follow.on)} onClick={() => onFollow({ ...follow, on: !follow.on })} title={follow.on ? labels.unfollow : labels.follow} aria-label={follow.on ? labels.unfollow : labels.follow} aria-pressed={follow.on} data-follow>

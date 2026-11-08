@@ -290,6 +290,7 @@ class Feed(object):
         self.tails = {}
         self.last_run_msg = None
         self.gone_sent = False
+        self.warned_pid = None
 
     def discover(self):
         pid = self.pid if alive(self.pid) else find_basir()
@@ -301,6 +302,12 @@ class Feed(object):
             return
         files, run_dir, cfg_path = run_files(pid)
         if not files:
+            if pid != self.warned_pid:
+                self.warned_pid = pid
+                if not os.access(P("/proc/%d/fd" % pid), os.R_OK):
+                    out({"t": "err", "msg": "BASIR (pid %d) runs as another user: its files cannot be followed" % pid})
+                else:
+                    out({"t": "err", "msg": "BASIR (pid %d) has no results file open yet" % pid})
             self.pid = pid
             return
         changed = pid != self.pid or run_dir != self.run_dir or files != self.files

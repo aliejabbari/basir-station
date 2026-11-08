@@ -1682,7 +1682,7 @@ export const en: Dict = {
       tracking: "Tracking",
       searching: "Searching",
       confirming: "Confirming",
-      lost: "Lost, waiting",
+      lost: "Match lost, waiting to search",
       no_fix: "No fix",
     } as Record<string, string>,
     protocol: { mohajer: "MOHAJER", poori: "Poori" } as Record<string, string>,

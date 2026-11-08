@@ -46,7 +46,7 @@ function Row({ label, value, unit, stale, title, hl }: { label: ReactNode; value
       <span className="min-w-0 truncate text-[12px] text-muted">{label}</span>
       <span className={clsx("flex shrink-0 items-baseline font-mono text-[13px] tabular-nums", stale ? "text-dim" : hl ? TONE_TEXT[hl] : "text-fg")} dir="ltr" data-value>
         <span className="inline-block min-w-[6.5ch] text-end">{value}</span>
-        <span className="ms-1 inline-block w-[3.4ch] text-start text-[11px] text-dim">{unit ?? ""}</span>
+        <span className="ms-1 inline-block w-[3.4ch] text-start text-[11px] text-dim">{value === "—" ? "" : unit ?? ""}</span>
       </span>
     </div>
   );
@@ -62,7 +62,7 @@ function Mini({ label, value, unit, stale, hl, title }: { label: string; value: 
       <span className="whitespace-nowrap text-[12px] text-muted">{label}</span>
       <span className={clsx("flex items-baseline font-mono text-[13px] tabular-nums", stale ? "text-dim" : hl ? TONE_TEXT[hl] : "text-fg")} dir="ltr" data-value>
         <span className="inline-block min-w-[4.5ch] text-end">{value}</span>
-        {unit !== undefined && <span className="ms-1 inline-block w-[2.4ch] text-start text-[11px] text-dim">{unit}</span>}
+        {unit !== undefined && <span className="ms-1 inline-block w-[2.4ch] text-start text-[11px] text-dim">{value === "—" ? "" : unit}</span>}
       </span>
     </div>
   );
@@ -85,7 +85,7 @@ export const Hud = memo(function Hud({ live, viewAge, i18n, replay }: { live: Li
   const tone = viewStale ? "neutral" : STATE_TONE[state];
   const f = g?.frame;
   const fAge = f ? f.age_s + (replay ? 0 : viewAge) : null;
-  const fStale = viewStale || fAge == null || fAge > STALE.frame;
+  const fStale = viewStale || fAge == null || !!f?.stale;
   const link = g?.link;
   const linkStale = viewStale || (link?.tx_age_s != null && link.tx_age_s > STALE.link);
   const s = g?.sent;
@@ -107,6 +107,7 @@ export const Hud = memo(function Hud({ live, viewAge, i18n, replay }: { live: Li
   const notes: string[] = [];
   if (run?.protocol === "poori" && run.tx_log === "none" && run.source !== "offline") notes.push(T.notes.no_tx_log);
   if (!replay && g?.feed && !g.feed.connected && g.feed.error) notes.push(fill(T.notes.feed_down, { e: g.feed.error }));
+  if (!replay && g?.feed?.warning) notes.push(g.feed.warning);
   if (!replay && g?.feed && g.feed.delay_s > 0.6) notes.push(fill(T.notes.delay, { s: `${g.feed.delay_s.toFixed(1)} s` }));
   if (g?.live_input) notes.push(T.notes.live_input);
   return (

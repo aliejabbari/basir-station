@@ -128,6 +128,8 @@ pub struct GroundState {
     tick_total: u64,
     tick_failed: u64,
     counters: VecDeque<(f64, LinkCounters)>,
+    /// MOHAJER's frame counter in the TX ticks that carry no fix: the newest packet BASIR received.
+    mohajer_fc: VecDeque<(f64, i64)>,
     rx: Option<(RxSample, f64)>,
     tx_log: TxLog,
     last_data: Option<f64>,
@@ -137,6 +139,8 @@ pub struct GroundState {
     alive: Option<bool>,
     feed_connected: bool,
     feed_error: Option<String>,
+    /// What the board's feed could not do (BASIR under another user, no results file yet).
+    feed_warn: Option<(f64, String)>,
     log: VecDeque<(f64, String)>,
     camera_fail_at: Option<f64>,
     unpaired_at: Option<f64>,
@@ -183,6 +187,7 @@ impl GroundState {
             tick_total: 0,
             tick_failed: 0,
             counters: VecDeque::new(),
+            mohajer_fc: VecDeque::new(),
             rx: None,
             tx_log: TxLog::None,
             last_data: None,
@@ -192,6 +197,7 @@ impl GroundState {
             alive: None,
             feed_connected: false,
             feed_error: None,
+            feed_warn: None,
             log: VecDeque::new(),
             camera_fail_at: None,
             unpaired_at: None,
@@ -256,6 +262,7 @@ impl GroundState {
         self.tick_total = 0;
         self.tick_failed = 0;
         self.counters.clear();
+        self.mohajer_fc.clear();
         self.rx = None;
         self.last_data = None;
         self.last_fix_at = None;
@@ -278,6 +285,11 @@ impl GroundState {
     pub fn set_feed(&mut self, connected: bool, error: Option<String>) {
         self.feed_connected = connected;
         self.feed_error = error;
+    }
+
+    /// The board's feed says what it cannot follow; shown while nothing else comes.
+    pub fn feed_warning(&mut self, msg: &str, now: f64) {
+        self.feed_warn = Some((now, msg.chars().take(200).collect()));
     }
 
     /// The board's clock at `station_now` (from the feed's heartbeat).
@@ -323,11 +335,24 @@ impl GroundState {
     /// A parsed row. `arrival`: when it reached the station (live) or its own time (replay);
     /// `history`: an old row read when the feed attached, shown at once, outside the playout.
     pub fn push(&mut self, rec: Record, arrival: f64, history: bool) {
+        // the feed came back (a dropped link, a restarted agent) and sends the run's last rows again:
+        // what was already seen of this run is not seen twice
+        if history && self.seen_before(&rec) {
+            return;
+        }
         self.last_data = Some(self.last_data.map(|d| d.max(arrival)).unwrap_or(arrival));
         match rec {
             Record::Frame(f) => self.push_frame(f, arrival, history),
             Record::Classical(c) => self.push_classical(c, arrival),
             Record::Sent(s) => self.push_sent(s, arrival),
+        }
+    }
+
+    fn seen_before(&self, rec: &Record) -> bool {
+        match rec {
+            Record::Frame(f) => self.shown.as_ref().map(|s| f.index <= s.rec.index && f.t <= s.rec.t).unwrap_or(false) || self.pending.iter().any(|p| p.0.index == f.index),
+            Record::Classical(c) => self.classical.contains_key(&c.index) || self.cls_shown.as_ref().map(|p| c.index <= p.index).unwrap_or(false),
+            Record::Sent(s) => self.ticks.back().map(|t| s.wall <= t.0).unwrap_or(false),
         }
     }
 
@@ -389,6 +414,21 @@ impl GroundState {
                 self.reconstruct_from_classical(&c);
             }
         }
+        // the fix on screen came from this frame before its classical row did: complete it
+        if let Some(ss) = self.sent_shown.as_mut().filter(|s| s.frame_index == Some(c.index) && s.view.confirmed) {
+            let v = &mut ss.view;
+            if v.source == FixSource::Unknown {
+                if let Some(p) = c.fix_pos().filter(|p| near(*p, (v.pos[0], v.pos[1]))) {
+                    let _ = p;
+                    v.source = if c.source == Some(ClsSource::Filter) { FixSource::ClassicalFilter } else { FixSource::ClassicalSingle };
+                }
+            }
+            match v.source {
+                FixSource::ClassicalSingle if v.margin.is_none() => v.margin = c.margin_over_gate(),
+                FixSource::ClassicalFilter if v.mass.is_none() => v.mass = c.filt_mass,
+                _ => {}
+            }
+        }
         // keep it for the MOHAJER source test and the Poori fix details
         self.classical.insert(c.index, c);
         while self.classical.len() > 4000 {
@@ -414,6 +454,15 @@ impl GroundState {
         }
         if let Some(rx) = &s.rx {
             self.rx = Some((rx.clone(), s.wall));
+        }
+        // the scheduler's ticks without a fix carry the newest MOHAJER counter: the link's pulse
+        if s.protocol == Protocol::Mohajer && s.fix.is_none() {
+            if let Some(fc) = s.fc {
+                self.mohajer_fc.push_back((s.wall, fc));
+                while self.mohajer_fc.front().map(|x| x.0 < s.wall - 12.0).unwrap_or(false) {
+                    self.mohajer_fc.pop_front();
+                }
+            }
         }
         if s.fix.is_some() {
             self.sent_pending.push_back((s, arrival));
@@ -444,6 +493,7 @@ impl GroundState {
             index: f.index,
             t: f.t,
             age_s: 0.0,
+            stale: false,
             step_s: step,
             pos: ll(f.pos),
             agl_m: f.agl,
@@ -758,6 +808,18 @@ impl GroundState {
                 v.invalid = b.status.as_ref().and_then(|s| s.get("link_invalid_frames")).and_then(|x| x.as_u64());
             }
         }
+        if v.rx_hz.is_none() && self.cfg.protocol == Protocol::Mohajer {
+            // MOHAJER packets per second from the counter its TX ticks echo (100 Hz when it sends)
+            if let Some(&(w1, _)) = self.mohajer_fc.back() {
+                let win: Vec<&(f64, i64)> = self.mohajer_fc.iter().filter(|x| x.0 >= w1 - 3.0).collect();
+                let (w0, f0) = (win[0].0, win[0].1);
+                let f1 = win.iter().map(|x| x.1).max().unwrap_or(f0);
+                if w1 - w0 > 0.5 && bnow - w1 < 2.0 {
+                    v.rx_hz = Some(((f1 - f0).max(0)) as f64 / (w1 - w0));
+                    v.rx_from = Some("tx_log");
+                }
+            }
+        }
         if v.rx_hz.is_none() && self.cfg.source != Source::Offline && self.cfg.source != Source::Unknown {
             // the frames' packet counters over their own time: MOHAJER's frame counter (100 Hz), or
             // under Poori BASIR's own count of the autopilot packets it received
@@ -827,6 +889,7 @@ impl GroundState {
         let frame = self.shown.as_ref().map(|s| {
             let mut v = s.view.clone();
             v.age_s = (now - s.available).max(0.0);
+            v.stale = v.age_s > stale_after;
             v
         });
         let frame_fresh = frame.as_ref().map(|f| f.age_s < stale_after).unwrap_or(false);
@@ -878,6 +941,7 @@ impl GroundState {
             bridge: bridge_on,
             error: self.feed_error.clone(),
             data_age_s: self.last_data.map(|d| (now - d).max(0.0)),
+            warning: self.feed_warn.as_ref().filter(|w| now - w.0 < 15.0 && self.last_data.map(|d| d < w.0).unwrap_or(true)).map(|w| w.1.clone()),
             delay_s: if self.mode == Mode::Live { self.playout.delay } else { 0.0 },
             log: self.log.iter().rev().take(3).map(|x| x.1.clone()).collect(),
         };
@@ -1096,6 +1160,73 @@ mod tests {
         assert_eq!(g.view(1011.0, None).state, BasirState::Stopped);
         g.set_feed(false, Some("ssh".into()));
         assert_eq!(g.view(1012.0, None).state, BasirState::NoFeed);
+    }
+
+    #[test]
+    fn mohajers_pulse_comes_from_the_tx_ticks() {
+        let mut g = GroundState::new(Mode::Live);
+        let cfg = RunConfig::parse("[hil_camera_serial]\nenabled = true\n[hil_serial]\ntx_rate_hz = 10\n[matcher.1]\nname = loma\ntype = loma_trt\n");
+        g.set_run("/r/m", "/r/m", cfg, TxLog::Mohajer, Some(true));
+        g.set_feed(true, None);
+        g.heartbeat(3000.0, 1000.0);
+        let tick = |fc: i64, wall: f64| SentRec {
+            wall,
+            protocol: Protocol::Mohajer,
+            ok: true,
+            fix: None,
+            raw: None,
+            quality: None,
+            sigma_m: None,
+            accuracy_m: None,
+            source: FixSource::Unknown,
+            matcher: None,
+            frame_index: None,
+            fc: Some(fc),
+            inliers: None,
+            input: None,
+            heading_deg: None,
+            rx: None,
+            counters: None,
+        };
+        for i in 0..40 {
+            g.push(Record::Sent(tick(500 + i * 10, 3000.0 + i as f64 * 0.1)), 1000.0 + i as f64 * 0.1, false);
+        }
+        let v = g.view(1004.0, None);
+        let hz = v.link.rx_hz.unwrap();
+        assert!((hz - 100.0).abs() < 1.0, "{hz}");
+        assert_eq!(v.link.rx_from, Some("tx_log"));
+        assert!((v.link.tx_hz.unwrap() - 10.0).abs() < 0.5);
+        // MOHAJER goes quiet: the ticks go on, their counter stands still
+        for i in 40..80 {
+            g.push(Record::Sent(tick(890, 3000.0 + i as f64 * 0.1)), 1000.0 + i as f64 * 0.1, false);
+        }
+        let v = g.view(1008.0, None);
+        assert_eq!(v.link.rx_hz, Some(0.0));
+        assert_eq!(v.state, BasirState::WaitingAutopilot, "no frames and a silent link");
+    }
+
+    #[test]
+    fn the_same_history_twice_is_seen_once() {
+        let mut g = GroundState::new(Mode::Live);
+        g.set_run("/r/run_h", "/r/run_h", poori_cfg(), TxLog::Poori, Some(true));
+        g.set_feed(true, None);
+        let send = |g: &mut GroundState| {
+            for i in 0..20 {
+                g.push(Record::Frame(frame(i, 10.0 + i as f64 * 0.2, 33.9 + i as f64 * 1e-4)), 1000.0, true);
+                g.push(Record::Sent(poori_fix(i, 2000.0 + i as f64 * 0.2, 33.9 + i as f64 * 1e-4)), 1000.0, true);
+            }
+        };
+        send(&mut g);
+        let v = g.view(1000.1, None);
+        let n = v.trail.len();
+        assert!(n >= 40, "{n}");
+        assert_eq!(v.frame.as_ref().unwrap().index, 19);
+        // the link dropped, the feed attached again and sent the same rows
+        send(&mut g);
+        let v = g.view(1000.2, None);
+        assert!(v.trail.is_empty(), "nothing new: {:?}", v.trail.len());
+        assert_eq!(v.frame.as_ref().unwrap().index, 19);
+        assert!(!v.trail.iter().any(|p| p.0 == K_BREAK), "and no break in the line");
     }
 
     #[test]

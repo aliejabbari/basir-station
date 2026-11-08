@@ -102,6 +102,8 @@ pub struct FrameView {
     pub t: f64,
     /// Seconds since the frame became available (live), or behind the replay clock.
     pub age_s: f64,
+    /// Older than the frames' pace explains: the values are shown grey.
+    pub stale: bool,
     /// Time from the previous frame on screen, for an animation that keeps pace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_s: Option<f64>,
@@ -293,6 +295,9 @@ pub struct FeedView {
     pub bridge: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the board's feed cannot follow, while it is the newest news.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Seconds since anything arrived from the run folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_age_s: Option<f64>,
