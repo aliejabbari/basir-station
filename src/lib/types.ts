@@ -807,16 +807,71 @@ export interface MapCopy {
   min_zoom: number | null;
   max_zoom: number | null;
   default_zoom?: number | null;
+  /** `[classical] enabled` and `mosaic_source` of the active config (boards only). */
+  classical_enabled?: boolean | null;
+  mosaic_source?: string | null;
+  /** The active config's path (boards only). */
+  config_path?: string | null;
+  /** The folder the operator picked, when the tiles were found inside it. */
+  picked?: string | null;
+  /** Nothing changed since the last scan of this folder. */
+  cached?: boolean;
   inventory: Inventory;
   config_faults: MapFault[];
   scan_ms: number;
   error: string | null;
 }
 
+export type LatLon = [number, number];
+
 export type Region =
   | { kind: "all" }
   | { kind: "box"; bbox: [number, number, number, number] }
-  | { kind: "route"; points: [number, number][]; ring: number };
+  | { kind: "route"; points: LatLon[]; ring: number }
+  /** Rings of [lat, lon]: the outline, then holes (even-odd), grown by `buffer_km`. */
+  | { kind: "polygon"; rings: LatLon[][]; buffer_km: number }
+  /** Everything within `km` of a path. */
+  | { kind: "corridor"; points: LatLon[]; km: number }
+  /** The union of its parts. */
+  | { kind: "multi"; parts: Region[] };
+
+/** One shape of an area selection (`areas::AreaShape`). */
+export type AreaShape =
+  | { kind: "polygon"; id: string; name: string; rings: LatLon[][]; buffer_km: number }
+  | { kind: "corridor"; id: string; name: string; points: LatLon[]; km: number }
+  | { kind: "rect"; id: string; name: string; bbox: [number, number, number, number] };
+
+/** A named selection kept on this computer. */
+export interface SavedArea {
+  id: string;
+  name: string;
+  shapes: AreaShape[];
+  created_unix: number;
+  updated_unix: number;
+}
+
+/** What an area file gave. */
+export interface ImportedArea {
+  format: string;
+  name: string;
+  shapes: AreaShape[];
+  skipped: number;
+  notes: string[];
+}
+
+/** Tiles of a region at one zoom that no copy holds. */
+export interface Holes {
+  z: number;
+  n: number;
+  cols: Record<string, Runs>;
+}
+
+/** A folder on this computer being scanned. */
+export interface MapScan {
+  path: string;
+  done: number;
+  total: number;
+}
 
 export interface ZoomCompare {
   z: number;

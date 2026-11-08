@@ -23,9 +23,16 @@ import type {
   CameraReady,
   Coverage,
   Found,
+  AreaShape,
+  DemSource,
+  Holes,
+  ImportedArea,
   MapCopy,
   MapCopyProgress,
+  MapFault,
+  MapScan,
   MapSide,
+  SavedArea,
   Verification,
   Waypoints,
   Region,
@@ -100,13 +107,33 @@ export interface Backend {
   pickFolder(title: string, start?: string): Promise<string | null>;
   openPath(path: string): Promise<void>;
   onDownload(cb: (p: DownloadProgress) => void): Promise<Unlisten>;
-  mapCopy(side: MapSide, fresh: boolean): Promise<MapCopy>;
+  /** `deep`: stat every tile of a folder again instead of trusting unchanged columns. */
+  mapCopy(side: MapSide, fresh: boolean, deep?: boolean): Promise<MapCopy>;
   mapCompare(source: MapSide, target: MapSide | null, region: Region): Promise<ZoomCompare[]>;
   mapRoute(boardKey: string, recording: string): Promise<Coverage>;
-  startMapCopy(from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean): Promise<string>;
+  /** `metaOnly`: metadata.json names exactly the copied levels afterwards. */
+  startMapCopy(from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean, metaOnly: boolean): Promise<string>;
   cancelMapCopy(id: string): Promise<void>;
-  fixMapMeta(side: MapSide): Promise<string>;
-  mapVerify(source: MapSide, target: MapSide, region: Region, zooms: number[]): Promise<Verification>;
+  fixMapMeta(side: MapSide, only?: number[] | null): Promise<string>;
+  mapVerify(source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean): Promise<Verification>;
+  /** What copying these levels will mean for BASIR on the target (`maps::zoom_plan_faults`). */
+  mapZoomPlan(source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean): Promise<MapFault[]>;
+  /** Tiles of the region at zoom z that neither side has. */
+  mapHoles(source: MapSide | null, target: MapSide, region: Region, z: number): Promise<Holes>;
+  /** Write those holes to a file (kml | csv | txt); returns how many tiles it names. */
+  exportHoles(path: string, source: MapSide | null, target: MapSide, region: Region, z: number, format: string): Promise<number>;
+  areasList(): Promise<SavedArea[]>;
+  areaSave(area: SavedArea): Promise<SavedArea>;
+  areaDelete(id: string): Promise<void>;
+  /** KML, GeoJSON, QGC .plan or a route file; paths become corridors of `corridorKm`. */
+  areaImport(path: string, corridorKm: number): Promise<ImportedArea>;
+  areaExport(path: string, name: string, shapes: AreaShape[], format: "geojson" | "kml"): Promise<void>;
+  pickAreaFile(title: string): Promise<string | null>;
+  /** A path to save to, or null. */
+  pickSavePath(title: string, defaultName: string, extensions: string[]): Promise<string | null>;
+  /** A DEM file on this computer: its size and extent. */
+  readDemFile(path: string): Promise<DemSource>;
+  onMapScan(cb: (p: MapScan) => void): Promise<Unlisten>;
   /** A route file on this computer: QGC .plan, Mission Planner .waypoints, KML, GPX, CSV. */
   readRouteFile(path: string): Promise<Waypoints>;
   pickRouteFile(title: string): Promise<string | null>;
@@ -228,13 +255,43 @@ class TauriBackend implements Backend {
   };
   openPath = (path: string) => this.call<void>("open_path", { path });
   onDownload = (cb: (p: DownloadProgress) => void) => this.on<DownloadProgress>("download-progress", cb);
-  mapCopy = (side: MapSide, fresh: boolean) => this.call<MapCopy>("map_copy", { side, fresh });
+  mapCopy = (side: MapSide, fresh: boolean, deep?: boolean) => this.call<MapCopy>("map_copy", { side, fresh, deep: deep ?? false });
   mapCompare = (source: MapSide, target: MapSide | null, region: Region) => this.call<ZoomCompare[]>("map_compare", { source, target, region });
   mapRoute = (boardKey: string, recording: string) => this.call<Coverage>("map_route", { boardKey, recording });
-  startMapCopy = (from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean) => this.call<string>("start_map_copy", { from, to, region, zooms, dem });
+  startMapCopy = (from: MapSide, to: MapSide, region: Region, zooms: number[], dem: boolean, metaOnly: boolean) =>
+    this.call<string>("start_map_copy", { from, to, region, zooms, dem, metaOnly });
   cancelMapCopy = (id: string) => this.call<void>("cancel_map_copy", { id });
-  fixMapMeta = (side: MapSide) => this.call<string>("fix_map_meta", { side });
-  mapVerify = (source: MapSide, target: MapSide, region: Region, zooms: number[]) => this.call<Verification>("map_verify", { source, target, region, zooms });
+  fixMapMeta = (side: MapSide, only?: number[] | null) => this.call<string>("fix_map_meta", { side, only: only ?? null });
+  mapVerify = (source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean) => this.call<Verification>("map_verify", { source, target, region, zooms, metaOnly });
+  mapZoomPlan = (source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean) => this.call<MapFault[]>("map_zoom_plan", { source, target, region, zooms, metaOnly });
+  mapHoles = (source: MapSide | null, target: MapSide, region: Region, z: number) => this.call<Holes>("map_holes", { source, target, region, z });
+  exportHoles = (path: string, source: MapSide | null, target: MapSide, region: Region, z: number, format: string) =>
+    this.call<number>("export_holes", { path, source, target, region, z, format });
+  areasList = () => this.call<SavedArea[]>("areas_list");
+  areaSave = (area: SavedArea) => this.call<SavedArea>("area_save", { area });
+  areaDelete = (id: string) => this.call<void>("area_delete", { id });
+  areaImport = (path: string, corridorKm: number) => this.call<ImportedArea>("area_import", { path, corridorKm });
+  areaExport = (path: string, name: string, shapes: AreaShape[], format: "geojson" | "kml") => this.call<void>("area_export", { path, name, shapes, format });
+  pickAreaFile = async (title: string): Promise<string | null> => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({
+      multiple: false,
+      directory: false,
+      title,
+      filters: [
+        { name: "Area", extensions: ["kml", "geojson", "json", "plan", "waypoints", "mission", "gpx", "csv", "txt"] },
+        { name: "*", extensions: ["*"] },
+      ],
+    });
+    return typeof r === "string" ? r : null;
+  };
+  pickSavePath = async (title: string, defaultName: string, extensions: string[]): Promise<string | null> => {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const r = await save({ title, defaultPath: defaultName, filters: [{ name: extensions.join(", "), extensions }] });
+    return typeof r === "string" ? r : null;
+  };
+  readDemFile = (path: string) => this.call<DemSource>("read_dem_file", { path });
+  onMapScan = (cb: (p: MapScan) => void) => this.on<MapScan>("map-scan", cb);
   readRouteFile = (path: string) => this.call<Waypoints>("read_route_file", { path });
   pickRouteFile = async (title: string): Promise<string | null> => {
     const { open } = await import("@tauri-apps/plugin-dialog");

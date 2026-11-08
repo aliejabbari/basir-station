@@ -9,3 +9,4 @@
 /src-tauri/resources/camera/*.whl
 tsconfig.tsbuildinfo
 __pycache__/
+/dist-test

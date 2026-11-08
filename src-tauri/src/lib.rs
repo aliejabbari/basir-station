@@ -59,6 +59,9 @@ impl Events for UiEvents {
     fn map_copy(&self, progress: &station_core::maptransfer::Progress) {
         let _ = self.0.emit("map-copy", progress.clone());
     }
+    fn map_scan(&self, progress: &station_core::station::MapScan) {
+        let _ = self.0.emit("map-scan", progress.clone());
+    }
     fn root_job(&self, progress: &station_core::rootjob::JobProgress) {
         let _ = self.0.emit("root-job", progress.clone());
     }
@@ -268,8 +271,8 @@ async fn start_download(
 // ───── maps ─────
 
 #[tauri::command]
-async fn map_copy(s: State<'_, AppState>, side: MapSide, fresh: bool) -> Res<MapCopy> {
-    s.station.map_copy(side, fresh).await.map_err(Into::into)
+async fn map_copy(s: State<'_, AppState>, side: MapSide, fresh: bool, deep: Option<bool>) -> Res<MapCopy> {
+    s.station.map_copy_opts(side, fresh, deep.unwrap_or(false)).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -283,8 +286,8 @@ async fn map_route(s: State<'_, AppState>, board_key: String, recording: String)
 }
 
 #[tauri::command]
-async fn start_map_copy(s: State<'_, AppState>, from: MapSide, to: MapSide, region: Region, zooms: Vec<u32>, dem: bool) -> Res<String> {
-    s.station.start_map_copy(from, to, region, zooms, dem).await.map_err(Into::into)
+async fn start_map_copy(s: State<'_, AppState>, from: MapSide, to: MapSide, region: Region, zooms: Vec<u32>, dem: bool, meta_only: Option<bool>) -> Res<String> {
+    s.station.start_map_copy(from, to, region, zooms, dem, meta_only.unwrap_or(false)).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -294,13 +297,59 @@ async fn cancel_map_copy(s: State<'_, AppState>, id: String) -> Res<()> {
 }
 
 #[tauri::command]
-async fn fix_map_meta(s: State<'_, AppState>, side: MapSide) -> Res<String> {
-    s.station.fix_map_meta(side).await.map_err(Into::into)
+async fn fix_map_meta(s: State<'_, AppState>, side: MapSide, only: Option<Vec<u32>>) -> Res<String> {
+    s.station.fix_map_meta(side, only).await.map_err(Into::into)
 }
 
 #[tauri::command]
-async fn map_verify(s: State<'_, AppState>, source: MapSide, target: MapSide, region: Region, zooms: Vec<u32>) -> Res<station_core::maps::Verification> {
-    s.station.map_verify(source, target, region, zooms).await.map_err(Into::into)
+async fn map_verify(s: State<'_, AppState>, source: MapSide, target: MapSide, region: Region, zooms: Vec<u32>, meta_only: Option<bool>) -> Res<station_core::maps::Verification> {
+    s.station.map_verify(source, target, region, zooms, meta_only.unwrap_or(false)).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn map_zoom_plan(s: State<'_, AppState>, source: MapSide, target: MapSide, region: Region, zooms: Vec<u32>, meta_only: bool) -> Res<Vec<station_core::maps::MapFault>> {
+    s.station.map_zoom_plan(source, target, region, zooms, meta_only).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn map_holes(s: State<'_, AppState>, source: Option<MapSide>, target: MapSide, region: Region, z: u32) -> Res<station_core::station::Holes> {
+    s.station.map_holes(source, target, region, z).await.map_err(Into::into)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn export_holes(s: State<'_, AppState>, path: String, source: Option<MapSide>, target: MapSide, region: Region, z: u32, format: String) -> Res<u64> {
+    s.station.export_holes(path, source, target, region, z, format).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn areas_list(s: State<'_, AppState>) -> Res<Vec<station_core::areas::SavedArea>> {
+    Ok(s.station.areas_list().await)
+}
+
+#[tauri::command]
+async fn area_save(s: State<'_, AppState>, area: station_core::areas::SavedArea) -> Res<station_core::areas::SavedArea> {
+    s.station.area_save(area).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn area_delete(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.station.area_delete(&id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn area_import(s: State<'_, AppState>, path: String, corridor_km: f64) -> Res<station_core::areas::Imported> {
+    s.station.area_import(path, corridor_km).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn area_export(s: State<'_, AppState>, path: String, name: String, shapes: Vec<station_core::areas::AreaShape>, format: String) -> Res<()> {
+    s.station.area_export(path, name, shapes, format).await.map_err(Into::into)
+}
+
+#[tauri::command]
+async fn read_dem_file(s: State<'_, AppState>, path: String) -> Res<station_core::maps::DemSource> {
+    s.station.read_dem_file(path).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -806,6 +855,15 @@ pub fn run() {
             start_map_copy,
             cancel_map_copy,
             map_verify,
+            map_zoom_plan,
+            map_holes,
+            export_holes,
+            areas_list,
+            area_save,
+            area_delete,
+            area_import,
+            area_export,
+            read_dem_file,
             read_route_file,
             fix_map_meta,
             setup_checklist,

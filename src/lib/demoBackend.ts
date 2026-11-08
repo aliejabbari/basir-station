@@ -4,7 +4,7 @@
 
 import { type Backend, type BoardEvent, canonical } from "./api";
 import { lineDiff, sectionsOf, setValue } from "./demoCfgEdit";
-import { compare, rlSub, tile2lat, tile2lon } from "./maps";
+import { colsOf, compare, holesOf, rlAnd, rlSub, tile2lat, tile2lon, zoomsOf } from "./maps";
 import { DEMO_NEW_BOARD, DemoWizard } from "./demoWizard";
 import type {
   Action,
@@ -23,10 +23,17 @@ import type {
   SoftwarePlan,
   CopyPreset,
   Coverage,
+  DemSource,
+  Holes,
+  ImportedArea,
   MapCopy,
   MapCopyProgress,
+  MapFault,
+  MapScan,
   MapSide,
   Region,
+  Runs,
+  SavedArea,
   Verification,
   Waypoints,
   TileIndex,
@@ -414,47 +421,132 @@ export class BrowserBackend implements Backend {
     return () => this.dlCbs.delete(cb);
   };
 
-  // ── maps: the real Isfahan index of a PC folder; the board carries it minus a strip in the south-east
+  // ── maps: the real Isfahan index of a PC folder (an external disk, here with z17 too); the board
+  // carries its z18 minus a strip in the south-east and a DEM of the north only. A copy really fills
+  // the demo board, so the page's re-check shows the result.
   private maps: Promise<{ pc: { root: string; zoom: ZoomIndex; meta: Record<string, unknown>; dem: { name: string; bbox: [number, number, number, number]; size: number }[] } }> = import("../demo/maps.json").then(
     (m) => m.default as never,
   );
+  /** Tiles a demo copy put on the board, per zoom. */
+  private boardExtra: Record<string, Record<string, Runs>> = {};
+  private boardMeta: { minzoom: number; maxzoom: number } | null = null;
+  private areas: SavedArea[] = [];
+  private mapScanCbs = new Set<(p: MapScan) => void>();
+  private z17: ZoomIndex | null = null;
+
+  private static union(a: Runs, b: Runs): Runs {
+    const rs = [...a, ...b].map((r) => [r[0], r[1]] as [number, number]).sort((p, q) => p[0] - q[0]);
+    const out: Runs = [];
+    for (const r of rs) {
+      const l = out[out.length - 1];
+      if (l && r[0] <= l[1] + 1) l[1] = Math.max(l[1], r[1]);
+      else out.push(r);
+    }
+    return out;
+  }
+
+  private static withCols(zi: ZoomIndex, cols: Record<string, Runs>): ZoomIndex {
+    const xs = Object.keys(cols).map(Number).filter((x) => cols[String(x)].length).sort((p, q) => p - q);
+    let n = 0;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (const x of xs) {
+      const rs = cols[String(x)];
+      n += rs.reduce((acc, r) => acc + r[1] - r[0] + 1, 0);
+      y0 = Math.min(y0, rs[0][0]);
+      y1 = Math.max(y1, rs[rs.length - 1][1]);
+    }
+    const per = zi.n ? zi.bytes / zi.n : 16000;
+    return { ...zi, cols, colb: {}, n, bytes: Math.round(per * n), x0: xs[0] ?? 0, x1: xs[xs.length - 1] ?? 0, y0: Number.isFinite(y0) ? y0 : 0, y1: Number.isFinite(y1) ? y1 : 0 };
+  }
+
+  /** z17 of the disk, made from its z18 (every z17 tile over z18 tiles). */
+  private async diskZ17(): Promise<ZoomIndex> {
+    if (this.z17) return this.z17;
+    const z18 = (await this.maps).pc.zoom;
+    const cols: Record<string, Runs> = {};
+    for (const [x, rs] of Object.entries(z18.cols)) {
+      const k = String(Number(x) >> 1);
+      cols[k] = BrowserBackend.union(cols[k] ?? [], rs.map((r) => [r[0] >> 1, r[1] >> 1] as [number, number]));
+    }
+    this.z17 = BrowserBackend.withCols({ ...z18, bytes: z18.bytes, n: z18.n }, cols);
+    return this.z17;
+  }
+
   private async demoCopy(side: MapSide): Promise<MapCopy> {
     const d = (await this.maps).pc;
-    let zi = d.zoom;
-    if (side.kind === "board") {
+    const local = side.kind === "local";
+    const zooms: Record<string, ZoomIndex> = {};
+    if (local) {
+      zooms["17"] = await this.diskZ17();
+      zooms["18"] = d.zoom;
+    } else {
       // a hole the size of an unfinished download
+      const zi = d.zoom;
       const cut = Math.round(zi.x0 + (zi.x1 - zi.x0) * 0.62);
-      const cols: Record<string, [number, number][]> = {};
-      let n = 0;
+      const cols: Record<string, Runs> = {};
       for (const [x, rs] of Object.entries(zi.cols)) {
         const runs = Number(x) > cut ? rlSub(rs, [[zi.y0 + Math.round((zi.y1 - zi.y0) * 0.55), zi.y1]]) : rs;
-        if (runs.length) {
-          cols[x] = runs;
-          n += runs.reduce((a, r) => a + r[1] - r[0] + 1, 0);
-        }
+        if (runs.length) cols[x] = runs;
       }
-      zi = { ...zi, cols, n, bytes: Math.round((zi.bytes / zi.n) * n) };
+      zooms["18"] = BrowserBackend.withCols(zi, cols);
+      for (const [z, extra] of Object.entries(this.boardExtra)) {
+        const base = zooms[z]?.cols ?? {};
+        const merged: Record<string, Runs> = { ...base };
+        for (const [x, rs] of Object.entries(extra)) merged[x] = BrowserBackend.union(merged[x] ?? [], rs);
+        zooms[z] = BrowserBackend.withCols(zooms[z] ?? { ...d.zoom }, merged);
+      }
     }
-    const index: TileIndex = { root: side.kind === "board" ? "/home/vns/Desktop/moj/data/map/Sattlite/merged_all" : d.root, ok: true, error: "", zooms: { "18": zi }, n: zi.n, bytes: zi.bytes, meta: side.kind === "board" ? { ...d.meta, minzoom: 16, maxzoom: 19 } : d.meta, meta_error: "", free: { total: 470e9, free: side.kind === "board" ? 38e9 : 812e9 } };
-    const faults = side.kind === "board" ? [{ code: "ghost", z: "16,17,19" }] : [];
+    const n = Object.values(zooms).reduce((acc, zi) => acc + zi.n, 0);
+    const bytes = Object.values(zooms).reduce((acc, zi) => acc + zi.bytes, 0);
+    const meta = local ? { ...d.meta, minzoom: 17, maxzoom: 18 } : { ...d.meta, ...(this.boardMeta ?? { minzoom: 16, maxzoom: 19 }) };
+    const index: TileIndex = { root: local ? d.root : "/home/vns/Desktop/moj/data/map/Sattlite/merged_all", ok: true, error: "", zooms, n, bytes, meta, meta_error: "", meta_raw: JSON.stringify(meta), free: { total: 470e9, free: local ? 812e9 : 38e9 } };
+    const levels = Object.keys(zooms).map(Number);
+    const ghost = [...Array(meta.maxzoom - meta.minzoom + 1).keys()].map((i) => i + meta.minzoom).filter((q) => !levels.includes(q));
+    const faults = ghost.length ? [{ code: "ghost", z: ghost.join(",") }] : [];
+    const [w, s2, e, n2] = d.dem[0].bbox;
+    const midLat = tile2lat(d.zoom.y0 + (d.zoom.y1 - d.zoom.y0) * 0.45, 18);
+    const dem = local
+      ? d.dem.map((x) => ({ path: `/media/jabbari/Zagros_Basir/map/DEM/${x.name}`, name: x.name, ok: true, error: "", size: x.size, width: 10800, height: 21600, epsg: 4326, bbox: x.bbox }))
+      : [{ path: "/home/vns/Desktop/moj/data/map/DEM/esfahan_north.tif", name: "esfahan_north.tif", ok: true, error: "", size: 61_234_567, width: 10800, height: 5400, epsg: 4326, bbox: [w, midLat, e, n2] as [number, number, number, number] }];
+    void s2;
+    const picked = local && side.path !== d.root ? side.path : null;
+    const cfgPath = local ? null : ((await this.data).boards.find((b) => b.id === (side.key === DEMO_NEW_BOARD ? "demo-troubled" : side.key))?.snapshot.active?.config_real ?? null);
     return {
-      id: side.kind === "board" ? side.key : "local-demo",
+      id: local ? "local-demo" : side.key,
       side,
       tiles_root: index.root,
-      dem_dir: "/home/vns/Desktop/moj/data/map/DEM",
-      dem_path: side.kind === "board" ? "/home/vns/Desktop/moj/data/map/DEM/esfahan.tif" : null,
-      min_zoom: side.kind === "board" ? 18 : null,
-      max_zoom: side.kind === "board" ? 18 : null,
-      inventory: { format: 1, index, meta_faults: faults, derived_meta: null, dem: d.dem.map((x) => ({ path: `/DEM/${x.name}`, name: x.name, ok: true, error: "", size: x.size, width: 10800, height: 21600, epsg: 4326, bbox: x.bbox })) },
+      dem_dir: local ? "/media/jabbari/Zagros_Basir/map/DEM" : "/home/vns/Desktop/moj/data/map/DEM",
+      dem_path: local ? null : this.demPath,
+      min_zoom: local ? null : 18,
+      max_zoom: local ? null : 18,
+      default_zoom: local ? null : 18,
+      classical_enabled: local ? null : true,
+      mosaic_source: local ? null : "tiles",
+      config_path: cfgPath,
+      picked,
+      cached: false,
+      inventory: { format: 1, index, meta_faults: faults, derived_meta: null, dem },
       config_faults: [],
-      scan_ms: 900,
+      scan_ms: local ? 1300 : 900,
       error: null,
     };
   }
+  private demPath = "/home/vns/Desktop/moj/data/map/DEM/esfahan_north.tif";
   mapCopy = async (side: MapSide): Promise<MapCopy> => {
     if (side.kind === "board" && side.key === DEMO_NEW_BOARD && this.wiz.done.has("dem")) this.wiz.mapsVisited = true;
-    await sleep(side.kind === "local" ? 1200 : 700);
+    if (side.kind === "local") {
+      const total = 1152 + 576;
+      for (let i = 0; i <= 8; i++) {
+        this.mapScanCbs.forEach((cb) => cb({ path: side.path, done: Math.round((total * i) / 8), total }));
+        await sleep(150);
+      }
+    } else await sleep(700);
     return this.demoCopy(side);
+  };
+  onMapScan = async (cb: (p: MapScan) => void) => {
+    this.mapScanCbs.add(cb);
+    return () => this.mapScanCbs.delete(cb);
   };
   mapCompare = async (source: MapSide, target: MapSide | null, region: Region): Promise<ZoomCompare[]> => {
     const s = await this.demoCopy(source);
@@ -473,18 +565,92 @@ export class BrowserBackend implements Backend {
     }
     return { path: recording, tiles_root: "", zoom: 18, has_position: true, points: 400, under: 371, ring_samples: 100, ring_complete: 88, ring_worst_pct: 41, dem_path: "esfahan.tif", dem_points: 100, dem_valid: 100, dem_box: null, track, error: null };
   };
+  mapHoles = async (source: MapSide | null, target: MapSide, region: Region, z: number): Promise<Holes> => {
+    const t = await this.demoCopy(target);
+    const s = source ? await this.demoCopy(source) : null;
+    const h = holesOf(region, z, [t.inventory.index, s?.inventory.index]);
+    const cols: Record<string, Runs> = {};
+    let n = 0;
+    for (const [x, rs] of h ?? []) {
+      cols[String(x)] = rs;
+      n += rs.reduce((acc, r) => acc + r[1] - r[0] + 1, 0);
+    }
+    return { z, n, cols };
+  };
+  exportHoles = async (_path: string, source: MapSide | null, target: MapSide, region: Region, z: number) => (await this.mapHoles(source, target, region, z)).n;
+  /** `maps::zoom_plan_faults`, for the demo. */
+  private static zoomPlan(chosen: number[], targetLevels: number[], cfg: { min: number; max: number; def: number; classical: boolean }, metaOnly: boolean, z18: boolean): MapFault[] {
+    const out: MapFault[] = [];
+    const ch = [...new Set(chosen)].sort((p, q) => p - q);
+    if (!ch.length) return out;
+    const [clo, chi] = [ch[0], ch[ch.length - 1]];
+    const gaps = [...Array(chi - clo + 1).keys()].map((i) => i + clo).filter((q) => !ch.includes(q));
+    if (gaps.length) out.push({ code: "gap", z: gaps.join(",") });
+    const after = [...new Set([...targetLevels, ...ch])].sort((p, q) => p - q);
+    const [mlo, mhi] = metaOnly ? [clo, chi] : [after[0], after[after.length - 1]];
+    if (metaOnly) {
+      const hidden = targetLevels.filter((q) => q < clo || q > chi);
+      if (hidden.length) out.push({ code: "hidden", z: hidden.join(","), text: `${clo}-${chi}` });
+    }
+    const outside = ch.filter((q) => q < cfg.min || q > cfg.max);
+    if (outside.length) out.push({ code: "cfg_outside", z: outside.join(","), text: `${cfg.min}-${cfg.max}` });
+    let [lo, hi] = [Math.max(cfg.min, mlo), Math.min(cfg.max, mhi)];
+    if (lo > hi) [lo, hi] = [mlo, mhi];
+    if (cfg.def < lo || cfg.def > hi) out.push({ code: "cfg_default", z: String(cfg.def), text: `${lo}-${hi}` });
+    if (cfg.classical) {
+      if (lo > 18 || hi < 18) out.push({ code: "classical_off", text: `${lo}-${hi}` });
+      else if (!z18) out.push({ code: "classical_no_z18" });
+    }
+    return out;
+  }
+  private demoCfg = { min: 18, max: 18, def: 18, classical: true };
+  mapZoomPlan = async (source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean): Promise<MapFault[]> => {
+    const t = await this.demoCopy(target);
+    const s = await this.demoCopy(source);
+    const levels = zoomsOf(t.inventory.index);
+    const has18 = (i: TileIndex) => compare(i, null, region).some((c) => c.z === 18 && c.source > 0);
+    const c = t.min_zoom != null ? { min: t.min_zoom, max: t.max_zoom ?? 23, def: t.default_zoom ?? 20, classical: !!t.classical_enabled && t.mosaic_source === "tiles" } : this.demoCfg;
+    return BrowserBackend.zoomPlan(zooms, levels, c, metaOnly, has18(t.inventory.index) || (zooms.includes(18) && has18(s.inventory.index)));
+  };
   private mapCbs = new Set<(p: MapCopyProgress) => void>();
-  startMapCopy = async (from: MapSide, to: MapSide, region: Region): Promise<string> => {
-    const c = (await this.mapCompare(from, to, region)).find((x) => x.z === 18);
-    if (!c?.missing) throw { code: "other", message: "nothing_missing" } as ErrorInfo;
+  startMapCopy = async (from: MapSide, to: MapSide, region: Region, zooms: number[], _dem: boolean, metaOnly: boolean): Promise<string> => {
+    const rows = (await this.mapCompare(from, to, region)).filter((x) => zooms.includes(x.z));
+    const missing = rows.reduce((acc, c) => acc + c.missing, 0);
+    const bytes = rows.reduce((acc, c) => acc + c.missing_bytes, 0);
+    if (!missing && !metaOnly) throw { code: "other", message: "nothing_missing" } as ErrorInfo;
+    const src = await this.demoCopy(from);
+    const dst = await this.demoCopy(to);
     const id = `demo-map-${Date.now()}`;
     void (async () => {
-      const total = c.missing;
-      for (let i = 0; i <= 30; i++) {
+      const total = missing;
+      const steps = 30;
+      for (let i = 0; i <= steps; i++) {
         await sleep(150);
-        const f = i / 30;
-        const done = Math.round(total * f);
-        const last = i === 30;
+        const fr = i / steps;
+        const done = Math.round(total * fr);
+        const last = i === steps;
+        let verify: Verification | null = null;
+        if (last && to.kind === "board") {
+          // the copy lands on the demo board: the region's tiles of the source it lacked
+          for (const z of zooms) {
+            const zs = String(z);
+            const reg = holesOf(region, z, [dst.inventory.index]);
+            const srcCols = colsOf(src.inventory.index.zooms[zs]);
+            const extra = this.boardExtra[zs] ?? {};
+            for (const [x, rs] of srcCols) {
+              const keep = reg ? rlAnd(rs, reg.get(x) ?? []) : rs;
+              if (keep.length) extra[String(x)] = BrowserBackend.union(extra[String(x)] ?? [], keep);
+            }
+            this.boardExtra[zs] = extra;
+          }
+          const after = await this.demoCopy(to);
+          const levels = zoomsOf(after.inventory.index);
+          this.boardMeta = metaOnly ? { minzoom: Math.min(...zooms), maxzoom: Math.max(...zooms) } : { minzoom: levels[0], maxzoom: levels[levels.length - 1] };
+          verify = await this.mapVerify(from, to, region, zooms, metaOnly);
+          verify.missing_bad_source = total > 2 ? 2 : 0;
+          if (verify.missing_bad_source) verify.warnings = [...verify.warnings, { code: "bad_source", text: "2" }];
+        }
+        const bad = last && total > 2 ? 2 : 0;
         this.mapCbs.forEach((cb) =>
           cb({
             id,
@@ -492,29 +658,29 @@ export class BrowserBackend implements Backend {
             phase: last ? "verify" : "copy",
             files_total: total,
             files_done: done,
-            bytes: Math.round(c.missing_bytes * f),
-            bytes_total: c.missing_bytes,
+            bytes: Math.round(bytes * fr),
+            bytes_total: bytes,
             rate_bps: 48e6,
-            eta_s: (c.missing_bytes * (1 - f)) / 48e6,
+            eta_s: (bytes * (1 - fr)) / 48e6,
             error: null,
-            meta: last ? "metadata.json: minzoom=18 maxzoom=18" : null,
+            meta: last ? `metadata.json: minzoom=${this.boardMeta?.minzoom ?? 18} maxzoom=${this.boardMeta?.maxzoom ?? 18}` : null,
             source: "pc",
             target: "board",
-            sent: done - (last ? 2 : 0),
-            verified: done - (last ? 2 : 0),
+            sent: done - bad,
+            verified: done - bad,
             kept: 0,
-            rejected_source: last ? 2 : 0,
+            rejected_source: bad,
             rejected_target: 0,
             mismatched: 0,
             lost: 0,
             vanished: 0,
-            problems: last
+            problems: bad
               ? [
                   { rel: "18/167655/105601.png", side: "source", reason: "html" },
                   { rel: "18/167660/105640.png", side: "source", reason: "truncated" },
                 ]
               : [],
-            verify: last ? { ...this.demoVerification(), present: total - 2, wanted: total, missing_bad_source: 2, warnings: [{ code: "bad_source", text: "2" }] } : null,
+            verify,
           }),
         );
       }
@@ -522,28 +688,106 @@ export class BrowserBackend implements Backend {
     return id;
   };
   cancelMapCopy = async () => {};
-  fixMapMeta = async () => "metadata.json: minzoom=18 maxzoom=18 (demo)";
-  private demoVerification(): Verification {
-    return { ok: true, problems: [], warnings: [], zooms: [18], meta_minzoom: 18, meta_maxzoom: 18, meta_tilesize: 256, basir_zoom: [18, 18], basir_default: 18, wanted: 0, present: 0, missing: 0, missing_bad_source: 0 };
-  }
-  mapVerify = async (source: MapSide, target: MapSide, region: Region): Promise<Verification> => {
-    await sleep(500);
-    const c = (await this.mapCompare(source, target, region)).find((x) => x.z === 18);
-    const v = this.demoVerification();
-    v.wanted = c?.source ?? 0;
-    v.present = c?.both ?? 0;
-    v.missing = c?.missing ?? 0;
-    // the demo board's metadata.json says 16..19
-    v.meta_minzoom = 16;
-    v.meta_maxzoom = 19;
-    v.problems = [
-      { code: "meta_range", text: "minzoom: 16 / 18" },
-      { code: "meta_range", text: "maxzoom: 19 / 18" },
-      ...(v.missing ? [{ code: "incomplete", text: String(v.missing) }] : []),
-    ];
-    v.warnings = [{ code: "ghost", z: "16,17,19" }];
-    v.ok = false;
+  fixMapMeta = async (_side: MapSide, only?: number[] | null) => {
+    const b = await this.demoCopy({ kind: "board", key: "x" });
+    const levels = zoomsOf(b.inventory.index);
+    this.boardMeta = only?.length ? { minzoom: Math.min(...only), maxzoom: Math.max(...only) } : { minzoom: levels[0], maxzoom: levels[levels.length - 1] };
+    return `metadata.json: minzoom=${this.boardMeta.minzoom} maxzoom=${this.boardMeta.maxzoom} (demo)`;
+  };
+  mapVerify = async (source: MapSide, target: MapSide, region: Region, zooms: number[], metaOnly: boolean): Promise<Verification> => {
+    await sleep(400);
+    const rows = (await this.mapCompare(source, target, region)).filter((x) => zooms.includes(x.z));
+    const t = await this.demoCopy(target);
+    const levels = zoomsOf(t.inventory.index);
+    const meta = (t.inventory.index.meta ?? {}) as { minzoom: number; maxzoom: number };
+    const want = metaOnly ? [Math.min(...zooms), Math.max(...zooms)] : [levels[0], levels[levels.length - 1]];
+    const v: Verification = { ok: true, problems: [], warnings: [], zooms: levels, meta_minzoom: meta.minzoom, meta_maxzoom: meta.maxzoom, meta_tilesize: 256, basir_zoom: null, basir_default: null, wanted: 0, present: 0, missing: 0, missing_bad_source: 0 };
+    v.wanted = rows.reduce((acc, c) => acc + c.source, 0);
+    v.present = rows.reduce((acc, c) => acc + c.both, 0);
+    v.missing = rows.reduce((acc, c) => acc + c.missing, 0);
+    if (meta.minzoom !== want[0]) v.problems.push({ code: "meta_range", text: `minzoom: ${meta.minzoom} / ${want[0]}` });
+    if (meta.maxzoom !== want[1]) v.problems.push({ code: "meta_range", text: `maxzoom: ${meta.maxzoom} / ${want[1]}` });
+    if (v.missing) v.problems.push({ code: "incomplete", text: String(v.missing) });
+    const ghost = [...Array(Math.max(0, meta.maxzoom - meta.minzoom + 1)).keys()].map((i) => i + meta.minzoom).filter((q) => !levels.includes(q));
+    if (ghost.length) v.warnings.push({ code: metaOnly ? "gap" : "ghost", z: ghost.join(",") });
+    if (metaOnly) {
+      const hidden = levels.filter((q) => q < meta.minzoom || q > meta.maxzoom);
+      if (hidden.length) v.warnings.push({ code: "hidden", z: hidden.join(","), text: `${meta.minzoom}-${meta.maxzoom}` });
+    }
+    if (t.min_zoom != null) {
+      let [lo, hi] = [Math.max(t.min_zoom, meta.minzoom), Math.min(t.max_zoom ?? 23, meta.maxzoom)];
+      if (lo > hi) {
+        v.problems.push({ code: "cfg_meta_disjoint", z: `${meta.minzoom}-${meta.maxzoom}` });
+        [lo, hi] = [meta.minzoom, meta.maxzoom];
+      }
+      v.basir_zoom = [lo, hi];
+      v.basir_default = Math.min(hi, Math.max(lo, t.default_zoom ?? 20));
+      const ignored = zooms.filter((q) => q < lo || q > hi);
+      if (ignored.length) v.problems.push({ code: "basir_ignores", z: ignored.join(","), text: `${lo}-${hi}` });
+      if (t.classical_enabled && t.mosaic_source === "tiles" && (lo > 18 || hi < 18)) v.warnings.push({ code: "classical_off", text: `${lo}-${hi}` });
+    }
+    v.ok = v.problems.length === 0;
     return v;
+  };
+  // ── areas: kept in this browser for the demo
+  private areaStore(): SavedArea[] {
+    if (!this.areas.length) {
+      try {
+        this.areas = JSON.parse(localStorage.getItem("basir.demo.areas") ?? "[]") as SavedArea[];
+      } catch {
+        this.areas = [];
+      }
+    }
+    return this.areas;
+  }
+  private keepAreas() {
+    try {
+      localStorage.setItem("basir.demo.areas", JSON.stringify(this.areas));
+    } catch {
+      /* demo only */
+    }
+  }
+  areasList = async () => [...this.areaStore()].sort((p, q) => p.name.localeCompare(q.name));
+  areaSave = async (a: SavedArea): Promise<SavedArea> => {
+    if (!a.name.trim()) throw { code: "other", message: "area_name" } as ErrorInfo;
+    if (!a.shapes.length) throw { code: "other", message: "area_empty" } as ErrorInfo;
+    const list = this.areaStore();
+    const old = list.find((x) => x.id === a.id || x.name === a.name.trim());
+    const now = Date.now() / 1000;
+    const saved: SavedArea = { ...a, name: a.name.trim(), id: old?.id ?? `area-${Date.now()}`, created_unix: old?.created_unix ?? now, updated_unix: now };
+    this.areas = [...list.filter((x) => x.id !== saved.id && x.name !== saved.name), saved];
+    this.keepAreas();
+    return saved;
+  };
+  areaDelete = async (id: string) => {
+    this.areas = this.areaStore().filter((x) => x.id !== id);
+    this.keepAreas();
+  };
+  pickAreaFile = async () => "/home/jabbari/Documents/isfahan_areas.kml";
+  pickSavePath = async (_title: string, defaultName: string) => `/home/jabbari/Documents/${defaultName}`;
+  areaImport = async (path: string, corridorKm: number): Promise<ImportedArea> => {
+    await sleep(300);
+    const z = (await this.maps).pc.zoom;
+    const at = (fx: number, fy: number): [number, number] => [tile2lat(z.y0 + (z.y1 - z.y0) * fy, 18), tile2lon(z.x0 + (z.x1 - z.x0) * fx, 18)];
+    // an outline that reaches past the disk's edge (holes to download), with a hole of its own
+    const outline = [at(0.5, 0.35), at(1.12, 0.38), at(1.1, 0.8), at(0.82, 0.62), at(0.55, 0.85)];
+    const hole = [at(0.66, 0.48), at(0.74, 0.48), at(0.72, 0.56)];
+    const route = [at(0.1, 0.15), at(0.3, 0.3), at(0.5, 0.35)];
+    return {
+      format: "kml",
+      name: path.split("/").pop() ?? path,
+      shapes: [
+        { kind: "polygon", id: "i0", name: "isfahan_areas", rings: [outline, hole], buffer_km: 0 },
+        { kind: "corridor", id: "i1", name: "isfahan_areas 2", points: route, km: corridorKm },
+      ],
+      skipped: 1,
+      notes: [],
+    };
+  };
+  areaExport = async () => {};
+  readDemFile = async (path: string): Promise<DemSource> => {
+    const d = (await this.maps).pc.dem[0];
+    return { path, name: path.split("/").pop() ?? path, ok: true, error: "", size: 412_000_000, width: 7200, height: 7200, epsg: 4326, bbox: d.bbox };
   };
   pickRouteFile = async () => "/home/jabbari/Documents/isfahan_survey.plan";
   readRouteFile = async (path: string): Promise<Waypoints> => {

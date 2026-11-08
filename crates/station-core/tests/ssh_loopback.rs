@@ -669,7 +669,7 @@ async fn map_tiles_travel_both_ways() {
     let good = local.n - 2;
 
     let (_c, rx) = tokio::sync::watch::channel(false);
-    let send = |src: Side, dst: Side, files: Vec<String>| Spec { id: "m".into(), src, dst, files, est_bytes: 0, fix_meta: true, mode: Mode::Tiles, overwrite: false };
+    let send = |src: Side, dst: Side, files: Vec<String>| Spec { id: "m".into(), src, dst, files, est_bytes: 0, fix_meta: true, meta_zooms: None, mode: Mode::Tiles, overwrite: false };
     let board = |root: &std::path::Path| Side::Board { session: s.clone(), root: root.display().to_string() };
 
     let p = maptransfer::run(send(Side::Local(pc.clone()), board(&board_a), files.clone()), rx.clone(), &|_| {}).await;
@@ -683,7 +683,7 @@ async fn map_tiles_travel_both_ways() {
     assert_eq!(a.index.meta.as_ref().unwrap()["minzoom"], 18, "metadata is derived on the board, never copied");
     assert_eq!(a.index.meta.as_ref().unwrap()["tilesize"], 256, "an integer BASIR can read");
     let bad: std::collections::BTreeSet<String> = p.refused_source.iter().cloned().collect();
-    let flight = CfgZoom { min_zoom: Some(18), max_zoom: Some(18), default_zoom: Some(18) };
+    let flight = CfgZoom { min_zoom: Some(18), max_zoom: Some(18), default_zoom: Some(18), classical_tiles: None };
     let v = maps::verify_target(&local, &a.index, &Region::All, &[18], Some(&flight), &bad);
     assert!(v.ok, "{v:?}");
     assert_eq!((v.present, v.missing, v.missing_bad_source, v.basir_zoom), (good, 0, 2, Some([18, 18])));
@@ -759,6 +759,110 @@ async fn map_tiles_travel_both_ways() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The map page's new way: a concave polygon with a hole, drawn over a folder on this computer (an
+/// external disk), sent to a board the safe way, then checked as BASIR reads it; holes that neither
+/// copy has come out exactly; and a copy of one level with metadata.json limited to it is read by
+/// BASIR's rules as that level only (z18 then "hidden", the classical stage warned off).
+#[tokio::test]
+async fn a_polygon_region_goes_from_a_disk_to_a_board_and_is_verified() {
+    use std::collections::BTreeSet;
+    use station_core::maps::{self, CfgZoom, Region};
+    use station_core::maptransfer::{self, Mode, Side, Spec, MAPS_SCRIPT};
+
+    let port = start_server().await;
+    let s = Arc::new(ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap());
+    let base = std::env::temp_dir().join(format!("map_poly_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let disk = base.join("usb/maps/merged_all");
+    let (x0, y0) = (167_650u32, 105_600u32);
+    for x in x0..x0 + 30 {
+        for y in y0..y0 + 20 {
+            let d = disk.join(format!("18/{x}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{y}.png")), tile(x, y)).unwrap();
+        }
+    }
+    for x in x0 / 2..x0 / 2 + 15 {
+        for y in y0 / 2..y0 / 2 + 10 {
+            let d = disk.join(format!("17/{x}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{y}.png")), tile(x, y)).unwrap();
+        }
+    }
+    // the operator picks the disk's folder, not the tile root
+    assert_eq!(maps::find_tile_root(&base.join("usb")), disk);
+    let local = maps::scan_local(&disk, &|_, _| {});
+    // an L-shaped outline in tile units, reaching 8 columns past the disk's tiles, with a hole
+    let ll = |x: f64, y: f64| [maps::tile2lat(y, 18), maps::tile2lon(x, 18)];
+    let (fx, fy) = (f64::from(x0), f64::from(y0));
+    let outline = vec![ll(fx + 2.3, fy + 1.6), ll(fx + 37.5, fy + 1.6), ll(fx + 37.5, fy + 8.4), ll(fx + 12.2, fy + 8.4), ll(fx + 12.2, fy + 18.7), ll(fx + 2.3, fy + 18.7)];
+    let hole = vec![ll(fx + 4.5, fy + 10.5), ll(fx + 8.5, fy + 10.5), ll(fx + 8.5, fy + 14.5), ll(fx + 4.5, fy + 14.5)];
+    let poly = Region::Polygon { rings: vec![outline, hole], buffer_km: 0.0 };
+    let want = maps::region_tiles(&poly, 18).unwrap();
+    let n = |m: &std::collections::BTreeMap<u32, maps::Runs>| m.values().map(|r| maps::rl_len(r)).sum::<u64>();
+    let on_disk: u64 = want.iter().filter(|(x, _)| **x < x0 + 30).map(|(_, r)| maps::rl_len(&maps::rl_clip(r, y0, y0 + 19))).sum();
+    assert!(on_disk > 100 && on_disk < 600, "{on_disk}");
+    let files = maps::missing_paths(&local, None, &[18], &poly);
+    assert_eq!(files.len() as u64, on_disk, "exactly the polygon's tiles the disk has");
+    assert!(!files.contains(&format!("18/{}/{}.png", x0 + 6, y0 + 12)), "the hole stays out");
+    assert!(!files.contains(&format!("18/{}/{}.png", x0 + 20, y0 + 15)), "the notch of the L stays out");
+
+    let inventory = |root: &std::path::Path| {
+        let s = s.clone();
+        let cmd = format!("python3 - --inventory {}", ssh::shell_quote(&root.display().to_string()));
+        async move {
+            let out = s.exec(&cmd, Some(MAPS_SCRIPT.as_bytes()), Duration::from_secs(30)).await.unwrap();
+            serde_json::from_slice::<maps::Inventory>(&out.stdout).unwrap()
+        }
+    };
+    let board_root = base.join("board/merged_all");
+    let board = Side::Board { session: s.clone(), root: board_root.display().to_string() };
+    let (_c, rx) = tokio::sync::watch::channel(false);
+    let spec = Spec { id: "p".into(), src: Side::Local(disk.clone()), dst: board.clone(), files: files.clone(), est_bytes: 0, fix_meta: true, meta_zooms: Some(vec![18]), mode: Mode::Tiles, overwrite: false };
+    let p = maptransfer::run(spec, rx.clone(), &|_| {}).await;
+    assert_eq!((p.state.as_str(), p.sent, p.verified, p.rejected_source, p.mismatched, p.lost), ("done", on_disk, on_disk, 0, 0, 0), "{:?}", p.error);
+    let a = inventory(&board_root).await;
+    assert_eq!(a.index.n, on_disk);
+    for f in &files {
+        assert_eq!(std::fs::read(disk.join(f)).unwrap(), std::fs::read(board_root.join(f)).unwrap(), "{f}");
+    }
+    let flight = CfgZoom { min_zoom: Some(18), max_zoom: Some(18), default_zoom: Some(18), classical_tiles: Some(true) };
+    let v = maps::verify_target_with(&local, &a.index, &poly, &[18], Some(&flight), &BTreeSet::new(), Some(&[18]));
+    assert!(v.ok && v.warnings.is_empty(), "{v:?}");
+    assert_eq!((v.wanted, v.present, v.missing, v.basir_zoom), (on_disk, on_disk, 0, Some([18, 18])));
+    // the coverage of the polygon on the board now: nothing missing that the disk has, and the
+    // holes are exactly the polygon's tiles past the disk's edge
+    let c = &maps::compare(&local, Some(&a.index), &poly)[1];
+    assert_eq!((c.z, c.missing, c.wanted, c.nowhere), (18, 0, Some(n(&want)), Some(n(&want) - on_disk)));
+    let holes = maps::holes(&poly, 18, &[&a.index, &local]).unwrap();
+    assert_eq!(n(&holes), n(&want) - on_disk);
+    assert!(holes.keys().all(|x| *x >= x0 + 30), "holes only past the disk's tiles");
+
+    // z17 next, with metadata.json naming z17 only: the board's own script writes it (--zooms)
+    let files17 = maps::missing_paths(&local, Some(&a.index), &[17], &poly);
+    assert!(!files17.is_empty() && files17.iter().all(|f| f.starts_with("17/")));
+    let spec = Spec { id: "q".into(), src: Side::Local(disk.clone()), dst: board.clone(), files: files17.clone(), est_bytes: 0, fix_meta: true, meta_zooms: Some(vec![17]), mode: Mode::Tiles, overwrite: false };
+    let p = maptransfer::run(spec, rx.clone(), &|_| {}).await;
+    assert_eq!((p.state.as_str(), p.verified), ("done", files17.len() as u64), "{:?}", p.error);
+    let b = inventory(&board_root).await;
+    let m = b.index.meta.as_ref().unwrap();
+    assert_eq!((m["minzoom"].as_i64(), m["maxzoom"].as_i64()), (Some(17), Some(17)), "{m}");
+    assert_eq!(maps::basir_meta_int(b.index.meta_raw.as_deref().unwrap(), "maxzoom"), 17);
+    let cfg = CfgZoom { min_zoom: Some(17), max_zoom: Some(18), default_zoom: Some(18), classical_tiles: Some(true) };
+    let v = maps::verify_target_with(&local, &b.index, &poly, &[17], Some(&cfg), &BTreeSet::new(), Some(&[17]));
+    let codes: Vec<&str> = v.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert!(v.ok, "{v:?}");
+    assert_eq!((v.basir_zoom, codes), (Some([17, 17]), vec!["hidden", "classical_off"]));
+    // and re-derived from everything on the board, both levels count again
+    let r = maptransfer::fix_meta(&board).await.unwrap();
+    assert!(r.contains("minzoom=17 maxzoom=18"), "{r}");
+    let c = inventory(&board_root).await;
+    let v = maps::verify_target_with(&local, &c.index, &poly, &[17, 18], Some(&cfg), &BTreeSet::new(), None);
+    assert!(v.ok && v.warnings.is_empty(), "{v:?}");
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Speed of a copy to a board over SSH (loopback here), the old way (tar -x) against the safe way
 /// (checked, md5-verified, synced, renamed): `cargo test -p station-core --test ssh_loopback
 /// copy_speed -- --ignored --nocapture` (BASIR_SPEED_DIR picks the disk, BASIR_SPEED_N the count).
@@ -786,7 +890,7 @@ async fn copy_speed() {
         let dst = base.join(format!("board_{mode:?}_{board}"));
         let (_c, rx) = tokio::sync::watch::channel(false);
         let dst = if board { Side::Board { session: s.clone(), root: dst.display().to_string() } } else { Side::Local(dst) };
-        let spec = Spec { id: "s".into(), src: Side::Local(pc.clone()), dst, files: files.clone(), est_bytes: bytes, fix_meta: false, mode, overwrite: false };
+        let spec = Spec { id: "s".into(), src: Side::Local(pc.clone()), dst, files: files.clone(), est_bytes: bytes, fix_meta: false, meta_zooms: None, mode, overwrite: false };
         let t0 = std::time::Instant::now();
         let p = maptransfer::run(spec, rx, &|_| {}).await;
         let dt = t0.elapsed().as_secs_f64();

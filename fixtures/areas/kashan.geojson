@@ -1,0 +1,13 @@
+{"type": "FeatureCollection", "features": [
+ {"type": "Feature", "properties": {"name": "Kashan block"},
+  "geometry": {"type": "Polygon", "coordinates": [
+    [[51.30, 33.90], [51.50, 33.90], [51.50, 34.05], [51.30, 34.05], [51.30, 33.90]],
+    [[51.35, 33.95], [51.40, 33.95], [51.40, 34.00], [51.35, 34.00], [51.35, 33.95]]]}},
+ {"type": "Feature", "properties": {"name": "Islands"},
+  "geometry": {"type": "MultiPolygon", "coordinates": [
+    [[[51.60, 33.90], [51.62, 33.90], [51.62, 33.92], [51.60, 33.90]]],
+    [[[51.70, 33.90], [51.72, 33.90], [51.72, 33.92], [51.70, 33.90]]]]}},
+ {"type": "Feature", "properties": {"name": "Kashan corridor", "km": 3},
+  "geometry": {"type": "LineString", "coordinates": [[51.40, 33.98], [51.45, 34.20], [51.43, 34.40]]}},
+ {"type": "Feature", "properties": {"name": "a mast"}, "geometry": {"type": "Point", "coordinates": [51.4, 34.0]}}
+]}
