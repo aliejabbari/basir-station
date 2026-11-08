@@ -107,6 +107,19 @@ pub enum Action {
         #[serde(default)]
         activate: bool,
     },
+    /// BASIR Station HIL's one function (`field`): point the board's serial-HIL config at another dataset on the
+    /// board (its frame table and images, and the map and DEM under its track). Only the data-source keys of that
+    /// config change (`field::SWITCH_KEYS`), then BASIR restarts on it. Planned only while BASIR's run script starts
+    /// the serial-HIL config, never the flight config; a map or DEM given must be the one the board says covers it.
+    SwitchHilDataset {
+        data_file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiles_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dem_path: Option<String>,
+    },
 }
 
 /// A lens calibration from the camera page (`calib_result.json`'s chosen solution).
@@ -462,6 +475,7 @@ pub fn files_needed(r: &ProbeReport, action: &Action) -> Vec<String> {
             v
         }
         Action::MakeSerialHil { activate, .. } => crate::configs::make_hil_files(r, *activate),
+        Action::SwitchHilDataset { .. } => crate::configs::board_roles(r).and_then(|x| x.hil).map(|h| vec![h.path]).unwrap_or_default(),
         Action::Activate { config } => owner_build(r, config)
             .and_then(|b| b.run_script.as_ref())
             .map(|rs| vec![rs.path.clone()])
@@ -1205,6 +1219,10 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                 activate: *activate,
             };
             crate::configs::plan_make_hil(r, &mut p, &req, files)?
+        }
+        Action::SwitchHilDataset { data_file, tiles_root, dem_path, .. } => {
+            let req = crate::field::SwitchRequest { data_file: data_file.clone(), tiles_root: tiles_root.clone(), dem_path: dem_path.clone() };
+            crate::field::plan_switch(r, &mut p, &req, files)?
         }
     }
     p.needs_sudo = p.steps.iter().any(|s| matches!(s, Step::Sudo { .. }));

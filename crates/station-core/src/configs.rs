@@ -173,7 +173,7 @@ pub fn summary<'a>(r: &'a ProbeReport, path: &str) -> Option<&'a ConfigSummary> 
     Some(all.find(|c| c.kv.is_some()).unwrap_or(first))
 }
 
-fn kv_of(c: &ConfigSummary) -> Option<BTreeMap<String, String>> {
+pub(crate) fn kv_of(c: &ConfigSummary) -> Option<BTreeMap<String, String>> {
     c.kv.clone().or_else(|| c.text.as_deref().map(|t| cfg::parse(t).kv))
 }
 
@@ -792,8 +792,14 @@ fn text_of(files: &[FileText], r: &ProbeReport, path: &str) -> Option<FileText> 
     Some(FileText { path: path.to_string(), exists: true, text: c.text.clone(), md5: c.md5.clone(), real: None, error: None })
 }
 
+/// Below this share of a recording's track under the map (or of its DEM samples with a value), a serial-HIL config
+/// is not pointed at it.
+pub const COVER_REFUSE_PCT: f64 = 90.0;
+/// Below this share the plan says the map (or DEM) misses part of the track.
+pub const COVER_FULL_PCT: f64 = 99.0;
+
 /// The coverage the probe measured for `target` (`--coverage`) against the source's map and DEM: refused below
-/// 90 % of the track (map) or of its DEM samples, said below 99 %.
+/// `COVER_REFUSE_PCT` of the track (map) or of its DEM samples, said below `COVER_FULL_PCT`.
 fn check_coverage(r: &ProbeReport, p: &mut Plan, target: &str, src: &DataSource) -> Result<()> {
     let Some(c) = r.coverage.iter().flatten().find(|c| c.path == target && c.tiles_root == src.tiles_root) else {
         p.notes.push(note("hil.coverage_unchecked", json!({"recording": target})));
@@ -805,16 +811,16 @@ fn check_coverage(r: &ProbeReport, p: &mut Plan, target: &str, src: &DataSource)
     }
     let map = 100.0 * c.under as f64 / c.points as f64;
     let dem = if c.dem_points > 0 { Some(100.0 * c.dem_valid as f64 / c.dem_points as f64) } else { None };
-    if map < 90.0 {
+    if map < COVER_REFUSE_PCT {
         return Err(Error::Other(format!("the map {} covers only {map:.0} % of the recording's track", src.tiles_root)));
     }
-    if let Some(d) = dem.filter(|d| *d < 90.0) {
+    if let Some(d) = dem.filter(|d| *d < COVER_REFUSE_PCT) {
         return Err(Error::Other(format!("the DEM {} covers only {d:.0} % of the recording's track", src.dem_path)));
     }
     if dem.is_none() && c.dem_box.is_none() {
         p.notes.push(note("hil.dem_unread", json!({"dem": src.dem_path})));
     }
-    p.notes.push(note(if map < 99.0 || dem.is_some_and(|d| d < 99.0) { "hil.coverage_part" } else { "hil.coverage_ok" }, json!({"map": map.round(), "dem": dem.map(|d| d.round())})));
+    p.notes.push(note(if map < COVER_FULL_PCT || dem.is_some_and(|d| d < COVER_FULL_PCT) { "hil.coverage_part" } else { "hil.coverage_ok" }, json!({"map": map.round(), "dem": dem.map(|d| d.round())})));
     Ok(())
 }
 

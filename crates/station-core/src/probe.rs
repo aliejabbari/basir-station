@@ -40,6 +40,8 @@ pub struct Request {
     pub sizes: Vec<String>,
     /// Paths to look at: on the board, a file or a folder (a recording and map before a config names them).
     pub stats: Vec<String>,
+    /// Section `hil_datasets` looks at these frame tables only (none: every dataset on the board).
+    pub hil_datasets: Vec<String>,
     pub log_lines: u32,
     pub budget_s: f64,
     /// Read the filesystem under this folder (tests: a fake board).
@@ -67,6 +69,7 @@ impl Request {
             files: vec![],
             sizes: vec![],
             stats: vec![],
+            hil_datasets: vec![],
             log_lines: 200,
             budget_s: 10.0,
             root: None,
@@ -123,6 +126,10 @@ impl Request {
         }
         for d in &self.stats {
             a.push("--stat".into());
+            a.push(d.clone());
+        }
+        for d in &self.hil_datasets {
+            a.push("--hil-dataset".into());
             a.push(d.clone());
         }
         if let Some(r) = &self.root {

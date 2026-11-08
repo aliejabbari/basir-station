@@ -45,7 +45,10 @@ mod provision_ops;
 mod software_ops;
 mod wizard_ops;
 mod board_ops;
+mod field_ops;
 pub use board_ops::{BoardFound, BoardScan, Identified, SavedPresence};
+pub(crate) use board_ops::{IDENTIFY, key_credentials, parse_identify};
+pub use field_ops::{FIELD_KEY, FieldSearch, SwitchOutcome};
 pub use provision_ops::{FinalCheck, PathsView};
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
@@ -202,6 +205,20 @@ struct Board {
     camera: Mutex<Option<camera_ops::CameraRun>>,
     /// The running BASIR's own tile root (from its run's config), for the ground view's map.
     ground_tiles: std::sync::Mutex<Option<String>>,
+    /// Tests: the board's files under this folder; every probe of the board reads there.
+    root: Option<String>,
+    /// `connected`, `lost` or `reconnecting`: the link as the refresh loop last found it.
+    state: std::sync::Mutex<&'static str>,
+}
+
+impl Board {
+    fn set_state(&self, s: &'static str) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = s;
+    }
+
+    fn link_state(&self) -> &'static str {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 pub struct Station {
@@ -235,6 +252,8 @@ pub struct Station {
     /// Runs being replayed on the ground-control page, by id.
     replays: Mutex<HashMap<String, ground_ops::ReplaySlot>>,
     replay_seq: AtomicU64,
+    /// BASIR Station HIL: its addresses and passwords, the board it opened and that board's datasets.
+    field: Mutex<field_ops::FieldOps>,
 }
 
 fn demo_profile(d: &demo::DemoBoard) -> Profile {
@@ -300,6 +319,7 @@ impl Station {
             ssh_options: ssh::Options::default(),
             replays: Station::replays_new(),
             replay_seq: AtomicU64::new(0),
+            field: Mutex::new(Default::default()),
         })
     }
 
@@ -578,6 +598,11 @@ impl Station {
     }
 
     async fn insert(&self, key: &str, link: Link, full: ProbeReport, snap: Snapshot) -> Arc<Board> {
+        self.insert_board(key, link, full, snap, None).await
+    }
+
+    /// `insert`, the board's files under `root` (tests).
+    async fn insert_board(&self, key: &str, link: Link, full: ProbeReport, snap: Snapshot, root: Option<String>) -> Arc<Board> {
         let (stop, _) = watch::channel(false);
         let board = Arc::new(Board {
             key: key.to_string(),
@@ -590,6 +615,8 @@ impl Station {
             plans: Mutex::new(HashMap::new()),
             camera: Mutex::new(None),
             ground_tiles: std::sync::Mutex::new(None),
+            root,
+            state: std::sync::Mutex::new("connected"),
         });
         self.boards.write().await.insert(key.to_string(), board.clone());
         board
@@ -638,6 +665,7 @@ impl Station {
                 match me.refresh_board(&board, false).await {
                     Ok(snap) => {
                         if failures > 0 {
+                            board.set_state("connected");
                             me.events.board_event(&BoardEvent { board_key: board.key.clone(), state: "connected", error: None });
                         }
                         failures = 0;
@@ -646,6 +674,7 @@ impl Station {
                     Err(e) => {
                         failures += 1;
                         tracing::warn!(board = %board.key, failures, "refresh failed: {e}");
+                        board.set_state("lost");
                         me.events.board_event(&BoardEvent { board_key: board.key.clone(), state: "lost", error: Some(e.info()) });
                         if failures >= 2 {
                             me.reconnect(&board).await;
@@ -661,6 +690,7 @@ impl Station {
             Link::Ssh { target, cred, .. } => (target.clone(), cred.clone()),
             Link::Demo(_) => return,
         };
+        board.set_state("reconnecting");
         self.events.board_event(&BoardEvent { board_key: board.key.clone(), state: "reconnecting", error: None });
         match ssh::Session::connect(&target, &cred, &self.ssh_options).await {
             Ok(s) => {
@@ -695,7 +725,9 @@ impl Station {
                 (probe::merge(&full, &d.quick(tick)), probe::now_unix())
             }
             L::Ssh(session) => {
-                let quick = probe::run(&session, &Request::quick()).await?;
+                let mut q = Request::quick();
+                q.root = board.root.clone();
+                let quick = probe::run(&session, &q).await?;
                 let (mut full, full_at) = {
                     let d = board.data.lock().await;
                     (d.full.clone(), d.full_at)
@@ -703,7 +735,9 @@ impl Station {
                 let stale = full_at.map(|t| t.elapsed() >= timing.full_every).unwrap_or(true);
                 let reboot = full.as_ref().map(|f| probe::rebooted(f, &quick.report)).unwrap_or(true);
                 if force_full || stale || reboot || full.is_none() {
-                    let f = probe::run(&session, &Request::full()).await?;
+                    let mut fr = Request::full();
+                    fr.root = board.root.clone();
+                    let f = probe::run(&session, &fr).await?;
                     let mut d = board.data.lock().await;
                     d.full = Some(f.report.clone());
                     d.full_at = Some(Instant::now());
@@ -1005,12 +1039,15 @@ impl Station {
 
     // ─────────────────────────── on demand ───────────────────────────
 
-    async fn extras(&self, key: &str, req: Request) -> Result<ProbeReport> {
+    async fn extras(&self, key: &str, mut req: Request) -> Result<ProbeReport> {
         let b = self.board(key).await?;
         let session = match &*b.link.lock().await {
             Link::Ssh { session, .. } => session.clone(),
             Link::Demo(d) => return Ok(d.full()),
         };
+        if req.root.is_none() {
+            req.root = b.root.clone();
+        }
         Ok(probe::run(&session, &req).await?.report)
     }
 

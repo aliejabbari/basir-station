@@ -18,6 +18,7 @@ pub mod discovery;
 pub mod download;
 pub mod error;
 pub mod features;
+pub mod field;
 pub mod flash;
 pub mod fleet;
 pub mod gitsrc;

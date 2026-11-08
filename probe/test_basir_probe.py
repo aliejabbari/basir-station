@@ -148,3 +148,76 @@ class TwoConfigs(unittest.TestCase):
         self.assertTrue(c["has_position"])
         self.assertEqual((c["points"] > 0, c["under"]), (True, 0), "no tiles there")
         self.assertIn("error", bp.analyze_run(self.M + "/data/Kashan_2/frame_000001.jpg"))
+
+
+class HilDatasets(unittest.TestCase):
+    """BASIR Station HIL lists the datasets a serial-HIL config can replay: a frame table with its images, and
+    the maps and DEMs under its track, all read on the board (fixtures/make_field_board.py)."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "fixtures"))
+        import make_field_board
+        self.fb = make_field_board
+        self.root = tempfile.mkdtemp()
+        make_field_board.build(self.root)
+        bp.ROOT, bp.DEADLINE = os.path.realpath(self.root), None
+
+    def tearDown(self):
+        bp.ROOT = ""
+        import shutil
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def report(self, only=None):
+        b = bp.builds([])
+        return bp.hil_datasets(b, bp.data(b), bp.list_runs(b, "/home/vns"), only)
+
+    def test_every_dataset_with_its_map_and_dem(self):
+        M = self.fb.M
+        r = self.report()
+        by = {d["file"]: d for d in r["datasets"]}
+        kashan = by[M + "/data/Kashan_2/timestamps.txt"]
+        self.assertEqual((kashan["kind"], kashan["name"], kashan["images_dir"]), ("config", "Kashan_2", M + "/data/Kashan_2"))
+        self.assertEqual((kashan["rows"], kashan["images"], kashan["columns"], kashan["has_position"]), (60, 30, "logger", True))
+        self.assertAlmostEqual(kashan["t1"] - kashan["t0"], 59 * 0.2, places=3)
+        self.assertEqual(kashan["maps"][0]["path"], M + "/data/map/kashan")
+        self.assertEqual(kashan["maps"][0]["hit"], kashan["maps"][0]["points"], "every point of the track has its tile")
+        self.assertEqual([d["path"] for d in kashan["dems"]], [M + "/data/map/DEM/esfahan.tif"])
+        self.assertEqual(kashan["dems"][0]["hit"], kashan["dems"][0]["points"])
+        abyek = by[M + "/data/Abyek_1/timestamps.txt"]
+        self.assertEqual(abyek["kind"], "data")
+        self.assertEqual([m["path"] for m in abyek["maps"]], [M + "/data/map/Sattlite/merged_all"])
+        self.assertEqual([d["path"] for d in abyek["dems"]], [M + "/data/map/DEM/tehran_abyek_dem.tif"])
+        self.assertEqual(by[M + "/data/Varamin_3/timestamps.txt"]["dems"], [], "no DEM under Varamin")
+        self.assertEqual(by[M + "/data/Hadi_1/timestamps.txt"]["maps"], [], "no map tile under Hadi")
+        self.assertEqual(by[M + "/data/Empty_1/timestamps.txt"]["images"], 0)
+        session = by[self.fb.LOGGER + "/timestamps.txt"]
+        self.assertEqual((session["kind"], session["images"], session["serial_full_file"]), ("logger", 20, self.fb.LOGGER + "/serial_full.txt"))
+        self.assertEqual(session["maps"][0]["path"], M + "/data/map/Sattlite/merged_all")
+        # the maps and DEMs it found, the ones a config names marked
+        self.assertEqual(sorted((m["root"], m["named"]) for m in r["maps"]), [(M + "/data/map/Sattlite/merged_all", False), (M + "/data/map/kashan", True)])
+        self.assertEqual(sorted((d["path"], d["named"], d["box"] is not None) for d in r["dems"]), [
+            (M + "/data/map/DEM/esfahan.tif", True, True), (M + "/data/map/DEM/hadi.tif", False, True), (M + "/data/map/DEM/tehran_abyek_dem.tif", False, True)])
+        self.assertTrue(all("geo" not in d for d in r["dems"]))
+
+    def test_one_table_only_and_a_table_bp_cannot_replay(self):
+        M = self.fb.M
+        r = self.report({M + "/data/Abyek_1/timestamps.txt"})
+        self.assertEqual([d["name"] for d in r["datasets"]], ["Abyek_1"])
+        # a frame table without camera_unix is listed, said not to be one BASIR reads
+        self.fb.put(self.root, M + "/data/Old_1/timestamps.txt", "a\tb\n1\t2\n")
+        self.fb.put(self.root, M + "/data/Old_1/frame_000001.jpg", "j")
+        old = [d for d in self.report()["datasets"] if d["name"] == "Old_1"][0]
+        self.assertIsNone(old["columns"])
+        self.assertFalse(old["has_position"])
+
+    def test_the_whole_probe_answers(self):
+        import json as _json
+        import subprocess
+        out = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "basir_probe.py"), "--root", self.root,
+                              "--sections", "identity,services,builds,hil_datasets", "--budget-s", "60"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+        rep = _json.loads(out.stdout.decode("utf-8"))
+        self.assertNotIn("hil_datasets", rep["errors"])
+        self.assertGreaterEqual(len(rep["hil_datasets"]["datasets"]), 6)
+        self.assertNotIn("data", rep, "only the sections asked for")
+        self.assertNotIn("runs", rep)

@@ -19,6 +19,8 @@ Sections (--sections, comma separated; default identity,health,services,processe
   devices    serial ports, cameras and USB devices
   runs       recordings: run folders under every run_archive_root the configs name, and logger sessions
   runtime    what the running BASIR says it is doing (MOHAJER packets, loaded config, errors), from its log
+  hil_datasets  every dataset a serial-HIL config can replay (a frame table and its images), with the maps
+             and DEMs under each one's track
 Options:
   --deep              hash binaries and engines, read binary markers, run ldd
   --config PATH       the full text and parsed keys of one config (repeatable)
@@ -28,6 +30,7 @@ Options:
   --log PATH          the tail of a log file (repeatable); --log-lines N (default 200)
   --file PATH         the full text (up to 1 MB), md5, mode and owner of a small file (repeatable)
   --stat PATH         whether a path is on the board: a file (its size) or a folder (its entries) (repeatable)
+  --hil-dataset PATH  hil_datasets looks at this frame table only (repeatable)
   --root DIR          read the filesystem under DIR (tests); commands from DIR/_cmd/*.txt
   --selftest          run the parser tests and exit
 Python 3.6 or newer (JetPack 4 to 7), standard library only.
@@ -1896,6 +1899,197 @@ def coverage(d, tiles_root, dem_path, zoom=18, ring=4, samples=400):
     return out
 
 
+# ─────────────────────── the datasets a serial HIL can replay ───────────────────────
+
+HIL_TABLES = ("timestamps.txt", "timestamps_hil.txt")
+HIL_MAX_DATASETS = 60      # frame tables looked at, at most
+MAP_SCAN_DEPTH = 3         # levels under <moj>/data/map searched for tile trees and DEM files
+MAP_SCAN_DIRS = 4000       # folders looked at in that search, at most
+TRACK_POINTS = 400         # positions of a track the map is checked under (as --coverage)
+DEM_EXT = (".tif", ".tiff")
+
+
+def frame_columns(path):
+    """`logger` when a frame table has the camera_unix column BASIR's dataset reader takes (a logger
+    session's timestamps.txt, a dataset folder's, the timestamps_hil.txt made from a BASIR run), else None."""
+    head = (read_text(path, 65536) or "").split("\n", 1)[0].replace("\0", "").rstrip("\r").split("\t")
+    return "logger" if "camera_unix" in head else None
+
+
+def image_count(d):
+    """The images a dataset's folder holds (frame_*.jpg of a logger session, a frames/ folder's files)."""
+    return sum(1 for n in listdir(d) if n.lower().endswith(IMG_EXT))
+
+
+def is_tile_root(d):
+    """A z/x/y tile tree: a zoom folder (a number) holding column folders (numbers)."""
+    for z in listdir(d):
+        if z.isdigit() and 0 < int(z) <= 22 and isdir(d + "/" + z):
+            for x in listdir(d + "/" + z)[:4]:
+                if x.isdigit() and isdir(d + "/" + z + "/" + x):
+                    return True
+    return False
+
+
+def scan_maps(bases):
+    """Tile trees and DEM GeoTIFFs under `bases`, MAP_SCAN_DEPTH levels down; a tile tree is never walked into."""
+    roots, dems, seen = [], [], set()
+    todo = [(b.rstrip("/"), 0) for b in bases]
+    while todo and len(seen) < MAP_SCAN_DIRS and time_left():
+        d, depth = todo.pop(0)
+        if d in seen or not isdir(d):
+            continue
+        seen.add(d)
+        if is_tile_root(d):
+            roots.append(d)
+            continue
+        for n in listdir(d):
+            p = d + "/" + n
+            if n.lower().endswith(DEM_EXT) and isfile(p):
+                dems.append(p)
+            elif depth < MAP_SCAN_DEPTH and not n.startswith(".") and not n.isdigit() and isdir(p):
+                todo.append((p, depth + 1))
+    return roots, dems
+
+
+def tile_xy(lat, lon, zoom=18):
+    n = 2.0 ** zoom
+    return (int((lon + 180.0) / 360.0 * n),
+            int((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n))
+
+
+def hil_datasets(build_report, data_report, runs_report, only=None):
+    """Every dataset a serial-HIL config can replay on this board, each with the maps and DEMs under its track.
+
+    A dataset is a frame table with BASIR's camera_unix column and the images beside it: a folder under
+    <moj>/data (one or two levels down) with timestamps.txt and its images, a dataset a config names (data.file
+    and data.images_dir), a logger session (timestamps.txt and frame_*.jpg) and a BASIR run a HIL was made from
+    (timestamps_hil.txt and frames/). Maps are the tile trees and DEMs the GeoTIFFs under <moj>/data/map and
+    where the configs keep theirs. For each dataset the probe reads its table (rows, times, track) and, as
+    --coverage does, counts the track's points that have their z18 tile in each map and a DEM value in each DEM.
+    `only`: just these frame tables (a switch checks the one it writes). Read-only, within the time budget."""
+    moj = (build_report or {}).get("moj_dirs", [])
+    named_tiles, named_dems, cands, seen = [], [], [], set()
+
+    def add(f, images, kind):
+        f = f.rstrip("/")
+        if f in seen or (only and f not in only) or len(cands) >= HIL_MAX_DATASETS:
+            return
+        seen.add(f)
+        cands.append((f, images.rstrip("/"), kind))
+
+    for b in (build_report or {}).get("builds", []):
+        for c in b.get("configs", []):
+            kv = c.get("kv") or {}
+            for k, into in (("map.tiles_root", named_tiles), ("map.dem_path", named_dems)):
+                v = kv.get(k)
+                if v:
+                    p = resolve_cfg_path(v, b["path"]).rstrip("/")
+                    if p not in into:
+                        into.append(p)
+    for ds in (data_report or {}).get("datasets", []):
+        if ds.get("exists") and ds.get("images_dir") and ds.get("images_exist"):
+            add(ds["file"], ds["images_dir"], "config")
+    for m in moj:
+        level = [m + "/data"]
+        for _ in range(2):
+            nxt = []
+            for d in level:
+                for n in listdir(d):
+                    p = d + "/" + n
+                    if n.startswith(".") or n == "map" or not isdir(p):
+                        continue
+                    nxt.append(p)
+                    for t in HIL_TABLES:
+                        if isfile(p + "/" + t):
+                            add(p + "/" + t, p + "/frames" if isdir(p + "/frames") and not image_count(p) else p, "data")
+            level = nxt
+    for root in runs_report or []:
+        for e in root.get("runs", []):
+            f = e.get("files") or {}
+            if e.get("kind") == "logger" and f.get("timestamps.txt", 0) >= 400 and e.get("images", 0) > 0:
+                add(e["path"] + "/timestamps.txt", e["path"], "logger")
+            elif e.get("kind") == "basir" and isfile(e["path"] + "/timestamps_hil.txt") and isdir(e["path"] + "/frames"):
+                add(e["path"] + "/timestamps_hil.txt", e["path"] + "/frames", "basir_run")
+    bases = [m + "/data/map" for m in moj]
+    for p in named_tiles + named_dems:
+        parent = os.path.dirname(p)
+        if parent not in bases and parent.count("/") >= 2:
+            bases.append(parent)
+    found_roots, found_dems = scan_maps(bases)
+    maps = []
+    for r in named_tiles + found_roots:
+        if r not in [x["root"] for x in maps] and isdir(r):
+            info = tiles_info(r)
+            z = info["zooms"].get("18") or {}
+            maps.append({"root": r, "named": r in named_tiles, "zooms": sorted(int(k) for k in info["zooms"]),
+                         "x_min": z.get("x_min"), "x_max": z.get("x_max")})
+    dems = []
+    for p in named_dems + found_dems:
+        if p in [x["path"] for x in dems] or not isfile(p):
+            continue
+        g = tiff_geo(p)
+        dems.append({"path": p, "named": p in named_dems, "geo": g,
+                     "box": [g["lat0"] - g["height"] * g["dy"], g["lat0"], g["lon0"], g["lon0"] + g["width"] * g["dx"]] if g else None})
+    out = []
+    for f, images, kind in cands:
+        e = {"file": f, "images_dir": images, "kind": kind, "name": os.path.basename(os.path.dirname(f)),
+             "rows": 0, "images": 0, "t0": None, "t1": None, "has_position": False, "columns": None,
+             "serial_full_file": None, "box": None, "maps": [], "dems": []}
+        out.append(e)
+        if not time_left():
+            e["error"] = "budget"
+            continue
+        try:
+            e["columns"] = frame_columns(f)
+            e["images"] = image_count(images)
+            serial = os.path.dirname(f) + "/serial_full.txt"
+            if isfile(serial):
+                e["serial_full_file"] = serial
+            a = analyze_run(f, keep_track=TRACK_POINTS * 4)
+            if a.get("error"):
+                e["error"] = a["error"]
+            e["rows"], e["t0"], e["t1"] = a.get("rows", 0), a.get("t0"), a.get("t1")
+            track = a.get("track") or []
+            e["has_position"] = bool(track)
+            if not track:
+                continue
+            e["box"] = [a["lat_lo"], a["lat_hi"], a["lon_lo"], a["lon_hi"]]
+            pts = track[::max(1, len(track) // TRACK_POINTS)]
+            xs = [tile_xy(la, lo)[0] for la, lo in pts]
+            for m in maps:
+                if 18 not in m["zooms"] or (m["x_min"] is not None and (max(xs) < m["x_min"] or min(xs) > m["x_max"])):
+                    continue
+                have = {}
+                hit = 0
+                for la, lo in pts:
+                    k = tile_xy(la, lo)
+                    if k not in have:
+                        have[k] = exists("%s/18/%d/%d.png" % (m["root"], k[0], k[1]))
+                    hit += 1 if have[k] else 0
+                if hit:
+                    e["maps"].append({"path": m["root"], "points": len(pts), "hit": hit})
+            for d in dems:
+                g, bx = d["geo"], d["box"]
+                if not g or e["box"][1] < bx[0] or e["box"][0] > bx[1] or e["box"][3] < bx[2] or e["box"][2] > bx[3]:
+                    continue
+                sample = pts[::4]
+                hit = 0
+                for la, lo in sample:
+                    v = dem_value(d["path"], g, la, lo)
+                    if v is not None and (g["nodata"] is None or v != g["nodata"]):
+                        hit += 1
+                if hit:
+                    e["dems"].append({"path": d["path"], "points": len(sample), "hit": hit})
+            e["maps"].sort(key=lambda x: (-x["hit"], x["path"]))
+            e["dems"].sort(key=lambda x: (-x["hit"], x["path"]))
+        except Exception as ex:  # one unreadable dataset must not hide the others
+            e["error"] = "%s: %s" % (type(ex).__name__, str(ex)[:200])
+    for d in dems:
+        d.pop("geo", None)
+    return {"datasets": out, "maps": maps, "dems": dems}
+
+
 # ───────────────────────────── what BASIR is doing now ─────────────────────────────
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2123,6 +2317,7 @@ def main(argv=None):
     ap.add_argument("--file", action="append", default=[])
     ap.add_argument("--size", action="append", default=[])
     ap.add_argument("--stat", action="append", default=[])
+    ap.add_argument("--hil-dataset", action="append", default=[])
     ap.add_argument("--budget-s", type=float, default=40.0)
     ap.add_argument("--root", default="")
     ap.add_argument("--selftest", action="store_true")
@@ -2145,7 +2340,7 @@ def main(argv=None):
             rep["errors"][name] = "%s: %s" % (type(e).__name__, str(e)[:300])
             rep[name] = None
 
-    need_units = any(s in want for s in ("services", "builds", "data", "runs", "runtime"))
+    need_units = any(s in want for s in ("services", "builds", "data", "runs", "runtime", "hil_datasets"))
     for name, fn in (("identity", identity), ("health", health), ("processes", processes),
                      ("devices", devices)):
         if name in want:
@@ -2153,7 +2348,7 @@ def main(argv=None):
     if need_units:
         section("services", services)
     units = (rep.get("services") or {}).get("units", [])
-    if any(s in want for s in ("builds", "data", "runs")):
+    if any(s in want for s in ("builds", "data", "runs", "hil_datasets")):
         section("builds", builds, units)
     if "runtime" in want:
         section("runtime", runtime, (rep.get("services") or {}).get("units", []))
@@ -2164,6 +2359,11 @@ def main(argv=None):
     if "runs" in want:
         home = (rep.get("identity") or {}).get("home") or who()[1]
         section("runs", list_runs, rep.get("builds"), home)
+    if "hil_datasets" in want:
+        home = (rep.get("identity") or {}).get("home") or who()[1]
+        dr = rep.get("data") if "data" in want else data(rep.get("builds"))
+        rr = rep.get("runs") if "runs" in want else list_runs(rep.get("builds"), home)
+        section("hil_datasets", hil_datasets, rep.get("builds"), dr, rr, set(p.rstrip("/") for p in a.hil_dataset))
     for name in ("services", "builds"):
         if name not in want and name in rep and name not in rep["errors"]:
             del rep[name]

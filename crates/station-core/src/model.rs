@@ -37,6 +37,9 @@ pub struct ProbeReport {
     pub sizes: Option<Vec<DirSize>>,
     /// Paths looked at with `--stat` (a recording, map and DEM before a serial-HIL config names them).
     pub stats: Option<Vec<PathStat>>,
+    /// Every dataset a serial-HIL config can replay, with the maps and DEMs under each (section `hil_datasets`,
+    /// what BASIR Station HIL offers).
+    pub hil_datasets: Option<HilDatasets>,
     pub elapsed_ms: u64,
     pub truncated: bool,
 }
@@ -829,6 +832,79 @@ pub struct Coverage {
     /// The sampled route, [lat, lon] (a few hundred points), to draw and to send the map along.
     pub track: Vec<[f64; 2]>,
     pub error: Option<String>,
+}
+
+/// The datasets on a board a serial-HIL config can replay (probe section `hil_datasets`): a frame table with BASIR's
+/// `camera_unix` column and its images, and for each the maps and DEMs that hold its track.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HilDatasets {
+    pub datasets: Vec<HilDatasetInfo>,
+    /// Tile trees found (the configs' own and those under `<moj>/data/map`).
+    pub maps: Vec<HilMapInfo>,
+    /// DEM GeoTIFFs found, with their box.
+    pub dems: Vec<HilDemInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HilDatasetInfo {
+    /// The frame table (`data.file`).
+    pub file: String,
+    pub images_dir: String,
+    /// `data` (a folder under `<moj>/data`), `config` (a config names it), `logger` (a logger session) or
+    /// `basir_run` (a BASIR run a HIL was made from).
+    pub kind: String,
+    /// The folder the table is in.
+    pub name: String,
+    pub rows: u64,
+    pub images: u64,
+    pub t0: Option<f64>,
+    pub t1: Option<f64>,
+    pub has_position: bool,
+    /// `logger`: the table has the `camera_unix` column BASIR's dataset reader takes.
+    pub columns: Option<String>,
+    /// The session's MOHAJER serial log beside the table, if there is one.
+    pub serial_full_file: Option<String>,
+    /// [lat_lo, lat_hi, lon_lo, lon_hi] of its track.
+    #[serde(rename = "box")]
+    pub bbox: Option<Vec<f64>>,
+    /// Maps with at least one point of the track under a z18 tile, the most covering first.
+    pub maps: Vec<CoverHit>,
+    /// DEMs with a value under at least one sampled point, the most covering first.
+    pub dems: Vec<CoverHit>,
+    /// Why it was not read (`budget`: the probe ran out of time first).
+    pub error: Option<String>,
+}
+
+/// How much of a track one map (or DEM) holds: `hit` of `points` sampled points.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CoverHit {
+    pub path: String,
+    pub points: u64,
+    pub hit: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HilMapInfo {
+    pub root: String,
+    /// A config of the board names it.
+    pub named: bool,
+    pub zooms: Vec<u32>,
+    pub x_min: Option<i64>,
+    pub x_max: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HilDemInfo {
+    pub path: String,
+    pub named: bool,
+    /// [lat_lo, lat_hi, lon_lo, lon_hi]; none: not a GeoTIFF the probe reads.
+    #[serde(rename = "box")]
+    pub bbox: Option<Vec<f64>>,
 }
 
 /// A folder's size as `--size` measures it: what deleting it frees.

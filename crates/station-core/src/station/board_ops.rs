@@ -172,7 +172,7 @@ fn key_users(profiles: &[Profile]) -> Vec<String> {
 }
 
 /// This computer's agent and its usual key files (first two): what a key login may use.
-fn key_credentials() -> Vec<Credential> {
+pub(crate) fn key_credentials() -> Vec<Credential> {
     let mut v = Vec::new();
     if cfg!(windows) || std::env::var_os("SSH_AUTH_SOCK").is_some() {
         v.push(Credential::Agent);
@@ -183,7 +183,15 @@ fn key_credentials() -> Vec<Credential> {
     v
 }
 
-const IDENTIFY: &str = "tr -d '\\000' < /proc/device-tree/model 2>/dev/null; echo; hostname; tr -d '\\000' < /proc/device-tree/serial-number 2>/dev/null; echo";
+/// The board's model and serial (its device tree) and hostname, one per line: read without sudo.
+pub(crate) const IDENTIFY: &str = "tr -d '\\000' < /proc/device-tree/model 2>/dev/null; echo; hostname; tr -d '\\000' < /proc/device-tree/serial-number 2>/dev/null; echo";
+
+/// `IDENTIFY`'s answer: (model, hostname, serial), each none when empty.
+pub(crate) fn parse_identify(text: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut lines = text.lines().map(|l| l.trim().to_string());
+    let nz = |s: Option<String>| s.filter(|x| !x.is_empty());
+    (nz(lines.next()), nz(lines.next()), nz(lines.next()))
+}
 
 async fn key_login(ip: Ipv4Addr, port: u16, users: &[String], creds: &[Credential], via: Option<&LocalNet>) -> Option<Identified> {
     let opts = ssh::Options { connect_timeout: Duration::from_secs(3), auth_timeout: Duration::from_secs(4), keepalive: Duration::from_secs(5) };
@@ -201,8 +209,7 @@ async fn key_login(ip: Ipv4Addr, port: u16, users: &[String], creds: &[Credentia
             let out = s.exec(IDENTIFY, None, Duration::from_secs(5)).await;
             s.close().await;
             let text = out.map(|o| o.stdout_text()).unwrap_or_default();
-            let mut lines = text.lines().map(|l| l.trim().to_string());
-            let nz = |s: Option<String>| s.filter(|x| !x.is_empty());
+            let (model, hostname, serial) = parse_identify(&text);
             return Some(Identified {
                 user: user.clone(),
                 auth: if matches!(cred, Credential::Agent) { "agent".into() } else { "key".into() },
@@ -210,9 +217,9 @@ async fn key_login(ip: Ipv4Addr, port: u16, users: &[String], creds: &[Credentia
                     Credential::KeyFile { path, .. } => Some(path.display().to_string()),
                     _ => None,
                 },
-                model: nz(lines.next()),
-                hostname: nz(lines.next()),
-                serial: nz(lines.next()),
+                model,
+                hostname,
+                serial,
             });
         }
     }
