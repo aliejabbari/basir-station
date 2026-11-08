@@ -811,11 +811,12 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
             };
             let git_text = show(rel, &inp.commit.commit).unwrap_or_default();
             let m = provision::merge_cfg(&board_text, &git_text, &short);
-            // a matcher section without `enabled = false` turns that matcher on in the flight config
-            let on = provision::sections_turned_on(&m.text, &m.appended);
-            if !on.is_empty() {
-                notes.push(note("build.merge_matcher", json!({"file": rel, "sections": on})));
+            // a matcher the flight config did not have comes in switched off (merge_cfg); say which
+            let off: Vec<&String> = m.appended.iter().filter(|s| s.starts_with("matcher.")).collect();
+            if !off.is_empty() {
+                notes.push(note("build.merge_matcher", json!({"file": rel, "sections": off})));
             }
+            debug_assert!(provision::sections_turned_on(&m.text, &m.appended).is_empty());
             merges.push(MergeItem { rel: rel.clone(), appended: m.appended, differing: m.differing, diff: m.diff, board_md5: md5, text: m.text });
         }
         for c in &carry_items {

@@ -194,6 +194,34 @@ fn section_blocks(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A `[matcher.N]` block with `enabled = false`: its own `enabled` line set to false, or one added
+/// under the header.
+fn matcher_off(block: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for (i, l) in block.split_inclusive('\n').enumerate() {
+        let t = l.trim_start();
+        let key = t.split(['=', ' ', '\t']).next().unwrap_or("");
+        if !done && key == "enabled" && !t.starts_with('#') {
+            let indent = &l[..l.len() - t.len()];
+            out.push_str(&format!("{indent}enabled           = false   # off as added; BASIR Station does not switch a new matcher on\n"));
+            done = true;
+            continue;
+        }
+        out.push_str(l);
+        if i == 0 && !l.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !done {
+        let mut lines = out.splitn(2, '\n');
+        let head = lines.next().unwrap_or("");
+        let rest = lines.next().unwrap_or("");
+        out = format!("{head}\nenabled           = false   # off as added; BASIR Station does not switch a new matcher on\n{rest}");
+    }
+    out.trim_end().to_string()
+}
+
 /// The board's config with every section that git's version has and the board's lacks appended
 /// (the board's file is the real flight config: its keys are never changed).
 pub fn merge_cfg(board: &str, git: &str, short: &str) -> CfgMerge {
@@ -210,7 +238,12 @@ pub fn merge_cfg(board: &str, git: &str, short: &str) -> CfgMerge {
             text.push('\n');
         }
         text.push_str(&format!("\n# [{name}] added from git {short} by BASIR Station (the board's other sections are its own)\n"));
-        text.push_str(block.trim_end());
+        if name.starts_with("matcher.") {
+            // a matcher the flight config did not run comes in switched off: turning it on is a decision
+            text.push_str(&matcher_off(block.trim_end()));
+        } else {
+            text.push_str(block.trim_end());
+        }
         text.push('\n');
         appended.push(name);
     }
@@ -733,6 +766,13 @@ mod tests {
         assert!(m.text.starts_with(board), "the board's file is kept as it is");
         assert!(m.text.contains("\n[poori]\nenabled = false\nbaud = 115200\n"));
         assert!(m.text.contains("added from git 4b72589"));
+        // a matcher the board did not run comes in off, with or without its own enabled line
+        assert!(sections_turned_on(&m.text, &m.appended).is_empty(), "{}", m.text);
+        assert_eq!(crate::cfg::parse(&m.text).kv["matcher.2.enabled"], "false");
+        let on = merge_cfg(board, "[matcher.3]\nenabled = true\ntype = sift\n", "x");
+        assert!(sections_turned_on(&on.text, &on.appended).is_empty(), "{}", on.text);
+        assert_eq!(crate::cfg::parse(&on.text).kv["matcher.3.type"], "sift");
+        assert!(crate::cfg::parse(&on.text).duplicates.is_empty());
         let p = crate::cfg::parse(&m.text);
         assert_eq!(p.kv["map.lens_cx"], "745.5");
         assert_eq!(p.kv["poori.baud"], "115200");
