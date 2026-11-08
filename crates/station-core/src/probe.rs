@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn script_is_embedded() {
         assert!(SCRIPT.contains("PROBE_VERSION"));
-        assert_eq!(script_version(), "1.1.0");
+        assert_eq!(script_version(), "1.1.1");
         assert!(SCRIPT.starts_with("#!/usr/bin/env python3"));
     }
 }
