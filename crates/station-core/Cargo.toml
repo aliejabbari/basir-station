@@ -19,6 +19,7 @@ russh-sftp = "3"
 if-addrs = "0.15"
 md5 = "0.7"
 crc32fast = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "process"] }
