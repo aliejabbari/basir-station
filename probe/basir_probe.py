@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 
-PROBE_VERSION = "1.1.0"
+PROBE_VERSION = "1.1.1"
 SCHEMA = 1
 
 ROOT = ""            # --root, for tests
@@ -844,7 +844,7 @@ CLASS_MARKERS = ("LomaTrtMatcher", "LomaMatcher", "RediTrtMatcher", "LightGlueMa
                  "nvarguscamerasrc", "LightGlueDecoupleOnnxRunner")
 KEY_SECTIONS = {"data", "map", "processing", "streamer", "hil_serial", "matcher", "ground_speed", "masih",
                 "hil_camera_serial", "ui_serial", "classical", "pipeline", "smart_crop", "replay", "agl",
-                "camera", "serial", "output", "logging", "frame_log", "redi", "loma"}
+                "camera", "serial", "output", "logging", "frame_log", "redi", "loma", "poori"}
 LIT_RE = re.compile(rb"(?<=\x00)([a-z][a-z0-9_]{1,40}(?:\.[a-z0-9_]{1,60}){1,2})(?=\x00)")
 WORD_RE = re.compile(rb"(?<=\x00)([a-z][a-z0-9_]{2,60})(?=\x00)")
 LIB_RE = re.compile(rb"(?<=\x00)(lib[A-Za-z0-9_+.-]{1,80}\.so(?:\.[0-9a-z.]+)?)(?=\x00)")
