@@ -27,6 +27,7 @@ pub mod maptransfer;
 pub mod model;
 pub mod probe;
 pub mod provision;
+pub mod provisioner;
 pub mod readiness;
 pub mod recordings;
 pub mod restore;

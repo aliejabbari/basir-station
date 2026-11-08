@@ -162,7 +162,7 @@ pub fn commands(remote: &str, units_hint: &str) -> Vec<String> {
         format!("sudo tar -I zstd -xpf {remote} -C /{excl}"),
         format!("python3 basir_restore.py verify {remote} /"),
         "ln -sfn <build> ~/Desktop/moj/Basir_HIL".to_string(),
-        format!("sudo systemctl daemon-reload && sudo systemctl enable {units_hint} && sudo systemctl restart basir-bridge basir-hil"),
+        format!("sudo systemctl daemon-reload && sudo systemctl enable {units_hint} && sudo sh -c 'timeout 5 systemctl stop basir-bridge || systemctl kill --signal=SIGKILL basir-bridge; systemctl start basir-bridge; systemctl restart basir-hil'"),
     ]
 }
 
@@ -240,6 +240,29 @@ async fn own_parents(session: &Session, spec: &Spec, rq: &str, root_q: &str, roo
             }
             as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
         }
+    }
+    Ok(())
+}
+
+/// The user's folders the archive filled: chown -R where anything inside is someone else's.
+async fn hand_back(session: &Session, spec: &Spec, root: &str, moj: &str, build: &str) -> Result<()> {
+    let user = &spec.user;
+    if !matches!(spec.root_access, Root::Sudo(_)) || user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Ok(());
+    }
+    let home = format!("/home/{user}");
+    let mut dirs: Vec<String> = crate::provision::home_folders(&home).into_iter().map(|d| format!("{root}{d}")).collect();
+    if !moj.is_empty() && !build.is_empty() {
+        dirs.push(format!("{root}{moj}/{build}"));
+    }
+    let mut cmd = String::from("set -e; ");
+    for d in &dirs {
+        let q = shell_quote(d);
+        cmd.push_str(&format!("if [ -d {q} ] && [ ! -L {q} ] && [ -n \"$(find {q} ! -user {user} -print -quit 2>/dev/null)\" ]; then chown -R {user}: {q}; echo {q}; fi; "));
+    }
+    let out = as_root(session, &spec.root_access, &cmd, Duration::from_secs(1800)).await?;
+    for l in out.lines().filter(|l| !l.trim().is_empty()) {
+        tracing::info!(folder = %l.trim(), "handed back to {user} after the restore");
     }
     Ok(())
 }
@@ -470,6 +493,9 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     as_root(session, &spec.root_access, &cmd, Duration::from_secs(3600)).await?;
     p.bytes = total;
     report(p);
+    // an archive made with sudo carries root's folders in the user's home (~/hil_bench, ~/Desktop/moj/libs
+    // were root's on the first A603): they are handed back, the whole folder when anything in it is not the user's
+    hand_back(session, spec, &root, &moj, &build_name).await?;
 
     // 5. every file at its size
     set_phase(p, "verify", p.files_total);
@@ -489,6 +515,14 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     set_phase(p, "enable", 0);
     report(p);
     if !build_name.is_empty() && !moj.is_empty() {
+        // the files the units append to, made as the user first: systemd would make missing ones as root,
+        // and the run script's own `>>` into them would then be refused
+        let d = shell_quote(&format!("{root}{moj}/{build_name}/run_outputs/service_logs"));
+        let logs = format!("d={d}; mkdir -p \"$d\" && for f in basir_service.log masih_bridge.log; do [ -e \"$d/$f\" ] || {{ : > \"$d/.$f.station-new\" && mv \"$d/.$f.station-new\" \"$d/$f\"; }}; done");
+        let r = session.exec(&logs, None, Duration::from_secs(30)).await?;
+        if !r.ok() {
+            tracing::warn!("service logs: {}", r.stderr_text().trim());
+        }
         let dir = shell_quote(&format!("{root}{moj}"));
         let b = shell_quote(&build_name);
         let link = format!("cd {dir} && ln -sfn {b} Basir_HIL && echo \"$(date '+%F %T') -> {build_name} (restored from {} by BASIR Station)\" >> basir_symlink_history.txt", a.name.replace(['"', '$', '`', '\\'], ""));
@@ -500,7 +534,9 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     if spec.enable_units {
         let mine: Vec<&str> = ["basir-bridge.service", "basir-hil.service"].into_iter().filter(|u| units.iter().any(|x| x == u)).collect();
         if !mine.is_empty() {
-            let cmd = format!("systemctl daemon-reload && systemctl enable {} && (systemctl restart basir-bridge.service 2>/dev/null; systemctl restart basir-hil.service)", mine.join(" "));
+            // an older bridge deadlocks on SIGTERM: 5 s to stop, then killed (it is only the web UI bridge)
+            let bridge = if mine.contains(&"basir-bridge.service") { format!("{}; ", crate::provision::bridge_restart_cmd("basir-bridge.service")) } else { String::new() };
+            let cmd = format!("systemctl daemon-reload && systemctl enable {} && ({bridge}systemctl restart basir-hil.service)", mine.join(" "));
             as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
         }
     }

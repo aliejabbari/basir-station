@@ -130,7 +130,12 @@ impl Station {
     }
 
     pub async fn root_job(&self, id: &str) -> Option<JobProgress> {
-        self.root_jobs.lock().await.get(id).cloned()
+        let j = self.root_jobs.lock().await.get(id).cloned();
+        match j {
+            Some(j) => Some(j),
+            // the set-up jobs on a board report the same way
+            None => self.provision_job(id).await,
+        }
     }
 
     /// Jetsons in recovery mode on this computer's USB (cheap: sysfs only).
