@@ -48,6 +48,8 @@ function checkFix(c: Check, s: Snapshot): { label: string; action: Action } | nu
   }
   if (c.id === "power" && c.state === "warn" && typeof c.params.best === "string") return { label: "power", action: { kind: "set_power_mode", mode: c.params.best } };
   if (c.id === "clock" && c.state === "warn") return { label: "clock", action: { kind: "set_clock" } };
+  // more than the two configs in the active build: set the rest aside (never deleted)
+  if (c.id === "configs" && c.state === "warn" && Number(c.params.extras ?? 0) > 0 && typeof c.params.build === "string") return { label: "tidy", action: { kind: "tidy_configs", builds: [c.params.build] } };
   void s;
   return null;
 }
@@ -133,7 +135,7 @@ function Checks({ s, boardKey }: { s: Snapshot; boardKey: string }) {
               </div>
               {fix && (
                 <Button size="sm" onClick={() => requestAction(boardKey, fix.action)}>
-                  {fix.label === "power" ? i18n.fill(t.status.fixPower, { mode: String(c.params.best) }) : fix.label === "clock" ? t.status.fixClock : fix.label === "restart" ? t.status.restart : t.status.start}
+                  {fix.label === "power" ? i18n.fill(t.status.fixPower, { mode: String(c.params.best) }) : fix.label === "clock" ? t.status.fixClock : fix.label === "tidy" ? t.status.fixTidy : fix.label === "restart" ? t.status.restart : t.status.start}
                 </Button>
               )}
             </li>

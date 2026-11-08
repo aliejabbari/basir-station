@@ -241,6 +241,12 @@ export class DemoProv implements ProvBackend {
         "build/basir_poori_tool --selftest",
       ],
       notes: state === "build" ? [{ code: "build.config_moved", params: { file: "run_basir_hil.sh", from: this.running, to: build } }, ...(c.short === "7948b22" ? [] : [{ code: "build.bridge_slow_stop", params: { build } }])] : [], problems: [],
+      // the new build's config folder: its flight config, the serial HIL config made from it, its run config
+      configs: state !== "build" ? null : {
+        keep: ["serial_hil_dataset.cfg", "serial_hil_imx_flight.cfg", "serial_hil_python_like.cfg"], flight: "serial_hil_imx_flight.cfg", hil: "serial_hil_dataset.cfg", hil_why: null,
+        archive: `${MOJ}/.config_archive/${build}_${new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15)}`,
+        archived: ["abyek_loma_nano.cfg", "abyek_rgb_full.cfg", "hil_camera_serial.cfg", "kashan2_gps_north.cfg", "kashan_loma_nano.cfg", "kashan_rgb_full.cfg", "mostafalogger_rgb.cfg", "python_like_raymon2.cfg", "serial_hil_imx_camera.cfg", "varamin_minima_lg_512_fp16.cfg"],
+      },
     };
   };
 
@@ -267,7 +273,7 @@ export class DemoProv implements ProvBackend {
       ["upload", [`  ${b}.tar.zst (96.4 MB) from /home/jabbari/BASIR_HIL`, "  sent and checked (SHA-256)"], 2600],
       ["prepare", [`  ${from} copied without build/, build_try/, run_outputs/ (rsync)`], 1400],
       ["source", [], 800],
-      ["carry", ["  config/serial_hil_python_like.cfg kept from " + from, `  run_basir_hil.sh kept from ${from} (CONFIG= now in the new build)`, "  config/serial_hil_imx_flight.cfg: the board's file with [poori] from git", "  deploy/CMakeLists.jetson.txt -> CMakeLists.txt", `  DEPLOYED_COMMIT ${plan.commit.commit}`], 1200],
+      ["carry", ["  config/serial_hil_python_like.cfg kept from " + from, `  run_basir_hil.sh kept from ${from} (CONFIG= now in the new build)`, "  config/serial_hil_imx_flight.cfg: the board's file with [poori] from git", "  config/serial_hil_dataset.cfg made from the flight config (the recording's frames, the live camera off)", `  config/: serial_hil_dataset.cfg, serial_hil_imx_flight.cfg, serial_hil_python_like.cfg; 52 set aside in ${plan.configs?.archive ?? ""}`, "  deploy/CMakeLists.jetson.txt -> CMakeLists.txt", `  DEPLOYED_COMMIT ${plan.commit.commit}`], 1200],
       ["configure", ["  -- The CXX compiler identification is GNU 11.4.0", "  -- Found CUDAToolkit: /home/vns/hil_bench/trt/cuda-12.6/include (found version \"12.6.68\")", "  -- Found OpenCV: /home/vns/Desktop/moj/libs/opencv-4.8.0 (found version \"4.8.0\")", "  -- GDAL 3.4.1: DEM support on", "  -- Configuring done (6.2s)", "  -- Generating done (0.3s)"], 2600],
       ["check", ["  flags: BASIR_HAS_CLASSICAL BASIR_HAS_DEM BASIR_HAS_GDAL BASIR_HAS_LOMA BASIR_HAS_REDI"], 700],
       ["compile", make, 6500],

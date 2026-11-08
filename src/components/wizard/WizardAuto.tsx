@@ -834,6 +834,27 @@ function BuildPlanView({ plan }: { plan: BuildPlan }) {
               ))}
             </div>
           )}
+          {plan.configs && (
+            <div data-section="build-configs">
+              <div className="text-[12.5px] font-medium">{p.build.configs}</div>
+              <div className="text-[12px]">
+                <BidiText text={fill(p.build.configsKeep, { keep: joinList(lang, plan.configs.keep), n: f.int(plan.configs.archived.length), archive: plan.configs.archive.replace(/^\/home\/[^/]+\//, "~/") })} />
+              </div>
+              {plan.configs.hil ? (
+                <Row state="ok">
+                  <BidiText text={fill(p.build.hilMade, { hil: plan.configs.hil, flight: plan.configs.flight ?? "—" })} />
+                </Row>
+              ) : (
+                <Row state="warn">{p.build.hilWhy[plan.configs.hil_why ?? ""] ?? plan.configs.hil_why}</Row>
+              )}
+              {plan.configs.archived.length > 0 && (
+                <details className="mt-1 text-[12px]">
+                  <summary className="cursor-pointer text-muted">{f.int(plan.configs.archived.length)}</summary>
+                  <pre dir="ltr" className="mt-1 max-h-40 overflow-auto rounded bg-bg/70 p-2 font-mono text-[11px] text-muted">{plan.configs.archived.join("\n")}</pre>
+                </details>
+              )}
+            </div>
+          )}
           {plan.git_changed > 0 && (
             <details className="text-[12px]">
               <summary className="cursor-pointer text-muted">{fill(p.build.gitChanged, { n: f.int(plan.git_changed) })}</summary>

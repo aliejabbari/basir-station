@@ -398,6 +398,7 @@ export class DemoWizard {
         ["list", 0, 4, 0],
         ["extract", 15.4e9, 14, 0],
         ["verify", 0, 6, 0],
+        ["configs", 0, 3, 0],
         ["enable", 0, 3, 0],
       ];
       for (const [phase, total, n, rate] of phases) {
@@ -409,7 +410,7 @@ export class DemoWizard {
       }
       this.done.add("basir");
       this.done.add("services_installed");
-      emit({ ...base, state: "done", phase: "enable", bytes: 1, bytes_total: 1, meta: "Basir_HIL -> Basir_HIL_06314e5 · md5 be0d317260272c6229ee5e2944188833", verified: 1, sent: 1 });
+      emit({ ...base, state: "done", phase: "enable", bytes: 1, bytes_total: 1, meta: "Basir_HIL -> Basir_HIL_06314e5 · md5 be0d317260272c6229ee5e2944188833 · configs: serial_hil_imx_flight.cfg + serial_hil_dataset.cfg (made), 54 set aside", verified: 1, sent: 1 });
     })();
     return id;
   };

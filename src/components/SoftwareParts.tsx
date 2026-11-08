@@ -1,6 +1,6 @@
 import clsx from "clsx";
-import { ArrowLeftRight, Check, CheckCircle2, CircleAlert, FileText, GitCompareArrows, Minus, PenLine, Play, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowLeftRight, Check, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, FileText, GitCompareArrows, Minus, PenLine, Play, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
@@ -9,24 +9,63 @@ import type { CfgDiff, Comparison, Compatibility, ConfigSummary, Snapshot } from
 import { ConfigSettingsForm } from "./ConfigSettings";
 import { Badge, Button, Card, inputCls, Mono, Segmented, Switch, Td, Th } from "./ui";
 
-/** The config text, one row per line: comments dimmed, keys and values set apart, problems marked. */
-export function ConfigText({ text, unknown, duplicates, missingPaths }: { text: string; unknown: Set<string>; duplicates: Set<string>; missingPaths: Set<string> }) {
+/** The lines holding `q` (any case). */
+export function matchLines(text: string, q: string): number[] {
+  const n = q.trim().toLowerCase();
+  if (!n) return [];
+  const out: number[] = [];
+  text.split("\n").forEach((l, i) => {
+    if (l.toLowerCase().includes(n)) out.push(i);
+  });
+  return out;
+}
+
+/** `text` with every `q` in it marked. */
+function marked(text: string, q: string): React.ReactNode {
+  const n = q.trim().toLowerCase();
+  if (!n || !text.toLowerCase().includes(n)) return text;
+  const out: React.ReactNode[] = [];
+  let i = 0;
+  const low = text.toLowerCase();
+  while (i < text.length) {
+    const j = low.indexOf(n, i);
+    if (j < 0) {
+      out.push(text.slice(i));
+      break;
+    }
+    if (j > i) out.push(text.slice(i, j));
+    out.push(<mark key={j} className="rounded-sm bg-warn/30 text-fg">{text.slice(j, j + n.length)}</mark>);
+    i = j + n.length;
+  }
+  return out;
+}
+
+/** The config text, one row per line: comments dimmed, keys and values set apart, problems marked, search hits
+ * marked (the current one scrolled into view). It fills the height its parent gives it. */
+export function ConfigText({ text, unknown, duplicates, missingPaths, query = "", current = -1 }: { text: string; unknown: Set<string>; duplicates: Set<string>; missingPaths: Set<string>; query?: string; current?: number }) {
   const lines = text.split("\n");
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (current < 0) return;
+    const el = box.current?.querySelector<HTMLElement>(`[data-line="${current}"]`);
+    el?.scrollIntoView({ block: "center" });
+  }, [current]);
   let section = "";
   return (
-    <div className="max-h-[620px] overflow-auto rounded-lg border border-line bg-bg/60 py-2 text-[12.5px] leading-[1.7]" dir="ltr">
+    <div ref={box} className="h-full overflow-auto bg-bg/60 py-1 text-[12.5px] leading-[1.65]" dir="ltr" data-section="config-text">
       {lines.map((raw, i) => {
         const line = raw.trim();
         let body: React.ReactNode;
         let mark: "unknown" | "dup" | "missing" | null = null;
+        const m = (x: string) => marked(x, query);
         if (!line) body = <span>&nbsp;</span>;
-        else if (line.startsWith("#") || line.startsWith(";")) body = <span className="text-dim italic">{raw}</span>;
+        else if (line.startsWith("#") || line.startsWith(";")) body = <span className="text-dim italic">{m(raw)}</span>;
         else if (line.startsWith("[") && line.endsWith("]")) {
           section = line.slice(1, -1).trim();
-          body = <span className="font-semibold text-accent">{raw}</span>;
+          body = <span className="font-semibold text-accent">{m(raw)}</span>;
         } else {
           const eq = raw.indexOf("=");
-          if (eq < 0) body = <span>{raw}</span>;
+          if (eq < 0) body = <span>{m(raw)}</span>;
           else {
             const key = raw.slice(0, eq);
             const rest = raw.slice(eq + 1);
@@ -43,10 +82,10 @@ export function ConfigText({ text, unknown, duplicates, missingPaths }: { text: 
             else if (missingPaths.has(value.trim())) mark = "missing";
             body = (
               <>
-                <span className={clsx(mark === "unknown" ? "text-warn line-through decoration-warn/60" : "text-info")}>{key}</span>
+                <span className={clsx(mark === "unknown" ? "text-warn line-through decoration-warn/60" : "text-info")}>{m(key)}</span>
                 <span className="text-dim">=</span>
-                <span className={clsx(mark === "missing" ? "text-crit" : "text-fg")}>{value}</span>
-                {comment && <span className="text-dim italic">{comment}</span>}
+                <span className={clsx(mark === "missing" ? "text-crit" : "text-fg")}>{m(value)}</span>
+                {comment && <span className="text-dim italic">{m(comment)}</span>}
               </>
             );
           }
@@ -54,14 +93,16 @@ export function ConfigText({ text, unknown, duplicates, missingPaths }: { text: 
         return (
           <div
             key={i}
+            data-line={i}
             className={clsx(
               "cfg-line flex gap-3 whitespace-pre px-2 font-mono",
               mark === "unknown" && "bg-warn-soft",
               mark === "dup" && "bg-info-soft",
               mark === "missing" && "bg-crit-soft",
+              i === current && "bg-accent-soft",
             )}
           >
-            <span className="w-8 shrink-0 select-none text-end text-dim/70">{i + 1}</span>
+            <span className="w-9 shrink-0 select-none text-end text-dim/70">{i + 1}</span>
             <span className="min-w-0">{body}</span>
           </div>
         );
@@ -203,52 +244,96 @@ function useConfigText(boardKey: string, summary: ConfigSummary, wanted: boolean
   return { full, loading };
 }
 
-/** The config the operator opened: its settings (the default) or its text, and making it active. */
-export function ConfigViewer({ s, boardKey, summary }: { s: Snapshot; boardKey: string; summary: ConfigSummary }) {
-  const { t } = useI18n();
+export type ViewerTab = "settings" | "text";
+
+/** The config the operator opened: its settings or its text (the tab its card asked for), and making it active.
+ * One header row holds its name, its role, its build, the tabs and, on the text, the search. */
+export function ConfigViewer({ s, boardKey, summary, tab, onTab, role }: { s: Snapshot; boardKey: string; summary: ConfigSummary; tab: ViewerTab; onTab: (t: ViewerTab) => void; role?: "flight" | "serial_hil" | null }) {
+  const { t, fill } = useI18n();
   const requestAction = useStore((st) => st.requestAction);
   const ownBuild = (s.report.builds?.builds ?? []).find((b) => !b.alias_of && b.configs.some((c) => c.path === summary.path))?.name ?? null;
   const isActive = s.active?.config_real === summary.path;
-  const [tab, setTab] = useState<"settings" | "text">("settings");
   const { full, loading } = useConfigText(boardKey, summary, tab === "text");
   const missing = new Set((full?.paths ?? []).filter((p) => !p.exists && p.kind === "input").map((p) => p.value));
+  const [q, setQ] = useState("");
+  const [cur, setCur] = useState(0);
+  const hits = useMemo(() => (full?.text ? matchLines(full.text, q) : []), [full, q]);
+  useEffect(() => setCur(0), [q]);
+  const step = (d: number) => hits.length && setCur((c) => (c + d + hits.length) % hits.length);
   return (
-    <Card
-      title={
-        <span className="flex items-center gap-2">
-          <Mono>{summary.name}</Mono>
-          {summary.label && <Badge tone="accent">{summary.label}</Badge>}
-        </span>
-      }
-      icon={<FileText className="size-4" />}
-      actions={
-        <div className="flex items-center gap-2">
+    <section className="min-w-0 overflow-hidden rounded-xl border border-line bg-card" data-section="viewer">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-1.5">
+        <FileText className="size-4 shrink-0 text-muted" />
+        <Mono className="text-[13px] font-semibold">{summary.name}</Mono>
+        {role && <Badge tone="accent">{role === "flight" ? t.configs.flight : t.configs.hil}</Badge>}
+        {summary.label && <Badge>{summary.label}</Badge>}
+        {ownBuild && (
+          <span className="text-[11.5px] text-dim">
+            {t.configs.build} <bdi className="mono">{ownBuild}</bdi>
+          </span>
+        )}
+        <span className="ms-auto flex flex-wrap items-center gap-2">
+          {tab === "text" && full?.text && (
+            <span className="flex items-center gap-1">
+              <span className="relative">
+                <Search className="pointer-events-none absolute start-2 top-1.5 size-3.5 text-dim" />
+                <input
+                  className={clsx(inputCls, "h-7 w-44 ps-7 text-[12.5px]")}
+                  dir="auto"
+                  value={q}
+                  placeholder={t.configs.searchPh}
+                  aria-label={t.configs.searchPh}
+                  onChange={(e) => setQ(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") step(e.shiftKey ? -1 : 1);
+                    if (e.key === "Escape") setQ("");
+                  }}
+                />
+              </span>
+              {q.trim() && (
+                <span className={clsx("min-w-12 text-center text-[11.5px]", hits.length ? "text-muted" : "text-crit")}>
+                  {hits.length ? fill(t.configs.matches, { i: String(cur + 1), n: String(hits.length) }) : t.configs.noMatch}
+                </span>
+              )}
+              <button type="button" className="rounded p-1 text-dim hover:text-fg disabled:opacity-40" disabled={!hits.length} onClick={() => step(-1)} aria-label="prev">
+                <ChevronUp className="size-4" />
+              </button>
+              <button type="button" className="rounded p-1 text-dim hover:text-fg disabled:opacity-40" disabled={!hits.length} onClick={() => step(1)} aria-label="next">
+                <ChevronDown className="size-4" />
+              </button>
+            </span>
+          )}
           {ownBuild && !isActive && summary.missing_inputs === 0 && (
-            <Button size="sm" variant="primary" icon={<Play className="size-3.5" />} onClick={() => requestAction(boardKey, { kind: "activate", config: summary.path })}>
+            <Button size="sm" icon={<Play className="size-3.5" />} onClick={() => requestAction(boardKey, { kind: "activate", config: summary.path })}>
               {t.software.activate}
             </Button>
           )}
           <Segmented
             value={tab}
-            onChange={setTab}
+            onChange={onTab}
             options={[
               { value: "settings", label: t.settings.tab },
               { value: "text", label: t.software.text },
             ]}
           />
-        </div>
-      }
-    >
-      <div data-section="viewer">
-        {tab === "settings" && <ConfigSettingsForm boardKey={boardKey} summary={summary} />}
+        </span>
+      </header>
+      <div>
+        {tab === "settings" && (
+          <div className="p-2">
+            <ConfigSettingsForm boardKey={boardKey} summary={summary} />
+          </div>
+        )}
         {tab === "text" &&
           (full?.text ? (
-            <ConfigText text={full.text} unknown={new Set()} duplicates={new Set(summary.duplicates)} missingPaths={missing} />
+            <div className="h-[calc(100vh-200px)] min-h-[360px]">
+              <ConfigText text={full.text} unknown={new Set()} duplicates={new Set(summary.duplicates)} missingPaths={missing} query={q} current={hits.length ? hits[cur] : -1} />
+            </div>
           ) : (
-            <div className="flex min-h-24 items-center gap-3 rounded-lg border border-dashed border-line p-6 text-[13px] text-muted">{loading ? t.common.loading : t.software.noText}</div>
+            <div className="flex min-h-24 items-center gap-3 p-4 text-[13px] text-muted">{loading ? t.common.loading : t.software.noText}</div>
           ))}
       </div>
-    </Card>
+    </section>
   );
 }
 

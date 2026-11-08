@@ -198,6 +198,7 @@ export function SoftwareCopyDialog({ open, to, onClose }: { open: boolean; to: s
             </div>
             {!plan.same_l4t && <div className="text-warn">{fill(t.setup.l4tDiffers, { a: plan.from_l4t ?? "?", b: plan.to_l4t ?? "?" })}</div>}
             {plan.replaces && <div className="text-muted">{fill(t.setup.replaces, { build: plan.build })}</div>}
+            <div className="text-muted">{t.setup.copyConfigs}</div>
             {noSpace && <div className="text-crit">{t.setup.noSpace}</div>}
             <div className="text-warn">{t.setup.calibNote}</div>
           </div>

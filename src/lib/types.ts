@@ -166,6 +166,9 @@ export interface ConfigSummary {
   data_file: string | null;
   /** Principal point it sets: the camera it was calibrated for. */
   lens: (number | null)[] | null;
+  /** The role its own comments give it, and the flight config a Station-made serial-HIL config came from. */
+  role?: "serial_hil" | "flight" | null;
+  made_from?: string | null;
   text: string | null;
   kv: Record<string, string> | null;
   paths: CfgPath[] | null;
@@ -193,6 +196,8 @@ export interface Build {
   cmake: Record<string, string> | null;
   configs: ConfigSummary[];
   config_backups: string[];
+  /** Folders inside config/ (`.deleted_<time>` and the like). */
+  config_dirs?: { name: string; entries: number }[];
 }
 
 export interface RunEntry {
@@ -374,6 +379,7 @@ export interface ProbeReport {
     agent_release: Record<string, unknown> | null;
     history: Record<string, string[]>;
     active_configs: string[];
+    config_archives?: ConfigArchive[];
   } | null;
   data: {
     tiles: { root: string; exists: boolean; zooms: Record<string, { columns: number; format: string | null }> }[];
@@ -398,6 +404,8 @@ export interface ProbeReport {
     last_error: string | null;
   } | null;
   logs: LogTail[] | null;
+  stats?: PathStat[] | null;
+  coverage?: Coverage[] | null;
   /** What the camera logger writes now (its newest session). */
   logger?: { active: boolean; session: string | null } | null;
   elapsed_ms: number;
@@ -462,6 +470,112 @@ export interface Snapshot {
   /** hil (BASIR), logger (camera logger only) or none */
   mode: "hil" | "logger" | "none";
   comparison: Comparison | null;
+  /** The board's two configs (flight, serial HIL), how far apart they are, and what else the config folders hold. */
+  configs: ConfigsView;
+}
+
+// ── the board's two configs (station-core `configs`)
+
+export interface ConfigArchive {
+  path: string;
+  name: string;
+  entries: string[];
+  count: number;
+  truncated: boolean;
+  mtime: number | null;
+}
+
+export interface PathStat {
+  path: string;
+  exists: boolean;
+  kind: "file" | "dir" | "other" | null;
+  size: number | null;
+  entries: number | null;
+  mtime: number | null;
+}
+
+export type ConfigRole = "flight" | "serial_hil";
+export type FoundBy = "run_script" | "made_from" | "name" | "marker" | "label";
+
+export interface ConfigCard {
+  role: ConfigRole;
+  path: string;
+  name: string;
+  build: string;
+  by: FoundBy;
+  active: boolean;
+  protocol: "poori" | "mohajer" | null;
+  camera: boolean;
+  data_file: string | null;
+  images_dir: string | null;
+  tiles_root: string | null;
+  dem_path: string | null;
+  label: string | null;
+  calibrated: string | null;
+  lens: [number, number] | null;
+  missing: number;
+  md5: string | null;
+  mtime: number | null;
+  read: boolean;
+}
+
+export interface CfgKeyDiff {
+  key: string;
+  flight: string | null;
+  hil: string | null;
+}
+
+export interface ConfigExtra {
+  build: string;
+  path: string;
+  name: string;
+  kind: "config" | "backup" | "folder";
+  entries: number | null;
+}
+
+export interface ArchiveView {
+  path: string;
+  name: string;
+  build: string | null;
+  kind: "set_aside" | "backups";
+  count: number;
+  configs: number;
+  entries: string[];
+  mtime: number | null;
+}
+
+export interface ConfigsView {
+  build: string | null;
+  flight: ConfigCard | null;
+  hil: ConfigCard | null;
+  running_other: string | null;
+  sync: { differ: CfgKeyDiff[]; hil_camera_on: boolean } | null;
+  extras: ConfigExtra[];
+  archives: ArchiveView[];
+  tidy: boolean;
+}
+
+/** A serial-HIL config's data source as asked about (`serialHilCheck`); what is left out stays as it is. */
+export interface HilSource {
+  recording?: string | null;
+  data_file?: string | null;
+  images_dir?: string | null;
+  tiles_root?: string | null;
+  dem_path?: string | null;
+}
+
+export interface HilCheck {
+  stats: PathStat[];
+  coverage: Coverage | null;
+}
+
+export interface DataSource {
+  data_file: string;
+  images_dir: string;
+  tiles_root: string;
+  dem_path: string;
+  format?: string | null;
+  min_frame_index?: string | null;
 }
 
 export interface Compatibility {
@@ -691,7 +805,7 @@ export interface KeyChange {
 
 // ───────────── the settings form of a config (station-core cfg_settings) ─────────────
 
-export type SettingsGroup = "link" | "frames" | "matchers" | "classical" | "stages" | "map" | "logging";
+export type SettingsGroup = "link" | "camera" | "map" | "matching" | "recording";
 export type PathWhat = "tiles" | "dem" | "engine" | "dataset" | "dir" | "serial";
 export type CheckLevel = "info" | "warn" | "crit";
 
@@ -757,13 +871,18 @@ export interface ConfigSettings {
   header_uart?: HeaderUart;
   /** What a write also changes so the link names the header UART at the protocol's speed. */
   link_fix?: KeyChange[];
+  /** This config's role on the board, the serial-HIL config a write of it also goes into, the keys kept apart. */
+  role?: ConfigRole | null;
+  mirror_to?: string | null;
+  data_source_keys?: string[];
+  calibration?: { label: string | null; date: string | null; cx: number | null; cy: number | null; fx: number | null; fy: number | null; fov_x: number | null; fov_y: number | null };
 }
 
 export type Action =
   | { kind: "service"; unit: string; op: "start" | "stop" | "restart" }
   | { kind: "add_no_viz"; build: string }
   | { kind: "select_config"; build: string; config: string }
-  | { kind: "set_config_values"; config: string; changes: KeyChange[]; restart?: boolean }
+  | { kind: "set_config_values"; config: string; changes: KeyChange[]; restart?: boolean; sync?: boolean }
   | { kind: "carry_config"; config: string; to_build: string }
   | { kind: "switch_build"; to_build: string }
   | { kind: "set_clock" }
@@ -778,7 +897,10 @@ export type Action =
   | { kind: "install_camera_driver"; carrier: CarrierId }
   | { kind: "power"; op: "poweroff" | "reboot" }
   | { kind: "delete_recordings"; paths: string[] }
-  | { kind: "delete_configs"; configs: string[] };
+  | { kind: "delete_configs"; configs: string[] }
+  | { kind: "tidy_configs"; builds: string[] }
+  | { kind: "restore_configs"; archive: string }
+  | { kind: "make_serial_hil"; recording?: string; data_file?: string; images_dir?: string; tiles_root?: string; dem_path?: string; activate: boolean };
 
 export interface DiffLine {
   op: " " | "-" | "+" | "~";
@@ -788,7 +910,7 @@ export interface DiffLine {
 }
 
 export type PlanStep =
-  | { kind: "edit_file"; path: string; md5: string; diff: DiffLine[] }
+  | { kind: "edit_file"; path: string; md5: string; diff: DiffLine[]; backup_dir?: string }
   | { kind: "copy_file"; src: string; dst: string }
   | { kind: "create_file"; path: string; preview: DiffLine[] }
   | { kind: "make_dataset"; run: string; dst: string }
@@ -797,7 +919,9 @@ export type PlanStep =
   | { kind: "install_file"; path: string; md5: string; size: number; mode: string; what: string }
   | { kind: "sudo_edit_file"; path: string; md5: string; diff: DiffLine[] }
   | { kind: "delete_dir"; path: string; root: string; what: string; bytes: number; files: number; images: number; measured: boolean }
-  | { kind: "trash_file"; path: string; dst: string };
+  | { kind: "trash_file"; path: string; dst: string }
+  | { kind: "archive_move"; path: string; dst: string; what: "config" | "backup" | "folder" }
+  | { kind: "remove_empty_dir"; path: string };
 
 export interface PlanNote {
   code: string;

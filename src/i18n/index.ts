@@ -87,6 +87,7 @@ export function makeI18n(lang: Lang, persianDigits: boolean): I18n {
       if (c.id === "mohajer" && p.protocol === "poori") key = key.replace(/^mohajer\./, "mohajer_poori.");
       if (c.id === "recording" && c.state === "ok") key = p.mode === "dataset" ? "recording.dataset" : "recording.camera";
       if (c.id === "clock" && c.state === "warn" && p.reset) key = "clock.reset";
+      if (c.id === "configs") key = !p.flight ? "configs.no_flight" : Number(p.extras ?? 0) > 0 ? "configs.warn" : !p.hil ? "configs.no_hil" : "configs.ok";
       if (c.id === "config" && (c.state === "ok" || c.state === "warn")) {
         const mode = p.mode === "camera" ? t.check["config.camera"] : p.mode === "dataset" ? t.check["config.dataset"] : "";
         const label = typeof p.label === "string" ? p.label : "";

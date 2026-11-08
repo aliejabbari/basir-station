@@ -181,6 +181,8 @@ export interface BuildPlan {
   commands: string[];
   notes: ProvNote[];
   problems: ProvNote[];
+  /** What the new build's config folder ends with: its flight config, the serial-HIL config made from it. */
+  configs?: { keep: string[]; flight: string | null; hil: string | null; hil_why: string | null; archive: string; archived: string[] } | null;
 }
 
 export interface SwitchPlan {

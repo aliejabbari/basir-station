@@ -4,10 +4,9 @@ import { useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
-import { jalaliDate } from "../lib/format";
 import { useStore } from "../lib/store";
 import type { ActionOutcome, Check, HilPreflight, HilVerification, RecordingView } from "../lib/types";
-import { Badge, Button, Dialog, Field, inputCls, Mono } from "./ui";
+import { Badge, Button, Dialog, Mono } from "./ui";
 
 type Tone = "ok" | "warn" | "fail" | "none";
 
@@ -22,60 +21,35 @@ function Row({ tone, children }: { tone: Tone; children: React.ReactNode }) {
   );
 }
 
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,95}$/;
-
-function slug(s: string): string {
-  return s.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[_.-]+|[_.-]+$/g, "").slice(0, 40);
-}
-
-/** The recording's date for the name: its own clock if that is plausible, else today. */
-function recordingDate(t0: number | null | undefined): number {
-  const now = Date.now() / 1000;
-  return t0 && t0 > 1704067200 && t0 < now + 2 * 86400 ? t0 : now;
-}
-
 export function HilDialog({ boardKey, item, onClose }: { boardKey: string; item: RecordingView; onClose: () => void }) {
   const { t, f, fill } = useI18n();
   const requestAction = useStore((s) => s.requestAction);
-  const hostname = useStore((s) => s.boards[boardKey]?.snapshot?.report.identity?.hostname ?? "board");
+  const configs = useStore((s) => s.boards[boardKey]?.snapshot?.configs);
   const runtimePkts = useStore((s) => s.boards[boardKey]?.snapshot?.report.runtime?.mohajer_pkts ?? 0);
   const serviceUp = useStore((s) => !!s.boards[boardKey]?.snapshot?.report.services?.units.find((u) => u.name === "basir-hil.service" && u.active === "active"));
   const a = item.analysis;
   const rec = item.entry;
   const [pre, setPre] = useState<HilPreflight | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [base, setBase] = useState<string>("");
-  const [custom, setCustom] = useState("");
-  const [date, setDate] = useState(() => jalaliDate(recordingDate(a?.t0)));
-  const [nameEdit, setNameEdit] = useState<string | null>(null);
   const [step, setStep] = useState<"setup" | "verify">("setup");
   const [ver, setVer] = useState<HilVerification | null>(null);
   const [verBusy, setVerBusy] = useState(false);
   const [cfgPath, setCfgPath] = useState("");
-  const [allBases, setAllBases] = useState(false);
 
   useEffect(() => {
     let gone = false;
     api
       .hilPreflight(boardKey, rec.path)
-      .then((p) => {
-        if (gone) return;
-        setPre(p);
-        setBase(p.default_base ?? "");
-      })
+      .then((p) => !gone && setPre(p))
       .catch((e) => !gone && setErr(asError(e).message));
     return () => {
       gone = true;
     };
   }, [boardKey, rec.path]);
 
-  const baseInfo = pre?.candidates.find((c) => c.path === base);
-  const labelHead = (baseInfo?.label ?? pre?.label ?? "").split("_")[0] || slug(hostname);
-  const short = rec.kind === "logger" ? `session${rec.name.split("_")[0]}` : `run${rec.name.split("_").pop()}`;
-  const generated = ["HIL", labelHead, date, slug(custom) || short].filter(Boolean).join("_");
-  const name = nameEdit ?? generated;
-  const taken = !!pre?.config_names.some((n) => n === `${name}.cfg`);
-  const nameOk = NAME_RE.test(name) && !name.includes("..");
+  // the board keeps one serial HIL config: it is made from the flight config with this recording's frames
+  const flight = configs?.flight ?? null;
+  const hilName = configs?.hil?.name ?? "serial_hil_dataset.cfg";
 
   const checks = useMemo(() => {
     const out: { tone: Tone; text: string }[] = [];
@@ -126,17 +100,14 @@ export function HilDialog({ boardKey, item, onClose }: { boardKey: string; item:
   };
 
   const prepare = () => {
-    requestAction(
-      boardKey,
-      { kind: "prepare_hil", recording: rec.path, name, base_config: base && base !== pre?.default_base ? base : null },
-      (out: ActionOutcome) => {
-        const made = out.results.map((r) => r.detail as { path?: string; md5?: string }).find((d) => d?.md5 && d.path?.endsWith(".cfg"));
-        const path = made?.path ?? `${pre?.service_build ?? ""}/config/${name}.cfg`;
-        setCfgPath(path);
-        setStep("verify");
-        void runVerify(path);
-      },
-    );
+    requestAction(boardKey, { kind: "make_serial_hil", recording: rec.path, activate: true }, (out: ActionOutcome) => {
+      const made = out.results.map((r) => r.detail as { path?: string; edited?: string; md5?: string }).find((d) => (d?.edited ?? d?.path ?? "").endsWith(".cfg"));
+      const fallback = configs?.hil?.path ?? (flight ? `${flight.path.slice(0, flight.path.lastIndexOf("/"))}/${hilName}` : hilName);
+      const path = made?.edited ?? made?.path ?? fallback;
+      setCfgPath(path);
+      setStep("verify");
+      void runVerify(path);
+    });
   };
 
   const verText = (c: Check): string => {
@@ -156,7 +127,7 @@ export function HilDialog({ boardKey, item, onClose }: { boardKey: string; item:
             <Button variant="ghost" onClick={onClose}>
               {t.common.cancel}
             </Button>
-            <Button variant="primary" icon={<PlayCircle className="size-4" />} disabled={!a || !pre || !nameOk || taken || !base} onClick={prepare}>
+            <Button variant="primary" icon={<PlayCircle className="size-4" />} disabled={!a || !pre || !flight} onClick={prepare}>
               {t.hil.prepare}
             </Button>
           </>
@@ -181,46 +152,22 @@ export function HilDialog({ boardKey, item, onClose }: { boardKey: string; item:
               {err}
             </div>
           )}
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <Field label={t.hil.custom}>
-              <input className={inputCls} dir="ltr" value={custom} placeholder={t.hil.customPh} onChange={(e) => { setCustom(e.target.value); setNameEdit(null); }} />
-            </Field>
-            <Field label={t.hil.date}>
-              <input className={clsx(inputCls, "mono")} dir="ltr" value={date} onChange={(e) => { setDate(e.target.value); setNameEdit(null); }} />
-            </Field>
-          </div>
-          <Field label={t.hil.name} hint={t.hil.nameHint} error={taken ? t.hil.taken : !nameOk ? t.hil.badName : null}>
-            <input className={clsx(inputCls, "mono")} dir="ltr" value={name} onChange={(e) => setNameEdit(e.target.value)} />
-          </Field>
-          <div className="rounded-lg border border-line bg-raised/50 p-3">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[12.5px]">
-              <span className="text-muted">{t.hil.base}:</span>
-              {pre ? (
+          <div className="rounded-lg border border-line bg-raised/50 px-3 py-2 text-[12.5px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-muted">{t.configs.hil}:</span>
+              <Mono className="font-semibold">{hilName}</Mono>
+              <span className="text-dim">←</span>
+              {flight ? (
                 <>
-                  <Mono>{baseInfo?.name ?? "—"}</Mono>
-                  {baseInfo?.label ? <Badge tone="accent">{fill(t.hil.baseLabel, { label: baseInfo.label })}</Badge> : <Badge tone="warn">{t.software.unlabeled}</Badge>}
+                  <Mono>{flight.name}</Mono>
+                  {flight.label ? <Badge tone="accent">{fill(t.hil.baseLabel, { label: flight.label })}</Badge> : <Badge tone="warn">{t.software.unlabeled}</Badge>}
                 </>
               ) : (
-                <Loader2 className="size-4 animate-spin text-dim" />
+                <span className="text-warn">{t.configs.noFlight}</span>
               )}
             </div>
-            {pre && !baseInfo?.label && <p className="mb-2 text-[12px] text-warn">{t.hil.baseNoLabel}</p>}
-            {pre && pre.candidates.length > 1 && !allBases && (
-              <button type="button" className="text-[12.5px] text-accent hover:underline" onClick={() => setAllBases(true)}>
-                {t.hil.baseOther}
-              </button>
-            )}
-            {pre && allBases && (
-              <select className={clsx(inputCls, "mono")} dir="ltr" value={base} onChange={(e) => setBase(e.target.value)}>
-                {pre.candidates.map((c) => (
-                  <option key={c.path} value={c.path}>
-                    {c.name}
-                    {c.label ? `  [${c.label}]` : ""}
-                    {c.camera ? "  · camera" : ""}
-                  </option>
-                ))}
-              </select>
-            )}
+            {flight && <p className="mt-1 text-dim">{fill(t.configs.fromFlight, { flight: flight.name })}</p>}
+            {flight && !flight.label && <p className="mt-1 text-warn">{t.hil.baseNoLabel}</p>}
           </div>
           <div>
             <div className="mb-2 text-[12.5px] font-semibold text-muted">{t.hil.before}</div>

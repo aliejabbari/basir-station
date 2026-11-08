@@ -104,15 +104,22 @@ test("pages render with the demo boards", async () => {
   assert.doesNotMatch(text(), /This page hit an error|Run this one/);
   assert.match(text(), /serial_hil_imx_flight\.cfg/);
   assert.match(text(), /The service runs it/, "whether the service runs the build");
-  assert.ok([...document.querySelectorAll("[data-config]")].some((r) => /serial_hil_imx_flight\.cfg/.test(r.textContent ?? "") && /active/.test(r.textContent ?? "")), "the running config is marked");
-  assert.ok(document.querySelectorAll('input[type="checkbox"][aria-label^="Select to delete"]').length > 0, "configs can be picked for deletion");
+  // the board's two configs as two cards, the running one marked; the rest behind "Advanced"
+  const flightCard = document.querySelector('[data-role="flight"]');
+  assert.ok(flightCard && /serial_hil_imx_flight\.cfg/.test(flightCard.textContent ?? "") && /Running/.test(flightCard.textContent ?? ""), "the running flight config is marked");
+  assert.match(document.querySelector('[data-role="serial_hil"]')?.textContent ?? "", /serial_hil_dataset\.cfg.*In step with flight/s, "the serial HIL config and its sync state");
+  assert.ok(document.querySelector('[data-section="tidy"]'), "more than two configs: the clean-up is proposed");
+  assert.equal(document.querySelectorAll('input[type="checkbox"][aria-label^="Select to set aside"]').length, 0, "the other configs wait behind Advanced");
+  await act(async () => ([...document.querySelectorAll("button")].find((b) => b.textContent === "Advanced") as HTMLButtonElement).click());
+  await settle(200);
+  assert.ok(document.querySelectorAll('input[type="checkbox"][aria-label^="Select to set aside"]').length > 0, "other configs can be picked to set aside");
 
   // a config's settings: the autopilot port is shown, fixed, not offered as a choice
   const row = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("serial_hil_imx_flight.cfg"));
   assert.ok(row);
   await act(async () => (row as HTMLButtonElement).click());
   await settle(800);
-  assert.match(text(), /Fixed: 40-pin header UART/);
+  assert.match(text(), /Fixed UART/);
   assert.match(text(), /\/dev\/ttyTHS1/);
 
   // the power menu: a plan that says BASIR stops first

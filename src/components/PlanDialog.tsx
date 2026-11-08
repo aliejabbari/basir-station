@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { ArchiveRestore, ArrowRightLeft, Copy, Database, FileCog, FilePen, FilePlus2, HardDriveUpload, KeyRound, Loader2, ShieldAlert, Terminal, Trash2, TriangleAlert } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowRightLeft, Copy, Database, FileCog, FilePen, FilePlus2, FolderX, HardDriveUpload, KeyRound, Loader2, ShieldAlert, Terminal, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../i18n";
@@ -91,6 +91,17 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
     icon = <FileCog className="size-4" />;
     title = <BidiText text={fill(t.actions.steps.sudoEdit, { path: s.path })} />;
     body = <Diff lines={s.diff} />;
+  } else if (s.kind === "archive_move") {
+    icon = <Archive className="size-4" />;
+    title = <BidiText text={fill(t.actions.steps.archiveOne, { name: s.path.split("/").pop() ?? s.path })} />;
+    body = (
+      <div className="mt-1 text-[12px]">
+        <Mono>{s.path}</Mono> <span className="text-dim">{arrow}</span> <Mono>{s.dst}</Mono>
+      </div>
+    );
+  } else if (s.kind === "remove_empty_dir") {
+    icon = <FolderX className="size-4" />;
+    title = <BidiText text={fill(t.actions.steps.rmdir, { name: s.path.split("/").pop() ?? s.path })} />;
   } else {
     title = t.actions.sudoWhat[s.what] ?? s.what;
     body = (
@@ -111,6 +122,61 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
         {body}
       </div>
     </li>
+  );
+}
+
+type Move = Extract<PlanStep, { kind: "archive_move" }>;
+/** The steps as shown: a run of moves into (or out of) one folder is one item, its names a click away. */
+type Shown = { one: PlanStep; at: number } | { moves: Move[]; dir: string; back: boolean; at: number };
+
+const dirOf = (p: string) => p.slice(0, p.lastIndexOf("/"));
+
+function shownSteps(steps: PlanStep[]): Shown[] {
+  const out: Shown[] = [];
+  steps.forEach((s, i) => {
+    const last = out[out.length - 1];
+    if (s.kind === "archive_move") {
+      const back = s.path.includes("/.config_archive/");
+      const dir = dirOf(s.dst);
+      if (last && "moves" in last && last.dir === dir && last.back === back) last.moves.push(s);
+      else out.push({ moves: [s], dir, back, at: i });
+    } else out.push({ one: s, at: i });
+  });
+  return out;
+}
+
+function MovesView({ m, n }: { m: Extract<Shown, { moves: Move[] }>; n: number }) {
+  const { t, f, fill } = useI18n();
+  const short = m.dir.replace(/^\/home\/[^/]+\//, "~/");
+  return (
+    <li className="flex gap-3">
+      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-raised text-[12px] font-semibold text-muted">{f.int(n)}</span>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 text-[13.5px] font-medium">
+          <span className="text-muted">{m.back ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}</span>
+          <BidiText text={fill(m.back ? t.actions.steps.archiveBack : t.actions.steps.archive, { n: f.int(m.moves.length), dir: short })} />
+        </div>
+        <details className="mt-1 text-[12px]">
+          <summary className="cursor-pointer select-none text-muted">{t.common.details}</summary>
+          <ul className="mt-1 max-h-48 overflow-auto rounded-md border border-line bg-bg/60 px-2 py-1 font-mono text-[11.5px] leading-[1.6]" dir="ltr">
+            {m.moves.map((x) => (
+              <li key={x.path} className="truncate">
+                {x.path.split("/").pop()}
+                {x.what !== "config" && <span className="text-dim"> · {t.configs.kinds[x.what] ?? x.what}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      </div>
+    </li>
+  );
+}
+
+function StepsList({ steps }: { steps: PlanStep[] }) {
+  return (
+    <ol className="space-y-3">
+      {shownSteps(steps).map((x, k) => ("moves" in x ? <MovesView key={x.at} m={x} n={k + 1} /> : <StepView key={x.at} s={x.one} n={k + 1} />))}
+    </ol>
   );
 }
 
@@ -137,6 +203,10 @@ function stepText(s: PlanStep, t: ReturnType<typeof useI18n>["t"], fill: ReturnT
       return fill(t.actions.steps.deleteDir, { name: leaf(s.path) });
     case "trash_file":
       return fill(t.actions.steps.trash, { name: leaf(s.path) });
+    case "archive_move":
+      return fill(t.actions.steps.archiveOne, { name: leaf(s.path) });
+    case "remove_empty_dir":
+      return fill(t.actions.steps.rmdir, { name: leaf(s.path) });
     case "sudo":
       return t.actions.sudoWhat[s.what] ?? s.what;
   }
@@ -183,6 +253,14 @@ export function actionTitle(a: Action, t: ReturnType<typeof useI18n>["t"], fill:
       return fill(t.actions.titles.delete_recordings, { n: String(a.paths.length) });
     case "delete_configs":
       return fill(t.actions.titles.delete_configs, { n: String(a.configs.length) });
+    case "tidy_configs":
+      return t.actions.titles.tidy_configs;
+    case "restore_configs":
+      return fill(t.actions.titles.restore_configs, { name: base(a.archive) });
+    case "make_serial_hil": {
+      const chose = a.recording || a.data_file || a.images_dir || a.tiles_root || a.dem_path;
+      return chose ? t.actions.titles.make_serial_hil : t.actions.titles.resync_serial_hil;
+    }
   }
 }
 
@@ -321,21 +399,15 @@ export function PlanDialog() {
           {simple ? (
             <details className="text-[12.5px] text-muted">
               <summary className="cursor-pointer select-none">{t.common.details}</summary>
-              <ol className="mt-2 space-y-3">
-                {plan.steps.map((s, i) => (
-                  <StepView key={i} s={s} n={i + 1} />
-                ))}
-              </ol>
+              <div className="mt-2">
+                <StepsList steps={plan.steps} />
+              </div>
             </details>
           ) : (
             <>
               <div>
                 <div className="mb-2 text-[12.5px] font-semibold text-muted">{t.actions.stepsTitle}</div>
-                <ol className="space-y-3">
-                  {plan.steps.map((s, i) => (
-                    <StepView key={i} s={s} n={i + 1} />
-                  ))}
-                </ol>
+                <StepsList steps={plan.steps} />
               </div>
               {req.action.kind !== "delete_recordings" && req.action.kind !== "power" && <p className="text-[12px] text-dim">{t.actions.backupNote}</p>}
             </>

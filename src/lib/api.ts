@@ -42,6 +42,8 @@ import type {
   ZoomCompare,
   HilPreflight,
   HilVerification,
+  HilCheck,
+  HilSource,
   KeyChange,
   KnownBoard,
   LiveView,
@@ -98,6 +100,8 @@ export interface Backend {
   diff(boardKey: string, a: string, b: string): Promise<CfgDiff>;
   /** The settings form of a config, with the checks as they would be after `changes`. */
   configSettings(boardKey: string, configPath: string, changes: KeyChange[]): Promise<ConfigSettings>;
+  /** Are a serial-HIL config's recording, map and DEM on the board, and how much of the track do they cover? */
+  serialHilCheck(boardKey: string, source: HilSource): Promise<HilCheck>;
   tailLog(boardKey: string, path: string, lines: number): Promise<LogTail>;
   listRecordings(boardKey: string): Promise<RecordingRoot[]>;
   analyzeRecording(boardKey: string, path: string): Promise<RecordingRoot[]>;
@@ -248,6 +252,7 @@ class TauriBackend implements Backend {
   compat = (boardKey: string, configPath: string, build: string) => this.call<Compatibility>("config_compat", { boardKey, configPath, build });
   diff = (boardKey: string, a: string, b: string) => this.call<CfgDiff>("config_diff", { boardKey, a, b });
   configSettings = (boardKey: string, configPath: string, changes: KeyChange[]) => this.call<ConfigSettings>("config_settings", { boardKey, configPath, changes });
+  serialHilCheck = (boardKey: string, source: HilSource) => this.call<HilCheck>("serial_hil_check", { boardKey, source });
   tailLog = (boardKey: string, path: string, lines: number) => this.call<LogTail>("tail_log", { boardKey, path, lines });
   listRecordings = (boardKey: string) => this.call<RecordingRoot[]>("list_recordings", { boardKey });
   analyzeRecording = (boardKey: string, path: string) => this.call<RecordingRoot[]>("analyze_recording", { boardKey, path });

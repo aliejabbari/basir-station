@@ -48,6 +48,11 @@ import type {
   DirSize,
   HilPreflight,
   HilVerification,
+  HilCheck,
+  HilSource,
+  ArchiveView,
+  ConfigsView,
+  PathStat,
   KeyChange,
   KnownBoard,
   LiveView,
@@ -82,6 +87,12 @@ interface DemoBoardData {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The keys a serial-HIL config keeps for itself (station-core `configs::DATA_SOURCE_KEYS`). */
+const DATA_SOURCE_KEYS = ["data.file", "data.images_dir", "data.format", "data.min_frame_index", "data.serial_full_file", "hil_camera_serial.enabled", "map.tiles_root", "map.dem_path"];
+const HIL_HEADER = (flight: string) =>
+  `# BASIR Station: serial HIL config, made from ${flight} (recorded frames instead of the live camera).\n# It differs from that config only in data.file, data.images_dir, data.format, data.min_frame_index, hil_camera_serial.enabled,\n# map.tiles_root and map.dem_path; BASIR Station writes every other key into both.\n`;
+const stampNow = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+
 export class BrowserBackend implements Backend {
   readonly kind = "browser" as const;
   private data: Promise<{ boards: DemoBoardData[] }> = import("../demo/snapshots.json").then((m) => m.default as unknown as { boards: DemoBoardData[] });
@@ -96,6 +107,8 @@ export class BrowserBackend implements Backend {
   private steps = new Map<string, number>();
   /** What the demo "deleted": recordings and configs disappear from its listings. */
   private gone = new Set<string>();
+  /** What the demo set aside from the config folders (a clean-up), by archive path. */
+  private archives = new Map<string, ArchiveView & { moved: string[] }>();
   private scanStop = false;
 
   private async board(key: string): Promise<DemoBoardData> {
@@ -119,12 +132,34 @@ export class BrowserBackend implements Backend {
     h.cpu_cores_pct = s.health.cpu_cores_pct.map((c, i) => w(c, 18, 6 + i) ?? 0);
     const report = { ...s.report };
     if (this.gone.size && report.builds) {
-      report.builds = { ...report.builds, builds: report.builds.builds.map((b) => ({ ...b, configs: b.configs.filter((c) => !this.gone.has(c.path)) })) };
+      const gone = (dir: string, n: string) => this.gone.has(`${dir}/config/${n}`);
+      report.builds = {
+        ...report.builds,
+        builds: report.builds.builds.map((b) => ({
+          ...b,
+          configs: b.configs.filter((c) => !this.gone.has(c.path)),
+          config_backups: (b.config_backups ?? []).filter((n) => !gone(b.real ?? b.path, n)),
+          config_dirs: (b.config_dirs ?? []).filter((d) => !gone(b.real ?? b.path, d.name)),
+        })),
+      };
+    }
+    let configs: ConfigsView = s.configs;
+    let readiness = s.readiness;
+    if (configs && (this.gone.size || this.archives.size)) {
+      const extras = configs.extras.filter((e) => !this.gone.has(e.path));
+      configs = { ...configs, extras, tidy: extras.length > 0, archives: [...this.archives.values()].map(({ moved: _m, ...a }) => a).concat(configs.archives) };
+      const here = extras.filter((e) => e.build === configs.build);
+      readiness = {
+        ...readiness,
+        checks: readiness.checks.map((c) =>
+          c.id === "configs" ? { ...c, state: here.length || !configs.flight ? "warn" : "ok", params: { ...c.params, extras: here.length, configs: here.filter((e) => e.kind === "config").length } } : c,
+        ),
+      };
     }
     if (report.identity) {
       report.identity = { ...report.identity, uptime_s: (report.identity.uptime_s ?? 0) + t * 3, time_unix: (report.identity.time_unix ?? 0) + t * 3 };
     }
-    return { ...s, at_unix: Date.now() / 1000, health: h, report };
+    return { ...s, at_unix: Date.now() / 1000, health: h, report, configs, readiness };
   }
 
   appInfo = async (): Promise<AppInfo> => ({
@@ -370,6 +405,125 @@ export class BrowserBackend implements Backend {
     return { ...base, changes: changed };
   };
 
+  /** Is a path on the demo board: what its probe listed (configs' paths, tiles, DEM, datasets, recordings). */
+  private known(s: Snapshot, path: string): PathStat {
+    const r = s.report;
+    const p = path.replace(/\/$/, "");
+    const blank = { path, size: null, entries: null, mtime: null };
+    for (const c of [...(r.configs ?? []), ...(r.builds?.builds ?? []).flatMap((b) => b.configs)]) {
+      const x = (c.paths ?? []).find((q) => q.path.replace(/\/$/, "") === p);
+      if (x) return { ...blank, exists: x.exists, kind: x.key === "data.file" || x.key === "map.dem_path" ? "file" : "dir" };
+    }
+    const t = r.data?.tiles.find((x) => x.root.replace(/\/$/, "") === p);
+    if (t) return { ...blank, exists: t.exists, kind: "dir" };
+    const d = r.data?.dem.find((x) => x.path === p);
+    if (d) return { ...blank, exists: d.exists, kind: "file" };
+    for (const root of r.runs ?? []) {
+      for (const e of root.runs) {
+        if (e.path === p) return { ...blank, exists: true, kind: "dir" };
+        if (p.startsWith(`${e.path}/`) && Object.keys(e.files).includes(p.slice(e.path.length + 1))) return { ...blank, exists: true, kind: "file" };
+      }
+    }
+    return { ...blank, exists: false, kind: null };
+  }
+
+  serialHilCheck = async (boardKey: string, source: HilSource): Promise<HilCheck> => {
+    const b = await this.board(boardKey);
+    await sleep(400);
+    const s = b.snapshot;
+    const cur = s.configs.hil ?? s.configs.flight;
+    const rec = source.recording ?? null;
+    const file = rec ? null : (source.data_file ?? cur?.data_file ?? null);
+    const images = rec ? null : (source.images_dir ?? cur?.images_dir ?? null);
+    const tiles = source.tiles_root ?? cur?.tiles_root ?? null;
+    const dem = source.dem_path ?? cur?.dem_path ?? null;
+    const stats = [file, images, tiles, dem].filter((x): x is string => !!x).map((p) => this.known(s, p));
+    const target = rec ?? file;
+    const coverage = (s.report.coverage ?? []).find((c) => c.path === target) ?? null;
+    return { stats, coverage };
+  };
+
+  /** The demo's plans of the two configs: a clean-up, an archive brought back, the serial-HIL config made. */
+  private async configsPlan(boardKey: string, action: Action): Promise<Plan | null> {
+    const b = await this.board(boardKey);
+    const s = this.live(b.snapshot);
+    const id = s.report.identity;
+    const plan = (steps: Plan["steps"], notes: Plan["notes"]): Plan => ({ id: `demo-${Date.now()}`, action, serial: id?.serial ?? null, hostname: id?.hostname ?? null, needs_sudo: steps.some((x) => x.kind === "sudo"), steps, notes });
+    const moj = (build: string) => {
+      const bd = s.report.builds?.builds.find((x) => x.name === build);
+      const dir = bd?.real ?? bd?.path ?? "";
+      return dir.slice(0, dir.lastIndexOf("/"));
+    };
+    if (action.kind === "tidy_configs") {
+      const extras = s.configs.extras.filter((e) => !action.builds.length || action.builds.includes(e.build) || action.builds.some((w) => s.report.builds?.builds.find((x) => x.name === w)?.alias_of === e.build));
+      if (!extras.length) throw { code: "other", message: "every config folder holds only its two configs" } as ErrorInfo;
+      const stamp = stampNow();
+      const dirs = [...new Set(extras.map((e) => `${moj(e.build)}/.config_archive/${e.build}_${stamp}`))];
+      const steps: Plan["steps"] = extras.map((e) => ({ kind: "archive_move", path: e.path, dst: `${moj(e.build)}/.config_archive/${e.build}_${stamp}/${e.name}`, what: e.kind }));
+      const kept = [...new Set(extras.map((e) => e.build))].map((bn) => ({
+        code: "configs.kept",
+        params: { build: bn, configs: (s.report.builds?.builds.find((x) => x.name === bn)?.configs ?? []).filter((c) => !extras.some((e) => e.path === c.path)).map((c) => c.name) },
+      }));
+      return plan(steps, [{ code: "configs.archive", params: { count: steps.length, configs: extras.filter((e) => e.kind === "config").length, dirs } }, ...kept]);
+    }
+    if (action.kind === "restore_configs") {
+      const a = this.archives.get(action.archive);
+      if (!a || !a.build) throw { code: "demo.plan", message: action.archive } as ErrorInfo;
+      const dir = s.report.builds?.builds.find((x) => x.name === a.build);
+      const cdir = `${dir?.real ?? dir?.path}/config`;
+      const steps: Plan["steps"] = a.moved.map((p) => ({ kind: "archive_move", path: `${a.path}/${p.split("/").pop()}`, dst: `${cdir}/${p.split("/").pop()}`, what: p.endsWith(".cfg") ? "config" : "backup" }));
+      steps.push({ kind: "remove_empty_dir", path: a.path });
+      return plan(steps, [{ code: "configs.restore", params: { count: a.moved.length, build: a.build, archive: a.name } }]);
+    }
+    if (action.kind === "make_serial_hil") {
+      const f = s.configs.flight;
+      if (!f) throw { code: "other", message: "no flight config" } as ErrorInfo;
+      const flight = await this.readConfig(boardKey, f.path);
+      const h = s.configs.hil;
+      const old = h ? await this.readConfig(boardKey, h.path) : null;
+      const kvOf = (c: ConfigSummary | null) => c?.kv ?? {};
+      const cur = h ? kvOf(old) : kvOf(flight);
+      let file = cur["data.file"] ?? "";
+      let images = cur["data.images_dir"] ?? "";
+      const extra: [string, string, string][] = [];
+      const steps: Plan["steps"] = [];
+      if (action.recording) {
+        const entry = (s.report.runs ?? []).flatMap((r) => r.runs).find((e) => e.path === action.recording);
+        if (!entry) throw { code: "other", message: action.recording } as ErrorInfo;
+        if (entry.kind === "logger") {
+          file = `${entry.path}/timestamps.txt`;
+          images = entry.path;
+        } else {
+          file = `${entry.path}/timestamps_hil.txt`;
+          images = `${entry.path}/frames`;
+          steps.push({ kind: "make_dataset", run: entry.path, dst: file });
+        }
+        extra.push(["data", "format", "new"], ["data", "min_frame_index", "0"]);
+      } else {
+        file = action.data_file ?? file;
+        images = action.images_dir ?? images;
+      }
+      const tiles = action.tiles_root ?? cur["map.tiles_root"] ?? "";
+      const dem = action.dem_path ?? cur["map.dem_path"] ?? "";
+      let text = flight.text ?? "";
+      for (const [sec, key, val] of [["data", "file", file], ["data", "images_dir", images], ["hil_camera_serial", "enabled", "false"], ["map", "tiles_root", tiles], ["map", "dem_path", dem], ...extra] as [string, string, string][]) {
+        text = setValue(text, sec, key, val);
+      }
+      text = HIL_HEADER(f.name) + text;
+      const path = h?.path ?? `${f.path.slice(0, f.path.lastIndexOf("/"))}/serial_hil_dataset.cfg`;
+      if (old?.text === text) throw { code: "other", message: `${h?.name ?? "serial_hil_dataset.cfg"} is in step with ${f.name} already` } as ErrorInfo;
+      steps.push(old?.text ? { kind: "edit_file", path, md5: "demo", diff: lineDiff(old.text, text) } : { kind: "create_file", path, preview: lineDiff("", text, 0).slice(0, 40) });
+      const chose = !!(action.recording || action.data_file || action.images_dir || action.tiles_root || action.dem_path);
+      const notes: Plan["notes"] = [{ code: h ? (chose ? "hil.remade" : "hil.resync") : "hil.made", params: { flight: f.name, config: path.split("/").pop(), data_file: file, images_dir: images, tiles_root: tiles, dem_path: dem, keys: s.configs.sync?.differ.length ?? 0 } }];
+      if (action.activate) {
+        steps.push({ kind: "sudo", what: "restart", command: "systemctl restart basir-hil.service" });
+        notes.push({ code: "hil.activated", params: { flight: f.name } });
+      }
+      return plan(steps, notes);
+    }
+    return null;
+  }
+
   /** A plan for a config edit, made here as the core would make it (the demo holds no such plans). */
   private async configPlan(boardKey: string, action: Extract<Action, { kind: "set_config_values" }>): Promise<Plan> {
     const b = await this.board(boardKey);
@@ -386,6 +540,23 @@ export class BrowserBackend implements Backend {
     }
     const active = b.snapshot.active?.config_real === action.config;
     const steps: Plan["steps"] = [{ kind: "edit_file", path: action.config, md5: "demo", diff: lineDiff(c.text, text) }];
+    // the board's flight config: the same keys go into its serial-HIL config, all but the data source
+    const hil = b.snapshot.configs?.hil;
+    if (action.sync !== false && hil && b.snapshot.configs.flight?.path === action.config) {
+      const same = action.changes.filter((ch) => !DATA_SOURCE_KEYS.includes(ch.key));
+      const h = await this.readConfig(boardKey, hil.path);
+      if (same.length && h.text) {
+        let ht = h.text;
+        for (const ch of same) {
+          const dot = ch.key.lastIndexOf(".");
+          ht = setValue(ht, ch.key.slice(0, dot), ch.key.slice(dot + 1), ch.value.trim());
+        }
+        steps.push({ kind: "edit_file", path: hil.path, md5: "demo", diff: lineDiff(h.text, ht) });
+        notes.push({ code: "sync.mirrored", params: { config: hil.name, keys: same.map((x) => x.key) } });
+      }
+      const own = action.changes.filter((ch) => DATA_SOURCE_KEYS.includes(ch.key));
+      if (own.length) notes.push({ code: "sync.data_source_kept", params: { config: hil.name, keys: own.map((x) => x.key) } });
+    }
     if (active && action.restart === false) notes.push({ code: "config.restart_later", params: {} });
     else if (active) steps.push({ kind: "sudo", what: "restart", command: "systemctl restart basir-hil.service" });
     const id = b.snapshot.report.identity;
@@ -1023,6 +1194,12 @@ export class BrowserBackend implements Backend {
         return made;
       }
     }
+    const cp2 = await this.configsPlan(boardKey, action);
+    if (cp2) {
+      this.planned.set(cp2.id, action);
+      this.steps.set(cp2.id, cp2.steps.length);
+      return cp2;
+    }
     const ux = await this.uxPlan(boardKey, action);
     if (ux) {
       this.planned.set(ux.id, action);
@@ -1061,6 +1238,31 @@ export class BrowserBackend implements Backend {
     if (a) this.wiz.ran(a);
     if (a?.kind === "delete_recordings") a.paths.forEach((p) => this.gone.add(p));
     if (a?.kind === "delete_configs") a.configs.forEach((p) => this.gone.add(p));
+    if (a?.kind === "tidy_configs") {
+      const b = await this.board(boardKey);
+      const s = this.live(b.snapshot);
+      const stamp = stampNow();
+      const extras = s.configs.extras.filter((e) => !a.builds.length || a.builds.includes(e.build) || a.builds.some((w) => s.report.builds?.builds.find((x) => x.name === w)?.alias_of === e.build));
+      for (const bn of new Set(extras.map((e) => e.build))) {
+        const bd = s.report.builds?.builds.find((x) => x.name === bn);
+        const dir = bd?.real ?? bd?.path ?? "";
+        const moved = extras.filter((e) => e.build === bn).map((e) => e.path);
+        const path = `${dir.slice(0, dir.lastIndexOf("/"))}/.config_archive/${bn}_${stamp}`;
+        this.archives.set(path, { path, name: `${bn}_${stamp}`, build: bn, kind: "set_aside", count: moved.length, configs: moved.filter((m) => m.endsWith(".cfg")).length, entries: moved.map((m) => m.split("/").pop() ?? m), mtime: Date.now() / 1000, moved });
+        moved.forEach((m) => this.gone.add(m));
+      }
+    }
+    if (a?.kind === "restore_configs") {
+      const ar = this.archives.get(a.archive);
+      ar?.moved.forEach((m) => this.gone.delete(m));
+      this.archives.delete(a.archive);
+    }
+    // as on a board, the station looks again once a plan ran
+    if (a && boardKey !== DEMO_NEW_BOARD) {
+      const b = await this.board(boardKey);
+      const snap = this.live(b.snapshot);
+      this.snapCbs.forEach((cb) => cb(boardKey, snap));
+    }
     return { ok: true, results: [], error: null } as unknown as ActionOutcome;
   };
   openLogDir = async () => {};
