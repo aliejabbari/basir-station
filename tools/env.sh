@@ -5,6 +5,7 @@ export CARGO_HOME=/home/jabbari/nv2/basir_build/cargo-home
 # metadata hash, so a target dir shared between two checkouts reuses one's station-core as "fresh" in the other.
 export CARGO_TARGET_DIR=/data/station_targets/$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
 export npm_config_cache=/home/jabbari/nv2/basir_build/npm-cache
-export TMPDIR=/home/jabbari/nv2/basir_build/tmp
+# temp files on ext4: the NTFS drive rejects ":" in file names, which some tests create
+export TMPDIR=/data/station_targets/tmp
 export XDG_CACHE_HOME=/home/jabbari/nv2/basir_build/xdg-cache
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
