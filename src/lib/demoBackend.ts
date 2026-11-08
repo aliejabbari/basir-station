@@ -36,6 +36,8 @@ import type {
   ErrorInfo,
   Found,
   BoardFound,
+  BoardNet,
+  BoardScan,
   DirSize,
   HilPreflight,
   HilVerification,
@@ -176,21 +178,32 @@ export class BrowserBackend implements Backend {
       this.scanCbs.forEach((cb) => cb(i * 25, 253));
     }
     return [
-      { ip: "10.0.0.2", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "eth0", likely_board: true },
-      { ip: "10.0.0.3", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "eth0", likely_board: true, known_serial: "1423125011012", known_hostname: "vns" },
+      { ip: "10.0.0.2", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "enp3s0" },
+      { ip: "10.0.0.3", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "enp3s0", known_serial: "1423125011012", known_hostname: "vns" },
     ];
   };
 
-  scanBoards = async (): Promise<BoardFound[]> => {
+  /** A computer wired to the boards on enp3s0 (10.0.0.10), with Wi-Fi and Docker beside it. */
+  boardNet = async (): Promise<BoardNet> => ({
+    links: [{ iface: "enp3s0", addr: "10.0.0.10", prefix: 24 }],
+    ifaces: [
+      { name: "docker0", addrs: ["172.17.0.1/16"], wired: false, why_not: "virtual" },
+      { name: "enp3s0", addrs: ["10.0.0.10/24"], wired: true, why_not: null },
+      { name: "wlo1", addrs: ["192.168.100.20/24"], wired: false, why_not: "wireless" },
+    ],
+  });
+
+  scanBoards = async (): Promise<BoardScan> => {
     this.scanStop = false;
     for (let i = 1; i <= 10 && !this.scanStop; i++) {
       await sleep(150);
-      this.scanCbs.forEach((cb) => cb(i * 25, 254));
+      this.scanCbs.forEach((cb) => cb(i * 25, 253));
     }
     const banner = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13";
-    const base = { port: 22, banner, rtt_ms: 1, via: "eth0", likely_board: true, fingerprint: "SHA256:demo" };
-    return [
-      { ...base, ip: "10.0.0.3", known_serial: "1423125011012", known_hostname: "vns", known_by: "host_key", profile_id: "demo-vns", identity: null, jetson: true },
+    const base = { port: 22, banner, rtt_ms: 1, via: "enp3s0", shared_key: false };
+    // the 10.0.0.3 slot holds vns now (its own host key): vns-03, saved on the same address, is not there
+    const found: BoardFound[] = [
+      { ...base, ip: "10.0.0.3", fingerprint: "SHA256:demo-vns", known_serial: "1423125011012", known_hostname: "vns", known_by: "host_key", profile_id: "demo-vns", identity: null, jetson: true },
       {
         ...base,
         ip: "10.0.0.7",
@@ -202,8 +215,17 @@ export class BrowserBackend implements Backend {
         identity: { user: "vns", auth: "agent", key_path: null, hostname: "vns-04", serial: "1423125019999", model: "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super" },
         jetson: true,
       },
-      { ...base, ip: "10.0.0.20", banner: "SSH-2.0-dropbear_2020.81", likely_board: false, fingerprint: "SHA256:other", known_serial: null, known_hostname: null, known_by: null, profile_id: null, identity: null, jetson: false },
+      { ...base, ip: "10.0.0.20", banner: "SSH-2.0-dropbear_2020.81", fingerprint: "SHA256:other", known_serial: null, known_hostname: null, known_by: null, profile_id: null, identity: null, jetson: false },
     ];
+    const net = await this.boardNet();
+    const saved = (await this.listProfiles()).map((v) => {
+      const here = found.find((d) => d.ip === v.profile.host);
+      const mine = v.profile.last_serial;
+      const state = !here ? "absent" : here.known_serial && here.known_serial === mine ? "here" : here.known_serial && mine ? "other_board" : mine ? "unknown_device" : "unconfirmed";
+      const other = state !== "here" && here?.known_serial ? here : null;
+      return { profile_id: v.profile.id, state, other_serial: other?.known_serial ?? null, other_hostname: other?.known_hostname ?? null, other_profile_id: other?.profile_id ?? null, seen_at: null } as BoardScan["saved"][number];
+    });
+    return { ...net, found, saved, searched: true };
   };
   cancelScan = async () => {
     this.scanStop = true;

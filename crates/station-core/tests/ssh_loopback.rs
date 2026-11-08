@@ -254,6 +254,47 @@ mod service {
         }
     }
 
+    /// Boards swapped on one address: the board at a saved board's address is named by its host key (the
+    /// key exchange alone), and the saved board there is "not here" when the key is another board's, or an
+    /// unknown device's.
+    #[tokio::test]
+    async fn the_host_key_says_which_board_answers() {
+        use station_core::discovery::Found;
+        use station_core::fleet::{FleetData, KnownBoard};
+        use std::net::Ipv4Addr;
+        let (pa, pb) = (start_server().await, start_server().await);
+        let key = |port: u16| async move { ssh::Session::host_key(&target(port), Duration::from_secs(3)).await.unwrap().fingerprint };
+        let ka = key(pa).await;
+        assert_ne!(ka, key(pb).await, "two servers, two keys");
+        let dir = std::env::temp_dir().join(format!("station-keys-{}-{}", std::process::id(), station_core::fleet::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = |serial: &str, hostname: &str, fp: &str| (serial.to_string(), KnownBoard { serial: serial.into(), hostname: Some(hostname.into()), fingerprints: vec![fp.into()], ..Default::default() });
+        let saved = |id: &str, host: &str, port: u16, serial: &str| Profile { id: id.into(), name: id.into(), host: host.into(), port, user: "vns".into(), last_serial: Some(serial.into()), ..Default::default() };
+        let fleet = FleetData {
+            version: 1,
+            // vns-04's key is the one server A shows; vns-03 and vns-05 have keys of their own
+            boards: [known("1423125014304", "vns-04", &ka), known("1423125010225", "vns-03", "SHA256:vns-03-key"), known("1423125015555", "vns-05", "SHA256:vns-05-key")].into(),
+            profiles: vec![saved("p03", "127.0.0.1", pa, "1423125010225"), saved("p04", "10.0.0.3", 22, "1423125014304"), saved("p05", "127.0.0.1", pb, "1423125015555")],
+            ..Default::default()
+        };
+        std::fs::write(dir.join("boards.json"), serde_json::to_vec(&fleet).unwrap()).unwrap();
+        let st = Station::new(&dir, Arc::new(Rec::default()), Arc::new(Vault::default()));
+        let lo = Ipv4Addr::LOCALHOST;
+        let found = |port: u16| Found { ip: lo, port, banner: Some("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13".into()), rtt_ms: 1, via: String::new() };
+        let (boards, presence) = st.identify_hosts(vec![found(pa), found(pb)], false, &[(lo, pa), (lo, pb)]).await;
+        let a = boards.iter().find(|b| b.found.port == pa).unwrap();
+        assert_eq!((a.known_hostname.as_deref(), a.known_by, a.profile_id.as_deref(), a.jetson), (Some("vns-04"), Some("host_key"), Some("p04"), true));
+        let b = boards.iter().find(|b| b.found.port == pb).unwrap();
+        assert!(b.known_serial.is_none() && b.profile_id.is_none() && !b.jetson, "an unknown key is no board and no Jetson");
+        let of = |id: &str| presence.iter().find(|p| p.profile_id == id).unwrap().clone();
+        let v03 = of("p03");
+        assert_eq!((v03.state, v03.other_hostname.as_deref(), v03.other_profile_id.as_deref()), ("other_board", Some("vns-04"), Some("p04")), "vns-03's address answers with vns-04's key");
+        assert_eq!(of("p05").state, "unknown_device");
+        let v04 = of("p04");
+        assert_eq!((v04.state, v04.seen_at.as_deref()), ("not_searched", Some("127.0.0.1")), "vns-04 was saved elsewhere and answered here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn connect_through_the_service() {
         let port = start_server().await;

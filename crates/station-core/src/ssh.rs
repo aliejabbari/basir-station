@@ -148,19 +148,38 @@ fn map_connect_err(e: russh::Error, target: &Target) -> Error {
     }
 }
 
+fn client_config(opts: &Options) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: Some(opts.keepalive),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    })
+}
+
 impl Session {
     pub async fn connect(target: &Target, cred: &Credential, opts: &Options) -> Result<Session> {
-        let config = Arc::new(client::Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(opts.keepalive),
-            keepalive_max: 3,
-            nodelay: true,
-            ..Default::default()
-        });
         let seen = Arc::new(Mutex::new(None));
-        let recorder = Recorder { seen: seen.clone() };
+        let fut = client::connect(client_config(opts), target.addr(), Recorder { seen: seen.clone() });
+        Self::authenticated(fut, seen, target, cred, opts).await
+    }
+
+    /// `connect` over a TCP connection already made (one that leaves through a chosen interface).
+    pub async fn connect_on(stream: tokio::net::TcpStream, target: &Target, cred: &Credential, opts: &Options) -> Result<Session> {
+        let seen = Arc::new(Mutex::new(None));
+        let fut = client::connect_stream(client_config(opts), stream, Recorder { seen: seen.clone() });
+        Self::authenticated(fut, seen, target, cred, opts).await
+    }
+
+    async fn authenticated(
+        fut: impl std::future::Future<Output = std::result::Result<Handle<Recorder>, russh::Error>>,
+        seen: Arc<Mutex<Option<HostKey>>>,
+        target: &Target,
+        cred: &Credential,
+        opts: &Options,
+    ) -> Result<Session> {
         let addr = target.addr();
-        let fut = client::connect(config, addr.clone(), recorder);
         let mut handle = match tokio::time::timeout(opts.connect_timeout, fut).await {
             Err(_) => return Err(Error::Timeout { what: "connect".into(), addr }),
             Ok(Err(e)) => return Err(map_connect_err(e, target)),
@@ -177,10 +196,21 @@ impl Session {
     /// The server's host key, from a key exchange only: nothing is sent to authenticate (finding boards
     /// on the network matches it against the boards seen before).
     pub async fn host_key(target: &Target, timeout: Duration) -> Result<HostKey> {
+        let addr = target.addr();
+        let stream = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr.clone())).await {
+            Err(_) => return Err(Error::Timeout { what: "connect".into(), addr }),
+            Ok(Err(e)) => return Err(Error::from_io(e, &addr)),
+            Ok(Ok(s)) => s,
+        };
+        Self::host_key_on(stream, target, timeout).await
+    }
+
+    /// `host_key` over a TCP connection already made.
+    pub async fn host_key_on(stream: tokio::net::TcpStream, target: &Target, timeout: Duration) -> Result<HostKey> {
         let config = Arc::new(client::Config { inactivity_timeout: Some(timeout), nodelay: true, ..Default::default() });
         let seen = Arc::new(Mutex::new(None));
         let addr = target.addr();
-        let fut = client::connect(config, addr.clone(), Recorder { seen: seen.clone() });
+        let fut = client::connect_stream(config, stream, Recorder { seen: seen.clone() });
         let handle = match tokio::time::timeout(timeout, fut).await {
             Err(_) => return Err(Error::Timeout { what: "connect".into(), addr }),
             Ok(Err(e)) => return Err(map_connect_err(e, target)),

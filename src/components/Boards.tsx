@@ -6,11 +6,11 @@ import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
 import { acceptNewKey, connectProfile } from "../lib/connect";
 import { useBoard, useStore } from "../lib/store";
-import type { AuthKind, BoardFound, LocalNet, Profile, ProfileView } from "../lib/types";
+import type { AuthKind, BoardFound, BoardNet, BoardScan, Profile, ProfileView, SavedPresence } from "../lib/types";
 import { AboutDialog } from "./About";
 import { FlashDialog } from "./Setup";
 import { WizardButton } from "./wizard/Wizard";
-import { Badge, Button, Dialog, Dot, EmptyState, Field, IconButton, inputCls, Mono, sevTone, Td, Th } from "./ui";
+import { Badge, BidiText, Button, Dialog, Dot, EmptyState, Field, IconButton, inputCls, Mono, sevTone, Td, Th } from "./ui";
 
 export function emptyProfile(host = ""): Profile {
   return {
@@ -271,14 +271,14 @@ async function addAndConnect(x: BoardFound) {
 
 /** The boards a search found, each with its one-click connect. */
 function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => void }) {
-  const { t } = useI18n();
+  const { t, fill } = useI18n();
   const toast = useStore((s) => s.toast);
   const boards = useStore((s) => s.boards);
   const profiles = useStore((s) => s.profiles);
   const select = useStore((s) => s.select);
   const go = useStore((s) => s.go);
   const [busy, setBusy] = useState<string | null>(null);
-  const how = (x: BoardFound) => (x.known_by === "host_key" ? t.ux.scan.byKey : x.known_by === "address" ? t.ux.scan.byAddress : x.known_by === "login" ? t.ux.scan.byLogin : null);
+  const how = (x: BoardFound) => (x.known_by === "host_key" ? t.ux.scan.byKey : x.known_by === "login" ? t.ux.scan.byLogin : x.shared_key ? t.ux.scan.sharedKey : null);
   return (
     <div className="overflow-x-auto">
       <table className="w-full">
@@ -295,8 +295,9 @@ function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => voi
             const view = profiles.find((v) => v.profile.id === x.profile_id);
             const b = view ? boards[view.profile.id] : undefined;
             const connected = !!b?.snapshot && (b.state === "connected" || b.state === "refreshing");
-            const name = x.identity?.hostname ?? x.known_hostname ?? view?.profile.name ?? null;
-            const serial = x.identity?.serial ?? x.known_serial;
+            // named only when certain (its host key, or its serial read by a key login); a banner names nothing
+            const name = view?.profile.name ?? x.known_hostname ?? (x.known_by ? null : x.identity?.hostname) ?? null;
+            const serial = x.known_serial;
             return (
               <tr key={x.ip} className="border-b border-line/60 last:border-0">
                 <Td>
@@ -304,9 +305,10 @@ function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => voi
                 </Td>
                 <Td>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-medium">{name ?? <span className="text-dim">{t.ux.scan.unknown}</span>}</span>
+                    <span className="text-[13px] font-medium">{name ?? <span className="text-muted">{t.ux.scan.sshDevice}</span>}</span>
                     {serial && <bdi className="mono text-[11px] text-dim">…{serial.slice(-4)}</bdi>}
-                    {x.jetson ? <Badge tone="ok">{t.ux.scan.jetson}</Badge> : x.likely_board ? <Badge tone="info">{t.board.likely}</Badge> : null}
+                    {view && <Badge tone="accent">{t.ux.scan.saved}</Badge>}
+                    {x.jetson ? <Badge tone="ok">{t.ux.scan.jetson}</Badge> : name ? <Badge>{t.ux.scan.sshDevice}</Badge> : null}
                   </div>
                   {(how(x) || x.identity?.model) && (
                     <div className="mt-0.5 text-[11.5px] text-dim">
@@ -334,7 +336,12 @@ function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => voi
                       setBusy(x.ip);
                       try {
                         onPick?.();
-                        if (view) await connectProfile(view);
+                        if (view && (view.profile.host !== x.ip || view.profile.port !== x.port)) {
+                          // the board answered at another address than the one it was saved with: it moved
+                          await api.saveProfile({ ...view.profile, host: x.ip, port: x.port }, null);
+                          await useStore.getState().loadProfiles();
+                          await connectProfile(useStore.getState().profiles.find((v) => v.profile.id === view.profile.id) ?? view);
+                        } else if (view) await connectProfile(view);
                         else await addAndConnect(x);
                       } catch (e) {
                         toast({ kind: "error", title: asError(e).message });
@@ -343,7 +350,7 @@ function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => voi
                       }
                     }}
                   >
-                    {view ? t.ux.scan.connect : t.ux.scan.addConnect}
+                    {view ? (view.profile.host === x.ip ? t.ux.scan.connect : fill(t.ux.scan.connectAt, { ip: x.ip })) : t.ux.scan.addConnect}
                   </Button>
                 </Td>
               </tr>
@@ -355,20 +362,53 @@ function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => voi
   );
 }
 
+/** This computer's wired Ethernet links on 10.0.0.x, or why there is none (the interfaces, judged). */
+export function LinkLine({ net }: { net: BoardNet | null }) {
+  const { t, fill, lang } = useI18n();
+  if (!net) return <Loader2 className="size-4 animate-spin text-dim" />;
+  const why = (r: string | null) => t.ux.net.why[r ?? "unknown"] ?? r ?? "";
+  const notUsed = net.ifaces.filter((i) => !i.wired);
+  return (
+    <div className="space-y-1 text-[12.5px]">
+      {net.links.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-dim">{t.ux.scan.through}</span>
+          {net.links.map((n) => (
+            <Badge key={`${n.iface}${n.addr}`} tone="ok">
+              <Mono>{`${n.iface} ${n.addr}/${n.prefix}`}</Mono>
+            </Badge>
+          ))}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-warn/35 bg-warn-soft px-3 py-2 text-warn">{t.ux.scan.noLink}</div>
+      )}
+      {notUsed.length > 0 && (
+        <div className="text-[11.5px] text-dim">
+          <BidiText text={fill(t.ux.net.notUsed, { list: notUsed.map((i) => `${i.name} (${why(i.why_not)})`).join(lang === "fa" ? "، " : ", ") })} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ScanDialog({ onClose }: { onClose: () => void }) {
   const { t, f } = useI18n();
   const toast = useStore((s) => s.toast);
-  const [nets, setNets] = useState<LocalNet[] | null>(null);
-  const [found, setFound] = useState<BoardFound[] | null>(null);
+  const setLastScan = useStore((s) => s.setLastScan);
+  const [net, setNet] = useState<BoardNet | null>(null);
+  const [scan, setScan] = useState<BoardScan | null>(null);
   const [busy, setBusy] = useState(false);
   const [prog, setProg] = useState<[number, number]>([0, 0]);
   const [tryKeys, setTryKeys] = useLocalFlag("basir.scan.tryKeys", true);
   const run = async (keys = tryKeys) => {
     setBusy(true);
-    setFound(null);
+    setScan(null);
     setProg([0, 0]);
     try {
-      setFound(await api.scanBoards(22, keys));
+      const r = await api.scanBoards(22, keys);
+      setScan(r);
+      setNet({ links: r.links, ifaces: r.ifaces });
+      setLastScan(r);
     } catch (e) {
       toast({ kind: "error", title: asError(e).message });
     } finally {
@@ -376,7 +416,7 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
     }
   };
   useEffect(() => {
-    void api.localNetworks().then(setNets).catch(() => setNets([]));
+    void api.boardNet().then(setNet).catch(() => setNet({ links: [], ifaces: [] }));
     let off: (() => void) | undefined;
     void api.onScanProgress((d, tot) => setProg([d, tot])).then((u) => (off = u));
     void run();
@@ -386,6 +426,7 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const found = scan?.found ?? null;
   return (
     <Dialog
       open
@@ -410,17 +451,8 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <p className="mb-2 text-[12.5px] text-muted">{t.ux.scan.scope}</p>
-      <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px]">
-        <span className="text-dim">{t.board.networks}:</span>
-        {nets === null ? (
-          <Loader2 className="size-4 animate-spin text-dim" />
-        ) : (
-          [...nets.map((n) => `${n.iface} ${n.addr}/${n.prefix}`), ...(nets.some((n) => n.addr.startsWith("10.0.0.")) ? [] : ["10.0.0.0/24"])].map((n) => (
-            <Badge key={n}>
-              <Mono>{n}</Mono>
-            </Badge>
-          ))
-        )}
+      <div className="mb-3">
+        <LinkLine net={net} />
       </div>
       <label className="mb-3 flex items-center gap-2 text-[12.5px] text-muted">
         <input type="checkbox" checked={tryKeys} disabled={busy} onChange={(e) => setTryKeys(e.target.checked)} />
@@ -437,7 +469,7 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       )}
-      {found && found.length === 0 && <div className="text-[13px] text-muted">{t.board.scanNone}</div>}
+      {scan?.searched && found && found.length === 0 && <div className="text-[13px] text-muted">{t.board.scanNone}</div>}
       {found && found.length > 0 && <FoundTable found={found} onPick={onClose} />}
     </Dialog>
   );
@@ -445,14 +477,13 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
 
 /** While no board is connected: the network is searched every minute (port 22 and host keys only), and
  * the boards found are offered with one click. */
-function AutoFind({ onFound }: { onFound: (f: BoardFound[]) => void }) {
+function AutoFind() {
   const { t } = useI18n();
+  const setLastScan = useStore((s) => s.setLastScan);
   const [on, setOn] = useLocalFlag("basir.scan.auto", true);
   const anyConnected = useStore((s) => Object.values(s.boards).some((b) => !!b.snapshot));
   const dialogOpen = useStore((s) => s.boardUi?.kind === "scan");
   const [busy, setBusy] = useState(false);
-  const cb = useRef(onFound);
-  cb.current = onFound;
   useEffect(() => {
     if (!on || anyConnected || dialogOpen) return;
     let gone = false;
@@ -461,7 +492,7 @@ function AutoFind({ onFound }: { onFound: (f: BoardFound[]) => void }) {
       setBusy(true);
       try {
         const r = await api.scanBoards(22, false);
-        if (!gone) cb.current(r);
+        if (!gone) setLastScan(r);
       } catch {
         /* a failed search is tried again in a minute */
       } finally {
@@ -476,7 +507,7 @@ function AutoFind({ onFound }: { onFound: (f: BoardFound[]) => void }) {
       gone = true;
       window.clearTimeout(timer);
     };
-  }, [on, anyConnected, dialogOpen]);
+  }, [on, anyConnected, dialogOpen, setLastScan]);
   return (
     <label className="flex items-center gap-2 text-[12.5px] text-muted" title={t.ux.scan.autoHint}>
       <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} />
@@ -660,13 +691,13 @@ export function BoardPicker() {
 export function BoardsHome() {
   const { t, f, fill } = useI18n();
   const [flash, setFlash] = useState(false);
-  const [found, setFound] = useState<BoardFound[]>([]);
+  const scan = useStore((s) => s.lastScan);
   const boards = useStore((s) => s.boards);
   const power = useStore((s) => s.power);
   const setBoardUi = useStore((s) => s.setBoardUi);
   const profiles = useProfiles();
-  const online = new Set(found.map((x) => x.profile_id).filter(Boolean));
-  const fresh = found.filter((x) => !x.profile_id && (x.jetson || x.likely_board));
+  // what answers on 10.0.0.x that no saved board is
+  const fresh = (scan?.found ?? []).filter((x) => !x.profile_id);
   return (
     <div className="mx-auto max-w-[920px] pt-6">
       <FlashDialog open={flash} onClose={() => setFlash(false)} />
@@ -692,7 +723,7 @@ export function BoardsHome() {
         </div>
       </div>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <AutoFind onFound={setFound} />
+        <AutoFind />
       </div>
       {fresh.length > 0 && (
         <div className="mb-5 rounded-xl border border-accent/40 bg-accent-soft/40 p-3">
@@ -722,7 +753,6 @@ export function BoardsHome() {
                     <div className="flex items-center gap-2">
                       <span className="truncate text-[15px] font-semibold">{v.profile.name || v.profile.host}</span>
                       {v.demo && <Badge tone="info">demo</Badge>}
-                      {online.has(v.profile.id) && <Badge tone="ok"><Wifi className="size-3" /></Badge>}
                       {off && (
                         <Badge>
                           <Power className="size-3" />
@@ -748,6 +778,7 @@ export function BoardsHome() {
                     </IconButton>
                   )}
                 </div>
+                <Presence p={scan?.saved.find((x) => x.profile_id === v.profile.id)} />
                 {err && <ConnectError err={err} />}
                 <Button className="mt-4" variant="primary" busy={connecting} icon={<Plug className="size-4" />} onClick={() => void connectProfile(v)}>
                   {connecting ? t.board.connecting : err ? t.common.reconnect : t.common.connect}
@@ -757,6 +788,22 @@ export function BoardsHome() {
           })}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Where a saved board is after the last search: at its address only when the board answering there is this
+ * board (its host key, or its serial); a board swapped into its slot is named. */
+function Presence({ p }: { p: SavedPresence | undefined }) {
+  const { t, fill } = useI18n();
+  if (!p || p.state === "not_searched") return null;
+  const name = p.other_hostname ?? (p.other_serial ? `…${p.other_serial.slice(-4)}` : "—");
+  const text = fill(t.ux.presence[p.state] ?? p.state, { name }) + (p.seen_at ? ` ${fill(t.ux.presence.seenAt, { ip: p.seen_at })}` : "");
+  const tone = p.state === "here" ? "text-ok" : p.state === "other_board" || p.state === "unknown_device" ? "text-warn" : "text-dim";
+  return (
+    <div className={clsx("mt-2 flex items-start gap-1.5 text-[12.5px]", tone)} data-presence={p.state}>
+      {p.state === "here" ? <Wifi className="mt-0.5 size-3.5 shrink-0" /> : p.state === "absent" ? <Unplug className="mt-0.5 size-3.5 shrink-0" /> : <CircleAlert className="mt-0.5 size-3.5 shrink-0" />}
+      <BidiText text={text} />
     </div>
   );
 }

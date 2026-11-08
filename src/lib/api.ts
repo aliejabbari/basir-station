@@ -23,7 +23,8 @@ import type {
   CameraReady,
   Coverage,
   Found,
-  BoardFound,
+  BoardNet,
+  BoardScan,
   DirSize,
   MapCopy,
   MapCopyProgress,
@@ -75,8 +76,10 @@ export interface Backend {
   knownBoards(): Promise<KnownBoard[]>;
   localNetworks(): Promise<LocalNet[]>;
   scan(port: number): Promise<Found[]>;
-  /** Search the network for boards and name them without a password; `tryKeys` also logs in with this computer's SSH keys. */
-  scanBoards(port: number, tryKeys: boolean): Promise<BoardFound[]>;
+  /** Search 10.0.0.0/24 through a wired Ethernet port for boards, named without a password; `tryKeys` also logs in with this computer's SSH keys. */
+  scanBoards(port: number, tryKeys: boolean): Promise<BoardScan>;
+  /** This computer's wired Ethernet links on 10.0.0.0/24, and every interface judged. */
+  boardNet(): Promise<BoardNet>;
   cancelScan(): Promise<void>;
   /** What deleting each recording frees, measured on the board. */
   recordingSizes(boardKey: string, paths: string[]): Promise<DirSize[]>;
@@ -205,7 +208,8 @@ class TauriBackend implements Backend {
   knownBoards = () => this.call<KnownBoard[]>("known_boards");
   localNetworks = () => this.call<LocalNet[]>("local_networks");
   scan = (port: number) => this.call<Found[]>("scan_network", { port });
-  scanBoards = (port: number, tryKeys: boolean) => this.call<BoardFound[]>("scan_boards", { port, tryKeys });
+  scanBoards = (port: number, tryKeys: boolean) => this.call<BoardScan>("scan_boards", { port, tryKeys });
+  boardNet = () => this.call<BoardNet>("board_net");
   cancelScan = () => this.call<void>("cancel_scan");
   recordingSizes = (boardKey: string, paths: string[]) => this.call<DirSize[]>("recording_sizes", { boardKey, paths });
   connect = (profileId: string, password?: string | null) => this.call<ConnectResult>("connect", { profileId, password: password ?? null });
