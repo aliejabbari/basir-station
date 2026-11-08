@@ -37,6 +37,7 @@ use crate::demo;
 const FLEET_PASSWORDS: &str = "fleet-passwords";
 
 mod camera_ops;
+mod configs_ops;
 mod maps_ops;
 mod provision_ops;
 mod software_ops;
@@ -892,14 +893,33 @@ impl Station {
         if let Action::SetConfigValues { config, .. } = &action {
             req.configs = vec![config.clone()];
         }
+        // a serial-HIL config names a recording, a map and a DEM: the board says whether they are there and
+        // whether the map and DEM lie under the recording's track
+        let mut looked = false;
+        if let Action::MakeSerialHil { recording, data_file, images_dir, tiles_root, dem_path, activate } = &action {
+            let hr = crate::configs::HilRequest { recording: recording.as_deref(), data_file: data_file.as_deref(), images_dir: images_dir.as_deref(), tiles_root: tiles_root.as_deref(), dem_path: dem_path.as_deref(), activate: *activate };
+            let (stats, cov) = crate::configs::make_hil_lookups(&full, &hr);
+            req.stats = stats;
+            if let Some((target, tiles, dem)) = cov {
+                req.coverage = vec![target];
+                req.tiles_root = tiles;
+                req.dem_path = dem;
+                req.budget_s = 60.0;
+            }
+            looked = true;
+        }
         // a deletion is judged on what the board does right now: who writes where, and each folder's size
         let deleting = matches!(action, Action::DeleteRecordings { .. });
         if let Action::DeleteRecordings { paths } = &action {
             req.sizes = paths.clone();
             req.sections = vec!["services".into(), "runtime".into()];
         }
-        let r = if need.is_empty() && !deleting { ProbeReport::default() } else { self.extras(key, req).await? };
+        let r = if need.is_empty() && !deleting && !looked { ProbeReport::default() } else { self.extras(key, req).await? };
         let mut report = full;
+        if looked {
+            report.stats = r.stats.clone();
+            report.coverage = r.coverage.clone();
+        }
         if deleting {
             report.sizes = r.sizes.clone();
             report.services = r.services.clone().or(report.services);
@@ -1278,7 +1298,7 @@ mod tests {
         let form = st.config_settings("demo-vns", &c.path, &ch).await.unwrap();
         assert_eq!(form.changes, vec![actions::KeyChange { key: "masih.enabled".into(), value: "false".into() }, ch[1].clone()]);
         assert!(form.checks.iter().any(|k| k.code == "zoom_order"));
-        let plan = st.plan_action("demo-vns", Action::SetConfigValues { config: c.path.clone(), changes: form.changes.clone(), restart: Some(false) }).await.unwrap();
+        let plan = st.plan_action("demo-vns", Action::SetConfigValues { config: c.path.clone(), changes: form.changes.clone(), restart: Some(false), sync: None }).await.unwrap();
         assert_eq!(plan.steps.len(), 1);
         // recordings, with the analyses the demo probe carries
         let roots = st.recordings("demo-vns").await.unwrap();

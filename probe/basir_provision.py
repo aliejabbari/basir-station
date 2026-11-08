@@ -349,15 +349,19 @@ def say(line):
     sys.stdout.flush()
 
 
-def copy_tree_except(src, dst):
-    """src/ into dst/ except the build outputs (the top-level build, build_try, run_outputs)."""
+# what a config folder holds besides configs: copies and the folders of earlier deletions (set aside, not copied)
+CONFIG_JUNK = ("config/.deleted_*", "config/*.bak", "config/*.orig", "config/*.cfg.*")
+
+
+def copy_tree_except(src, dst, junk=()):
+    """src/ into dst/ except the build outputs (the top-level build, build_try, run_outputs) and `junk`."""
     if shutil.which("rsync"):
-        argv = ["rsync", "-a"] + ["--exclude=/%s" % e for e in EXCLUDE_TOP] + [src.rstrip("/") + "/", dst.rstrip("/") + "/"]
+        argv = ["rsync", "-a"] + ["--exclude=/%s" % e for e in EXCLUDE_TOP + tuple(junk)] + [src.rstrip("/") + "/", dst.rstrip("/") + "/"]
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if p.returncode != 0:
             raise Fail("rsync: " + p.stdout.decode("utf-8", "replace").strip()[-400:])
         return "rsync"
-    excl = ["--exclude=./%s" % e for e in EXCLUDE_TOP]
+    excl = ["--exclude=./%s" % e for e in EXCLUDE_TOP + tuple(junk)]
     tar1 = subprocess.Popen(["tar", "-C", src, "-cf", "-"] + excl + ["."], stdout=subprocess.PIPE)
     tar2 = subprocess.run(["tar", "-C", dst, "-xpf", "-"], stdin=tar1.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     tar1.stdout.close()
@@ -433,7 +437,7 @@ def build(spec_path):
             say("  an earlier %s was kept as %s" % (os.path.basename(new), os.path.basename(aside)))
         os.makedirs(new)
         if old:
-            how = copy_tree_except(old, new)
+            how = copy_tree_except(old, new, CONFIG_JUNK if spec.get("configs") else ())
             say("  %s copied without build/, build_try/, run_outputs/ (%s)" % (os.path.basename(old), how))
         # 2. the commit's tree over it
         step("source")
@@ -483,6 +487,30 @@ def build(spec_path):
                 raise Fail("%s changed on the board since the plan was made" % rel)
             write_atomic(d, base64.b64decode(item["content_b64"]), os.stat(s).st_mode & 0o7777)
             say("  %s: the board's file with %s from git" % (rel, ", ".join("[%s]" % x for x in item.get("sections", [])) or "nothing"))
+        # the config folder keeps the flight config, the serial-HIL config made from it and the run config; git's
+        # other configs and the old build's others are set aside (moved, never deleted)
+        cf = spec.get("configs")
+        if cf:
+            cdir = os.path.join(new, "config")
+            keep = set(cf.get("keep", []))
+            arch = cf["archive"]
+            moved = 0
+            for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []:
+                if name in keep:
+                    continue
+                dst = os.path.join(arch, name)
+                if os.path.lexists(dst):
+                    raise Fail("%s is in the archive already; not overwritten" % dst)
+                if not os.path.isdir(arch):
+                    os.makedirs(arch)
+                os.rename(os.path.join(cdir, name), dst)
+                moved += 1
+            for w in cf.get("write", []):
+                if safe_rel(w["rel"]):
+                    write_atomic(os.path.join(new, w["rel"]), base64.b64decode(w["content_b64"]), 0o644)
+                    say("  %s made from the flight config (the recording's frames, the live camera off)" % w["rel"])
+            left = sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []
+            say("  config/: %s; %d set aside in %s" % (", ".join(left) or "-", moved, arch))
         # the Jetson CMakeLists and DEPLOYED_COMMIT last: nothing carried may replace them
         jetson = os.path.join(new, "deploy", "CMakeLists.jetson.txt")
         if os.path.isfile(jetson):

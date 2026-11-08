@@ -4,7 +4,8 @@
 //! in about twenty minutes; building on the board takes longer and fails in more ways.
 //!
 //! Board to board goes through this computer as one tar stream (`maptransfer`), so it works from
-//! Windows and needs no keys between the boards. The units go into /etc with sudo on the target.
+//! Windows and needs no keys between the boards. The units go into /etc with sudo on the target. The copied
+//! build's config folder ends with its two configs (`configs::after_install`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,7 +150,17 @@ impl Station {
                 let cmd = format!("sudo -S -p '' -- sh -c {}", shell_quote(&format!("systemctl daemon-reload && systemctl enable {units} && {{ {}; }}", crate::actions::restart_bridge_and_basir())));
                 let s = dst.exec(&cmd, Some(format!("{pw}\n").as_bytes()), Duration::from_secs(120)).await;
                 match (r, s) {
-                    (Ok(a), Ok(b)) if a.ok() && b.ok() => p.meta = Some(format!("Basir_HIL -> {}", plan.build)),
+                    (Ok(a), Ok(b)) if a.ok() && b.ok() => {
+                        // the copied build brings the source board's whole config folder: two configs stay
+                        let configs = match crate::configs::after_install(&dst, None, &plan.build, "station").await {
+                            Ok(o) => format!(" · configs: {} + {}, {} set aside", o.flight.unwrap_or_else(|| "-".into()), o.hil.map(|h| format!("{} ({h})", crate::configs::HIL_NAME)).unwrap_or_else(|| format!("no serial HIL ({})", o.hil_why.unwrap_or_default())), o.archived),
+                            Err(e) => {
+                                tracing::warn!("configs after the copy: {e}");
+                                String::new()
+                            }
+                        };
+                        p.meta = Some(format!("Basir_HIL -> {}{configs}", plan.build));
+                    }
                     (Ok(a), Ok(b)) => fail(&mut p, format!("{} {}", a.stderr_text(), b.stderr_text()).trim().to_string()),
                     (Err(e), _) | (_, Err(e)) => fail(&mut p, e.to_string()),
                 }

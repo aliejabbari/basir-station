@@ -35,6 +35,8 @@ pub struct ProbeReport {
     pub files: Option<Vec<crate::actions::FileText>>,
     /// Folder sizes asked for with `--size` (recordings about to be deleted).
     pub sizes: Option<Vec<DirSize>>,
+    /// Paths looked at with `--stat` (a recording, map and DEM before a serial-HIL config names them).
+    pub stats: Option<Vec<PathStat>>,
     pub elapsed_ms: u64,
     pub truncated: bool,
 }
@@ -360,6 +362,43 @@ pub struct BuildsReport {
     pub agent_release: Option<Value>,
     pub history: BTreeMap<String, Vec<String>>,
     pub active_configs: Vec<String>,
+    /// What Station set aside from the config folders: `<moj>/.config_archive/<name>/`.
+    pub config_archives: Vec<ConfigArchive>,
+}
+
+/// A folder of `<moj>/.config_archive`: configs, copies and folders set aside from a build's `config/`
+/// (`<build>_<time>`), or the copies Station keeps before each config edit (`<build>_backups`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ConfigArchive {
+    pub path: String,
+    pub name: String,
+    /// The names it holds (the first 400).
+    pub entries: Vec<String>,
+    pub count: u64,
+    pub truncated: bool,
+    pub mtime: Option<i64>,
+}
+
+/// A folder inside a build's `config/` (a `.deleted_<time>` folder, or one made by hand).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ConfigDir {
+    pub name: String,
+    pub entries: u64,
+}
+
+/// Whether a path is on the board (`--stat`): a file with its size, a folder with its entries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PathStat {
+    pub path: String,
+    pub exists: bool,
+    /// `file`, `dir` or `other`
+    pub kind: Option<String>,
+    pub size: Option<u64>,
+    pub entries: Option<u64>,
+    pub mtime: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -388,6 +427,7 @@ pub struct Build {
     pub cmake: Option<BTreeMap<String, String>>,
     pub configs: Vec<ConfigSummary>,
     pub config_backups: Vec<String>,
+    pub config_dirs: Vec<ConfigDir>,
 }
 
 impl Build {
@@ -501,6 +541,10 @@ pub struct ConfigSummary {
     pub data_file: Option<String>,
     /// The principal point it sets (`map.lens_cx`, `map.lens_cy`): the camera it was calibrated for.
     pub lens: Option<Vec<Option<f64>>>,
+    /// The role its own comments give it (`serial_hil`, `flight`; see `configs`), and for a serial-HIL config
+    /// Station made, the flight config it was made from.
+    pub role: Option<String>,
+    pub made_from: Option<String>,
     pub text: Option<String>,
     pub kv: Option<BTreeMap<String, String>>,
     pub paths: Option<Vec<CfgPath>>,

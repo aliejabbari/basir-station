@@ -211,6 +211,8 @@ fn repo(dir: &Path) -> (String, String) {
     put(&b.join("run_basir_hil.sh"), "#!/bin/bash\nBASE_DIR=/home/vns/Desktop/moj/Basir_HIL\nCONFIG=\"$BASE_DIR/config/serial_hil_imx_flight.cfg\"\nexec \"$BASE_DIR/build/basir\" \"$CONFIG\"\n", true);
     put(&b.join("config/serial_hil_imx_flight.cfg"), "[map]\nlens_cx = 713.6\n\n[matcher.2]\ntype = lightglue\n", false);
     put(&b.join("config/serial_hil_python_like.cfg"), "[streamer]\nport = /dev/ttyTHS0\n", false);
+    // one of BASIR's many experiment configs: a build on the board sets it aside
+    put(&b.join("config/kashan_loma_nano.cfg"), "[map]\nlens_cx = 1\n", false);
     put(&b.join("src/main.cpp"), "int main() {}\n", false);
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "flight build"]);
@@ -261,6 +263,9 @@ async fn a_commit_built_on_the_board_and_switched_to() {
     put(&old_dir.join("run_basir_hil.sh"), &format!("#!/bin/bash\nCONFIG=\"{}/config/serial_hil_python_like.cfg\"\nexec ./build/basir \"$CONFIG\" --no-viz\n", old_dir.display()), true);
     put(&old_dir.join("config/serial_hil_python_like.cfg"), "[streamer]\nport = /dev/ttyTHS1\n", false);
     put(&old_dir.join("config/serial_hil_imx_flight.cfg"), "# TAKI_2026-10-18_HADI1\n[map]\nlens_cx = 745.5\n\n[matcher.4]\ntype = loma_trt\n", false);
+    // what earlier deletions and edits left in the config folder: not carried into the new build
+    put(&old_dir.join("config/.deleted_20261101-101010/old.cfg"), "[old]\n", false);
+    put(&old_dir.join("config/serial_hil_imx_flight.cfg.orig"), "old\n", false);
     put(&old_dir.join("models/loma.engine"), "engine", false);
     put(&old_dir.join("run_outputs/service_logs/basir_service.log"), "old run\n", false);
     std::fs::create_dir_all(old_dir.join("build")).unwrap();
@@ -301,6 +306,19 @@ async fn a_commit_built_on_the_board_and_switched_to() {
         jobs: 2,
         cache_dir: base.join("pc-cache"),
         store: Some(store.clone()),
+        configs: Some(station_core::configs::BuildIn {
+            flight: Some("serial_hil_imx_flight.cfg".into()),
+            hil: None,
+            run: Some("serial_hil_python_like.cfg".into()),
+            source: Some(station_core::configs::DataSource {
+                data_file: "/home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt".into(),
+                images_dir: "/home/vns/Desktop/moj/data/Kashan_2".into(),
+                tiles_root: "/home/vns/Desktop/moj/data/map/kashan".into(),
+                dem_path: "/home/vns/Desktop/moj/data/map/DEM/esfahan.tif".into(),
+                ..Default::default()
+            }),
+            listing: vec!["serial_hil_imx_flight.cfg".into(), "serial_hil_python_like.cfg".into(), "kashan_loma_nano.cfg".into(), "serial_hil_imx_flight.cfg.orig".into(), ".deleted_20261101-101010".into()],
+        }),
     };
     let plan = pv::plan_build(&s, inp(None)).await.expect("plan");
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
@@ -322,6 +340,12 @@ async fn a_commit_built_on_the_board_and_switched_to() {
     assert!(plan.cmake_upload.is_some(), "the board has no cmake: the Station sends its own");
     assert_eq!(plan.steps.first().map(String::as_str), Some("clock"));
     assert_eq!(plan.steps.last().map(String::as_str), Some("verify"));
+    // the plan says what the new config folder keeps and sets aside
+    let pc = plan.configs.as_ref().expect("the configs in the plan");
+    assert_eq!(pc.keep, vec!["serial_hil_dataset.cfg", "serial_hil_imx_flight.cfg", "serial_hil_python_like.cfg"]);
+    assert_eq!(pc.archived, vec!["kashan_loma_nano.cfg"]);
+    assert_eq!(pc.hil.as_deref(), Some("serial_hil_dataset.cfg"));
+    assert!(plan.commands.iter().any(|c| c.starts_with("config/: keep ")), "{:?}", plan.commands);
 
     let (report, seen) = recorder();
     let p = pv::run_build(pv::fixed_session(s.clone()), plan.clone(), Sudo::AsUser, report).await;
@@ -337,6 +361,21 @@ async fn a_commit_built_on_the_board_and_switched_to() {
     let flight = std::fs::read_to_string(new_dir.join("config/serial_hil_imx_flight.cfg")).unwrap();
     assert!(flight.starts_with("# TAKI_2026-10-18_HADI1\n[map]\nlens_cx = 745.5\n") && flight.contains("[poori]\nenabled = false"), "{flight}");
     assert_eq!(std::fs::read_to_string(new_dir.join("models/loma.engine")).unwrap(), "engine");
+    // the new config folder: the flight config, the serial-HIL config made from it, the config the run script
+    // starts; git's experiment config set aside beside the builds, the old copies and folders never copied
+    let mut left: Vec<String> = std::fs::read_dir(new_dir.join("config")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, vec!["serial_hil_dataset.cfg", "serial_hil_imx_flight.cfg", "serial_hil_python_like.cfg"]);
+    let hil = std::fs::read_to_string(new_dir.join("config/serial_hil_dataset.cfg")).unwrap();
+    let (fk, hk) = (station_core::cfg::parse(&flight).kv, station_core::cfg::parse(&hil).kv);
+    assert!(station_core::configs::sync_diff(&fk, &hk).is_empty(), "made from the new flight config: {hil}");
+    assert_eq!((hk["hil_camera_serial.enabled"].as_str(), hk["data.file"].as_str()), ("false", "/home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt"));
+    assert!(hk.contains_key("poori.enabled"), "git's new [poori] in it too");
+    let arch: Vec<PathBuf> = std::fs::read_dir(moj.join(".config_archive")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(arch.len(), 1);
+    assert!(arch[0].file_name().unwrap().to_string_lossy().starts_with(&format!("Basir_HIL_{}_", &new_sha[..7])));
+    assert_eq!(std::fs::read_to_string(arch[0].join("kashan_loma_nano.cfg")).unwrap(), "[map]\nlens_cx = 1\n");
+    assert!(log.contains("config/: serial_hil_dataset.cfg, serial_hil_imx_flight.cfg, serial_hil_python_like.cfg; 1 set aside"), "{log}");
     assert_eq!(std::fs::read_to_string(new_dir.join("src/main.cpp")).unwrap(), "int main() { return 0; }\n", "git's source, not the board's old one");
     let cache = std::fs::read_to_string(new_dir.join("build/CMakeCache.txt")).unwrap();
     assert!(cache.contains("CMAKE_CUDA_ARCHITECTURES:STRING=87") && cache.contains(&format!("OpenCV_DIR:PATH={}", opencv.display())));

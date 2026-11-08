@@ -415,7 +415,7 @@ pub fn validate_value(key: &str, value: &str) -> Result<String, Check> {
 // ─────────────────────────────── the board's facts ───────────────────────────────
 
 /// The keys a binary reads, as `cfg::compatibility` decides it.
-fn binary_reads(bin: Option<&Binary>, key: &str) -> Option<bool> {
+pub(crate) fn binary_reads(bin: Option<&Binary>, key: &str) -> Option<bool> {
     let bin = bin?;
     if let Some((_, leaf)) = matcher_section(key) {
         return Some(["name", "type", "enabled"].contains(&leaf) || bin.matcher_keys.iter().any(|k| k == leaf));

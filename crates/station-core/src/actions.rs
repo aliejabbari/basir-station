@@ -38,11 +38,15 @@ pub enum Action {
     /// change keys of a config, keeping its layout and comments; a key the config lacks is added at the
     /// end of its section, a missing section at the end of the file. On the config the service runs,
     /// BASIR restarts on it unless `restart` is false (the settings form offers the restart afterwards).
+    /// A change of the board's flight config goes into its serial-HIL config too, in the same plan, except
+    /// the data-source keys (`configs::DATA_SOURCE_KEYS`), unless `sync` is false.
     SetConfigValues {
         config: String,
         changes: Vec<KeyChange>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restart: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync: Option<bool>,
     },
     /// copy a config into another build's config folder
     CarryConfig { config: String, to_build: String },
@@ -75,8 +79,34 @@ pub enum Action {
     Power { op: String },
     /// delete recordings (BASIR run folders, logger sessions) for good; never one being written
     DeleteRecordings { paths: Vec<String> },
-    /// move configs into a `.deleted_<time>` folder beside them; never the one the service runs
+    /// move configs into `<moj>/.config_archive/<build>_<time>/`; never one a run script starts
     DeleteConfigs { configs: Vec<String> },
+    /// set aside what the config folders of these builds (every build when empty) hold besides their two
+    /// configs and the config their run script starts (`configs`): into `<moj>/.config_archive/<build>_<time>/`
+    TidyConfigs {
+        #[serde(default)]
+        builds: Vec<String>,
+    },
+    /// bring a `.config_archive` folder back into its build's config folder, never over a file there
+    RestoreConfigs { archive: String },
+    /// write the board's serial-HIL config (`serial_hil_dataset.cfg`) from its flight config: the same text
+    /// with the frames from a recording (`recording`, or `data_file` and `images_dir`), and the map and DEM of
+    /// its area. Nothing chosen: made again from the flight config with the frames it has (a re-sync).
+    MakeSerialHil {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiles_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dem_path: Option<String>,
+        /// BASIR runs it once it is written.
+        #[serde(default)]
+        activate: bool,
+    },
 }
 
 /// A lens calibration from the camera page (`calib_result.json`'s chosen solution).
@@ -115,18 +145,10 @@ pub fn valid_label(l: &str) -> bool {
         && parts[1].bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
 }
 
-fn plan_calibration(r: &ProbeReport, p: &mut Plan, config: &str, label: &str, c: &Calibration, files: &[FileText]) -> Result<()> {
-    if !valid_label(label) {
-        return Err(Error::Other(format!("label {label}: expected NAME_YYYY-MM-DD_TAG, e.g. TAKI_2026-10-27_HADI1")));
-    }
-    let finite = [c.fx, c.fy, c.cx, c.cy, c.rms, c.fov_x, c.fov_y].iter().chain(c.dist.iter()).all(|v| v.is_finite());
-    if !finite || c.dist.len() != 5 || c.fx < 200.0 || c.fy < 200.0 || c.width == 0 || c.height == 0 || c.cx <= 0.0 || c.cy <= 0.0 || c.cx >= f64::from(c.width) || c.cy >= f64::from(c.height) {
-        return Err(Error::Other("the calibration is not usable (values out of range)".into()));
-    }
-    let f = file(files, config)?;
-    let old_text = f.text.clone().unwrap_or_default();
-    let old = cfg::parse(&old_text).kv;
-    let mut text = old_text.clone();
+/// A config's text with the calibration written into `[map]`, `[classical]` and `[ground_speed]` under its
+/// label (a header comment, an earlier station header replaced, not stacked).
+fn calibrated_text(old_text: &str, label: &str, c: &Calibration) -> String {
+    let mut text = old_text.to_string();
     let dist = c.dist.iter().map(|d| format!("{d:.6}")).collect::<Vec<_>>().join(", ");
     let n2 = |v: f64| format!("{v:.2}");
     let sets: Vec<(&str, &str, String)> = vec![
@@ -170,7 +192,22 @@ fn plan_calibration(r: &ProbeReport, p: &mut Plan, config: &str, label: &str, c:
         body.push_str(lines[i]);
         i += 1;
     }
-    text = fix_link(r, p, format!("{header}{body}"), r.builds().iter().find(|b| b.alias_of.is_none() && b.configs.iter().any(|c| c.path == config)));
+    format!("{header}{body}")
+}
+
+fn plan_calibration(r: &ProbeReport, p: &mut Plan, config: &str, label: &str, c: &Calibration, files: &[FileText]) -> Result<()> {
+    if !valid_label(label) {
+        return Err(Error::Other(format!("label {label}: expected NAME_YYYY-MM-DD_TAG, e.g. TAKI_2026-10-27_HADI1")));
+    }
+    let finite = [c.fx, c.fy, c.cx, c.cy, c.rms, c.fov_x, c.fov_y].iter().chain(c.dist.iter()).all(|v| v.is_finite());
+    if !finite || c.dist.len() != 5 || c.fx < 200.0 || c.fy < 200.0 || c.width == 0 || c.height == 0 || c.cx <= 0.0 || c.cy <= 0.0 || c.cx >= f64::from(c.width) || c.cy >= f64::from(c.height) {
+        return Err(Error::Other("the calibration is not usable (values out of range)".into()));
+    }
+    let f = file(files, config)?;
+    let old_text = f.text.clone().unwrap_or_default();
+    let old = cfg::parse(&old_text).kv;
+    let owner = r.builds().iter().find(|b| b.alias_of.is_none() && b.configs.iter().any(|c| c.path == config));
+    let text = fix_link(r, p, calibrated_text(&old_text, label, c), owner);
     let was = |k: &str| old.get(k).and_then(|v| v.trim().parse::<f64>().ok());
     p.notes.push(note(
         "calib.change",
@@ -182,7 +219,18 @@ fn plan_calibration(r: &ProbeReport, p: &mut Plan, config: &str, label: &str, c:
         }
     }
     p.steps.push(edit(config, f, text));
-    if derive::active_build(r).and_then(|a| a.config_real).as_deref() == Some(config) {
+    let mut written = vec![config.to_string()];
+    // the board's serial-HIL config is the flight config with recorded frames: the same camera
+    if let Some(h) = crate::configs::mirror_target(r, config) {
+        let hf = file(files, &h.path)?;
+        let ht = fix_link(r, p, calibrated_text(hf.text.as_deref().unwrap_or(""), label, c), owner);
+        if hf.text.as_deref() != Some(ht.as_str()) {
+            p.steps.push(edit(&h.path, hf, ht));
+            p.notes.push(note("sync.calibration", json!({"config": h.name})));
+            written.push(h.path.clone());
+        }
+    }
+    if derive::active_build(r).and_then(|a| a.config_real).is_some_and(|a| written.contains(&a)) {
         p.steps.extend(restart_steps(&[SERVICE]));
     }
     Ok(())
@@ -206,6 +254,9 @@ pub enum Step {
         diff: Vec<DiffLine>,
         #[serde(skip)]
         content: String,
+        /// Where the copy of the old text goes (a config's: the config archive); none: beside the file.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_dir: Option<String>,
     },
     CopyFile { src: String, dst: String },
     /// A new file the station makes (a config); `preview` is its text as added lines.
@@ -257,6 +308,11 @@ pub enum Step {
     },
     /// A file moved (renamed) into a backup folder, not deleted.
     TrashFile { path: String, dst: String },
+    /// A config, a copy or a folder moved (renamed) into the config archive, or back; never over anything.
+    /// `what`: `config`, `backup` or `folder`.
+    ArchiveMove { path: String, dst: String, what: &'static str },
+    /// An archive folder removed once it is empty (what it held went back); a folder still holding anything stays.
+    RemoveEmptyDir { path: String },
 }
 
 /// A recording written to within this many seconds counts as being written.
@@ -268,7 +324,7 @@ pub struct Note {
     pub params: BTreeMap<String, Value>,
 }
 
-fn note(code: &'static str, params: Value) -> Note {
+pub(crate) fn note(code: &'static str, params: Value) -> Note {
     let params = match params {
         Value::Object(m) => m.into_iter().collect(),
         _ => BTreeMap::new(),
@@ -373,7 +429,7 @@ const UNITS: &[&str] = &["basir-hil.service", "basir-bridge.service", "basir-age
 const OPS: &[&str] = &["start", "stop", "restart"];
 
 /// Only plain absolute paths go into a command line.
-fn safe_path(p: &str) -> Result<&str> {
+pub(crate) fn safe_path(p: &str) -> Result<&str> {
     if p.starts_with('/') && !p.contains("..") && p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c)) {
         Ok(p)
     } else {
@@ -393,7 +449,19 @@ pub fn files_needed(r: &ProbeReport, action: &Action) -> Vec<String> {
             .and_then(|b| b.run_script.as_ref())
             .map(|rs| vec![rs.path.clone()])
             .unwrap_or_default(),
-        Action::SetConfigValues { config, .. } | Action::ApplyCalibration { config, .. } => vec![config.clone()],
+        Action::SetConfigValues { config, sync, .. } => {
+            let mut v = vec![config.clone()];
+            if *sync != Some(false) {
+                v.extend(crate::configs::mirror_target(r, config).map(|h| h.path));
+            }
+            v
+        }
+        Action::ApplyCalibration { config, .. } => {
+            let mut v = vec![config.clone()];
+            v.extend(crate::configs::mirror_target(r, config).map(|h| h.path));
+            v
+        }
+        Action::MakeSerialHil { activate, .. } => crate::configs::make_hil_files(r, *activate),
         Action::Activate { config } => owner_build(r, config)
             .and_then(|b| b.run_script.as_ref())
             .map(|rs| vec![rs.path.clone()])
@@ -426,6 +494,9 @@ fn service_build(r: &ProbeReport) -> Option<&Build> {
 /// The config a HIL is made from: the service build's calibrated camera config (live camera on, a
 /// calibration label in it), else the config the service runs now.
 pub fn pick_base_config(r: &ProbeReport) -> Option<String> {
+    if let Some(f) = crate::configs::board_roles(r).and_then(|x| x.flight) {
+        return Some(f.path);
+    }
     let b = service_build(r)?;
     let camera = |c: &&crate::model::ConfigSummary| c.camera;
     let mut cands: Vec<&crate::model::ConfigSummary> = b.configs.iter().filter(camera).filter(|c| !c.name.starts_with("HIL_")).collect();
@@ -452,7 +523,7 @@ fn real_build<'a>(r: &'a ProbeReport, name: &str) -> Result<&'a Build> {
     }
 }
 
-fn file<'a>(files: &'a [FileText], path: &str) -> Result<&'a FileText> {
+pub(crate) fn file<'a>(files: &'a [FileText], path: &str) -> Result<&'a FileText> {
     let f = files.iter().find(|f| f.path == path).ok_or_else(|| Error::NotFound(path.to_string()))?;
     if let Some(e) = &f.error {
         return Err(Error::Other(format!("{path}: {e}")));
@@ -460,9 +531,25 @@ fn file<'a>(files: &'a [FileText], path: &str) -> Result<&'a FileText> {
     Ok(f)
 }
 
-fn edit(path: &str, f: &FileText, new_text: String) -> Step {
+/// An edit of `path` from the text it was read with; a config's copy of the old text goes to the archive.
+pub(crate) fn edit(path: &str, f: &FileText, new_text: String) -> Step {
     let old = f.text.clone().unwrap_or_default();
-    Step::EditFile { path: path.to_string(), md5: f.md5.clone().unwrap_or_default(), diff: line_diff(&old, &new_text, 2), content: new_text }
+    Step::EditFile { path: path.to_string(), md5: f.md5.clone().unwrap_or_default(), diff: line_diff(&old, &new_text, 2), content: new_text, backup_dir: crate::configs::backups_dir(path) }
+}
+
+/// A plan with no step yet, for this board.
+pub(crate) fn empty_plan(r: &ProbeReport, action: Action) -> Plan {
+    let id = r.identity.as_ref();
+    Plan {
+        id: crate::fleet::new_id(),
+        action,
+        serial: id.and_then(|i| i.serial.clone()),
+        hostname: id.and_then(|i| i.hostname.clone()),
+        needs_sudo: false,
+        steps: vec![],
+        notes: vec![],
+        home: id.and_then(|i| i.home.clone()),
+    }
 }
 
 /// The web UI bridge of older BASIR builds (`tools/masih_web_bridge.py`) deadlocks on SIGTERM: its handler
@@ -487,7 +574,7 @@ pub fn restart_bridge_and_basir() -> String {
     format!("{{ {BRIDGE_STOP} 2>/dev/null; systemctl start {BRIDGE} 2>/dev/null; }}; systemctl restart {SERVICE}")
 }
 
-fn restart_steps(units: &[&str]) -> Vec<Step> {
+pub(crate) fn restart_steps(units: &[&str]) -> Vec<Step> {
     units.iter().map(|u| Step::Sudo { what: "restart", command: restart_command(u) }).collect()
 }
 
@@ -697,7 +784,7 @@ fn plan_prepare_hil(r: &ProbeReport, p: &mut Plan, recording: &str, name: &str, 
 /// Put a config's link on the board's 40-pin header UART at the protocol's speed (`cfg_settings::link_fix`):
 /// every config the station writes talks to the autopilot on that UART, MOHAJER or Poori. A note lists
 /// what changed.
-fn fix_link(r: &ProbeReport, p: &mut Plan, text: String, owner: Option<&Build>) -> String {
+pub(crate) fn fix_link(r: &ProbeReport, p: &mut Plan, text: String, owner: Option<&Build>) -> String {
     let fix = crate::cfg_settings::link_fix(r, &cfg::parse(&text).kv, owner.and_then(|b| b.main_binary()).filter(|b| b.scanned()));
     if fix.is_empty() {
         return text;
@@ -709,7 +796,11 @@ fn fix_link(r: &ProbeReport, p: &mut Plan, text: String, owner: Option<&Build>) 
         }
     }
     let uart = crate::setup::header_uart(r).port;
-    p.notes.push(note("config.link_fixed", json!({"keys": fix.iter().map(|c| format!("{} = {}", c.key, c.value)).collect::<Vec<_>>(), "uart": uart})));
+    let keys: Vec<String> = fix.iter().map(|c| format!("{} = {}", c.key, c.value)).collect();
+    // the same fix in both of the board's configs is said once
+    if !p.notes.iter().any(|n| n.code == "config.link_fixed" && n.params.get("keys") == Some(&json!(keys))) {
+        p.notes.push(note("config.link_fixed", json!({"keys": keys, "uart": uart})));
+    }
     text
 }
 
@@ -837,6 +928,9 @@ fn plan_delete_configs(r: &ProbeReport, p: &mut Plan, configs: &[String], statio
     for c in configs {
         let c = safe_path(c)?.to_string();
         let owner = owner_build(r, &c).ok_or_else(|| Error::NotFound(format!("{c} is not a config the board listed")))?;
+        if crate::configs::board_roles(r).is_some_and(|x| [x.flight, x.hil].iter().flatten().any(|p| p.path == c)) {
+            p.notes.push(note("configs.role_deleted", json!({"config": c.rsplit('/').next()})));
+        }
         if active_real.as_deref() == Some(c.as_str()) {
             return Err(Error::Other(format!("{c} is the config basir-hil runs; it cannot be deleted")));
         }
@@ -848,30 +942,20 @@ fn plan_delete_configs(r: &ProbeReport, p: &mut Plan, configs: &[String], statio
                 }
             }
         }
-        let (dir, name) = c.rsplit_once('/').ok_or_else(|| Error::Other(format!("not a path: {c}")))?;
-        let trash = format!("{dir}/.deleted_{stamp}");
+        let name = c.rsplit_once('/').map(|(_, n)| n).ok_or_else(|| Error::Other(format!("not a path: {c}")))?;
+        // into the config archive beside the builds, so the config folder keeps only what runs
+        let trash = crate::configs::fresh_archive_dir(r, owner, &stamp);
         if !dirs.contains(&trash) {
             dirs.push(trash.clone());
         }
-        let _ = owner;
-        p.steps.push(Step::TrashFile { path: c.clone(), dst: format!("{trash}/{name}") });
+        p.steps.push(Step::ArchiveMove { path: c.clone(), dst: format!("{trash}/{name}"), what: "config" });
     }
-    p.notes.push(note("configs.trash", json!({"count": p.steps.len(), "dirs": dirs})));
+    p.notes.insert(0, note("configs.trash", json!({"count": p.steps.len(), "dirs": dirs})));
     Ok(())
 }
 
 pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: f64) -> Result<Plan> {
-    let id = r.identity.as_ref();
-    let mut p = Plan {
-        id: crate::fleet::new_id(),
-        action: action.clone(),
-        serial: id.and_then(|i| i.serial.clone()),
-        hostname: id.and_then(|i| i.hostname.clone()),
-        needs_sudo: false,
-        steps: vec![],
-        notes: vec![],
-        home: id.and_then(|i| i.home.clone()),
-    };
+    let mut p = empty_plan(r, action.clone());
     match action {
         Action::Service { unit, op } => {
             let u = unit_name(unit);
@@ -897,13 +981,14 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             p.steps.extend(restart_steps(&[SERVICE]));
         }
         Action::SelectConfig { build, config } => plan_select(r, &mut p, build, config, files)?,
-        Action::SetConfigValues { config, changes, restart } => {
+        Action::SetConfigValues { config, changes, restart, sync } => {
             let f = file(files, config)?;
             let mut text = f.text.clone().unwrap_or_default();
             let parsed = cfg::parse(&text);
             if changes.is_empty() {
                 return Err(Error::Other("no change to make".into()));
             }
+            let mut values: Vec<(String, String)> = Vec::new();
             // the autopilot's port is the 40-pin header's UART, a hardware fact: no edit names another one
             let uart = crate::setup::header_uart(r).port;
             for ch in changes {
@@ -939,6 +1024,7 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                     p.notes.push(note("config.new_key", json!({"key": ch.key})));
                 }
                 text = cfg::set_value(&text, section, key, &value);
+                values.push((ch.key.clone(), value));
             }
             let owner = r.builds().iter().find(|b| b.configs.iter().any(|c| c.path == *config));
             // every write leaves the link on the header UART at the protocol's speed, for MOHAJER and Poori
@@ -951,7 +1037,37 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                 }
             }
             p.steps.push(edit(config, f, text));
-            if derive::active_build(r).and_then(|a| a.config_real).as_deref() == Some(config.as_str()) {
+            let mut written = vec![config.clone()];
+            // the board's flight config: the same keys go into its serial-HIL config, all but the data source
+            let target = if *sync == Some(false) { None } else { crate::configs::mirror_target(r, config) };
+            if let Some(h) = target {
+                let (same, own): (Vec<&(String, String)>, Vec<&(String, String)>) = values.iter().partition(|(k, _)| !crate::configs::is_data_source_key(k));
+                let hf = file(files, &h.path)?;
+                let mut ht = hf.text.clone().unwrap_or_default();
+                for (k, v) in &same {
+                    if let Some((section, key)) = k.rsplit_once('.') {
+                        ht = cfg::set_value(&ht, section, key, v);
+                    }
+                }
+                ht = fix_link(r, &mut p, ht, owner);
+                if hf.text.as_deref() != Some(ht.as_str()) {
+                    p.steps.push(edit(&h.path, hf, ht));
+                    written.push(h.path.clone());
+                }
+                if !same.is_empty() {
+                    p.notes.push(note("sync.mirrored", json!({"config": h.name, "keys": same.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()})));
+                }
+                if !own.is_empty() {
+                    p.notes.push(note("sync.data_source_kept", json!({"config": h.name, "keys": own.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()})));
+                }
+            } else if let Some(roles) = crate::configs::board_roles(r).filter(|x| x.hil.as_ref().is_some_and(|h| h.path == *config)) {
+                // the serial-HIL config alone: the flight config keeps its values
+                let differs: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).filter(|k| !crate::configs::is_data_source_key(k)).collect();
+                if !differs.is_empty() {
+                    p.notes.push(note("sync.hil_only", json!({"flight": roles.flight.map(|f| f.name), "keys": differs})));
+                }
+            }
+            if derive::active_build(r).and_then(|a| a.config_real).is_some_and(|a| written.contains(&a)) {
                 if *restart == Some(false) {
                     p.notes.push(note("config.restart_later", json!({})));
                 } else {
@@ -978,6 +1094,9 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
         Action::SwitchBuild { to_build } => plan_switch(r, &mut p, to_build)?,
         Action::Activate { config } => {
             let owner = owner_build(r, config).ok_or_else(|| Error::NotFound(config.clone()))?;
+            if let Some(roles) = crate::configs::board_roles(r).filter(|x| x.hil.as_ref().is_some_and(|h| h.path == *config)) {
+                p.notes.push(note("hil.activated", json!({"flight": roles.flight.map(|f| f.name)})));
+            }
             let a = derive::active_build(r).ok_or_else(|| Error::NotFound("basir-hil.service".into()))?;
             if a.unit_build.as_deref() == Some(owner.name.as_str()) {
                 plan_select(r, &mut p, &owner.name, config, files)?;
@@ -1074,6 +1193,19 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
         Action::Power { op } => plan_power(r, &mut p, op)?,
         Action::DeleteRecordings { paths } => plan_delete_recordings(r, &mut p, paths)?,
         Action::DeleteConfigs { configs } => plan_delete_configs(r, &mut p, configs, station_unix)?,
+        Action::TidyConfigs { builds } => crate::configs::plan_tidy(r, &mut p, builds, station_unix)?,
+        Action::RestoreConfigs { archive } => crate::configs::plan_restore(r, &mut p, archive)?,
+        Action::MakeSerialHil { recording, data_file, images_dir, tiles_root, dem_path, activate } => {
+            let req = crate::configs::HilRequest {
+                recording: recording.as_deref(),
+                data_file: data_file.as_deref(),
+                images_dir: images_dir.as_deref(),
+                tiles_root: tiles_root.as_deref(),
+                dem_path: dem_path.as_deref(),
+                activate: *activate,
+            };
+            crate::configs::plan_make_hil(r, &mut p, &req, files)?
+        }
     }
     p.needs_sudo = p.steps.iter().any(|s| matches!(s, Step::Sudo { .. }));
     Ok(p)
@@ -1203,9 +1335,15 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
             break;
         }
         match &steps[i] {
-            Step::EditFile { path, md5, content, .. } => {
-                batch.push(json!({"op": "write_file", "path": path, "content_b64": b64(content.as_bytes()), "expect_md5": md5}));
+            Step::EditFile { path, md5, content, backup_dir, .. } => {
+                let mut op = json!({"op": "write_file", "path": path, "content_b64": b64(content.as_bytes()), "expect_md5": md5});
+                if let Some(d) = backup_dir {
+                    op["backup_dir"] = json!(d);
+                }
+                batch.push(op);
             }
+            Step::ArchiveMove { path, dst, .. } => batch.push(json!({"op": "archive_move", "path": path, "dst": dst})),
+            Step::RemoveEmptyDir { path } => batch.push(json!({"op": "rmdir_empty", "path": path})),
             Step::CopyFile { src, dst } => batch.push(json!({"op": "copy_file", "src": src, "dst": dst})),
             Step::CreateFile { path, content, .. } => batch.push(json!({"op": "create_file", "path": path, "content_b64": b64(content.as_bytes())})),
             Step::MakeDataset { run, .. } => batch.push(json!({"op": "make_dataset", "run": run})),
@@ -1272,8 +1410,18 @@ fn audit_home(plan: &Plan) -> Option<String> {
             Step::CreateFile { path, .. } => path,
             Step::SwitchLink { link, .. } => link,
             Step::TrashFile { path, .. } => path,
+            // the build's side of a move (the archive lies beside the builds, its names start with theirs)
+            Step::ArchiveMove { path, dst, .. } => {
+                if path.contains(&format!("/{}/", crate::configs::ARCHIVE_DIR)) { dst } else { path }
+            }
+            Step::RemoveEmptyDir { path } => path,
             Step::MakeDataset { .. } | Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. } | Step::DeleteDir { .. } => continue,
         };
+        if p.contains(&format!("/{}/", crate::configs::ARCHIVE_DIR)) {
+            if let Some(pos) = p.find(&format!("/{}/", crate::configs::ARCHIVE_DIR)) {
+                return Some(format!("{}/basir_station_audit.log", &p[..pos]));
+            }
+        }
         if let Some(pos) = p.find("/Basir_HIL") {
             return Some(format!("{}/basir_station_audit.log", &p[..pos]));
         }
@@ -1353,7 +1501,7 @@ async fn sudo_put(
     sudo(session, &script, password, opts).await
 }
 
-fn chrono_stamp(unix: f64) -> String {
+pub(crate) fn chrono_stamp(unix: f64) -> String {
     // YYYYmmdd-HHMMSS in UTC, without a date library
     let secs = unix.max(0.0) as i64;
     let days = secs.div_euclid(86400);
@@ -1495,10 +1643,11 @@ mod tests {
         let b = r.build("Basir_HIL_06314e5").unwrap();
         let other = b.configs.iter().find(|c| c.path != active).unwrap().path.clone();
         let p = plan(&r, &Action::DeleteConfigs { configs: vec![other.clone()] }, &[], 1_792_600_000.0).unwrap();
-        let Step::TrashFile { path, dst } = &p.steps[0] else { panic!() };
-        assert_eq!(path, &other);
-        let (dir, name) = other.rsplit_once('/').unwrap();
-        assert_eq!(dst, &format!("{dir}/.deleted_20261021-162640/{name}"));
+        let Step::ArchiveMove { path, dst, what } = &p.steps[0] else { panic!() };
+        assert_eq!((path, *what), (&other, "config"));
+        let name = other.rsplit('/').next().unwrap();
+        // into the archive beside the builds, not a folder in config/
+        assert_eq!(dst, &format!("/home/vns/Desktop/moj/.config_archive/Basir_HIL_06314e5_20261021-162640/{name}"));
         assert_eq!(p.notes[0].code, "configs.trash");
         assert!(plan(&r, &Action::DeleteConfigs { configs: vec!["/etc/passwd".into()] }, &[], 0.0).is_err());
     }
@@ -1509,10 +1658,10 @@ mod tests {
         let cfg_path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
         let files = [ft(cfg_path, "[streamer]\nport = /dev/ttyTHS2\nbaud_rate = 115200\n[map]\nmax_zoom = 18\n")];
         // naming another port is refused
-        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "streamer.port".into(), value: "/dev/ttyUSB0".into() }], restart: Some(false) };
+        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "streamer.port".into(), value: "/dev/ttyUSB0".into() }], restart: Some(false), sync: None };
         assert!(plan(&r, &a, &files, 0.0).is_err());
         // any other write puts the link on the header UART at MOHAJER's speed, and says so
-        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "map.max_zoom".into(), value: "19".into() }], restart: Some(false) };
+        let a = Action::SetConfigValues { config: cfg_path.into(), changes: vec![KeyChange { key: "map.max_zoom".into(), value: "19".into() }], restart: Some(false), sync: None };
         let p = plan(&r, &a, &files, 0.0).unwrap();
         let Step::EditFile { content, .. } = &p.steps[0] else { panic!() };
         let kv = cfg::parse(content).kv;
@@ -1736,7 +1885,7 @@ mod tests {
             KeyChange { key: "hil_serial.tx_rate_hz".into(), value: "20".into() },
         ];
         // the service runs this config: by default BASIR restarts on it, the form asks for no restart
-        let a = Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: Some(false) };
+        let a = Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: Some(false), sync: None };
         let p = plan(&r, &a, &[ft(cfg, text)], 0.0).unwrap();
         assert_eq!(p.steps.len(), 1, "one edit, no restart");
         assert!(p.notes.iter().any(|n| n.code == "config.restart_later"));
@@ -1749,17 +1898,17 @@ mod tests {
         assert_eq!((kv["classical.enabled"].as_str(), kv["matcher.4.enabled"].as_str()), ("true", "false"));
         assert_eq!(diff.iter().filter(|d| d.op == '+').count(), 6, "{diff:?}");
         // without the flag the restart is part of the plan, as for any edit of the running config
-        let p = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: None }, &[ft(cfg, text)], 0.0).unwrap();
+        let p = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: changes.clone(), restart: None, sync: None }, &[ft(cfg, text)], 0.0).unwrap();
         assert!(matches!(&p.steps[1], Step::Sudo { command, .. } if command == "systemctl restart basir-hil.service"));
         // a value outside the form's limits is refused, whoever sends it
         let bad = vec![KeyChange { key: "classical.gate_c".into(), value: "12".into() }];
-        let e = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None }, &[ft(cfg, text)], 0.0).unwrap_err();
+        let e = plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None, sync: None }, &[ft(cfg, text)], 0.0).unwrap_err();
         assert!(e.to_string().contains("value.out_of_range"), "{e}");
         let bad = vec![KeyChange { key: "map.x y".into(), value: "1".into() }];
-        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None }, &[ft(cfg, text)], 0.0).is_err());
-        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: vec![], restart: None }, &[ft(cfg, text)], 0.0).is_err());
+        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: bad, restart: None, sync: None }, &[ft(cfg, text)], 0.0).is_err());
+        assert!(plan(&r, &Action::SetConfigValues { config: cfg.into(), changes: vec![], restart: None, sync: None }, &[ft(cfg, text)], 0.0).is_err());
         // the action as JSON: `restart` only when it is set (older plans keep their exact form)
-        let j = serde_json::to_value(Action::SetConfigValues { config: "c".into(), changes: vec![], restart: None }).unwrap();
+        let j = serde_json::to_value(Action::SetConfigValues { config: "c".into(), changes: vec![], restart: None, sync: None }).unwrap();
         assert_eq!(j, json!({"kind": "set_config_values", "config": "c", "changes": []}));
         let back: Action = serde_json::from_value(json!({"kind": "set_config_values", "config": "c", "changes": [], "restart": false})).unwrap();
         assert!(matches!(back, Action::SetConfigValues { restart: Some(false), .. }));

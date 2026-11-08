@@ -11,6 +11,7 @@ pub mod board_tools;
 pub mod camera_driver;
 pub mod cfg;
 pub mod cfg_settings;
+pub mod configs;
 pub mod demo;
 pub mod derive;
 pub mod discovery;

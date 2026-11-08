@@ -38,8 +38,12 @@ pub struct Request {
     pub files: Vec<String>,
     /// Folders whose size (bytes, files, images) and last write to measure (recordings to delete).
     pub sizes: Vec<String>,
+    /// Paths to look at: on the board, a file or a folder (a recording and map before a config names them).
+    pub stats: Vec<String>,
     pub log_lines: u32,
     pub budget_s: f64,
+    /// Read the filesystem under this folder (tests: a fake board).
+    pub root: Option<String>,
 }
 
 impl Default for Request {
@@ -62,8 +66,10 @@ impl Request {
             logs: vec![],
             files: vec![],
             sizes: vec![],
+            stats: vec![],
             log_lines: 200,
             budget_s: 10.0,
+            root: None,
         }
     }
 
@@ -114,6 +120,14 @@ impl Request {
         for d in &self.sizes {
             a.push("--size".into());
             a.push(d.clone());
+        }
+        for d in &self.stats {
+            a.push("--stat".into());
+            a.push(d.clone());
+        }
+        if let Some(r) = &self.root {
+            a.push("--root".into());
+            a.push(r.clone());
         }
         if !self.logs.is_empty() {
             a.push("--log-lines".into());
@@ -235,7 +249,7 @@ mod tests {
     #[test]
     fn script_is_embedded() {
         assert!(SCRIPT.contains("PROBE_VERSION"));
-        assert_eq!(script_version(), "1.1.2");
+        assert_eq!(script_version(), "1.2.0");
         assert!(SCRIPT.starts_with("#!/usr/bin/env python3"));
     }
 }

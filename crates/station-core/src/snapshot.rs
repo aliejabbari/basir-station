@@ -23,6 +23,8 @@ pub struct Snapshot {
     pub mode: &'static str,
     /// The builds on the board compared with each other (needs a deep probe).
     pub comparison: Option<Comparison>,
+    /// The board's two configs (flight, serial HIL), how far apart they are, and what else the config folders hold.
+    pub configs: crate::configs::ConfigsView,
 }
 
 pub fn build(report: ProbeReport, prev: Option<&ProbeReport>, station_mid_unix: f64) -> Snapshot {
@@ -40,5 +42,6 @@ pub fn build(report: ProbeReport, prev: Option<&ProbeReport>, station_mid_unix: 
     let comparison = (!real.is_empty() && real.iter().any(|b| b.main_binary().map(|x| x.scanned()).unwrap_or(false)))
         .then(|| features::compare(&real));
     let mode = derive::board_mode(&report);
-    Snapshot { at_unix: station_mid_unix, report, health, active, warnings, worst, readiness, clock_skew_s, mode, comparison }
+    let configs = crate::configs::view(&report);
+    Snapshot { at_unix: station_mid_unix, report, health, active, warnings, worst, readiness, clock_skew_s, mode, comparison, configs }
 }

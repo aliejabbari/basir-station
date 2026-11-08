@@ -23,9 +23,11 @@ Options:
   --deep              hash binaries and engines, read binary markers, run ldd
   --config PATH       the full text and parsed keys of one config (repeatable)
   --analyze-run DIR   what a recording holds and whether it flew (repeatable)
-  --coverage DIR      map tiles and DEM under a recording's track (with --tiles-root and --dem-path)
+  --coverage DIR      map tiles and DEM under a recording's track (with --tiles-root and --dem-path); DIR may
+                      also be a recording's frame table itself (a HIL config's data.file)
   --log PATH          the tail of a log file (repeatable); --log-lines N (default 200)
   --file PATH         the full text (up to 1 MB), md5, mode and owner of a small file (repeatable)
+  --stat PATH         whether a path is on the board: a file (its size) or a folder (its entries) (repeatable)
   --root DIR          read the filesystem under DIR (tests); commands from DIR/_cmd/*.txt
   --selftest          run the parser tests and exit
 Python 3.6 or newer (JetPack 4 to 7), standard library only.
@@ -44,7 +46,7 @@ import subprocess
 import sys
 import time
 
-PROBE_VERSION = "1.1.2"
+PROBE_VERSION = "1.2.0"
 SCHEMA = 1
 
 ROOT = ""            # --root, for tests
@@ -265,6 +267,34 @@ def cfg_label(text, name):
             if m:
                 return m.group(1)
     return None
+
+
+# A board's two configs (station-core `configs.rs` has the rule): the flight config and the serial-HIL config.
+FLIGHT_NAME = "serial_hil_imx_flight.cfg"
+HIL_NAME = "serial_hil_dataset.cfg"
+ROLE_NAMES = (FLIGHT_NAME, HIL_NAME)
+ARCHIVE_DIR = ".config_archive"
+HIL_MARK_RE = re.compile(r"BASIR Station: serial HIL config|basir-role:\s*serial-hil", re.I)
+FLIGHT_MARK_RE = re.compile(r"basir-role:\s*flight", re.I)
+MADE_FROM_RE = re.compile(r"made from ([A-Za-z0-9][A-Za-z0-9._-]*\.cfg)")
+
+
+def cfg_role(text):
+    """The role a config's own comments give it: `serial_hil` (BASIR Station's header of a serial-HIL config,
+    or a `# basir-role: serial-hil` line), `flight` (`# basir-role: flight`), else None; and, for a serial-HIL
+    config Station made, the flight config it was made from. Only the comment lines of the first 60 lines count."""
+    role, made_from = None, None
+    for line in text.splitlines()[:60]:
+        s = line.strip()
+        if not s.startswith(("#", ";")):
+            continue
+        if role is None and HIL_MARK_RE.search(s):
+            role = "serial_hil"
+            m = MADE_FROM_RE.search(s)
+            made_from = m.group(1) if m else None
+        elif role is None and FLIGHT_MARK_RE.search(s):
+            role = "flight"
+    return role, made_from
 
 
 def parse_systemctl_show(text):
@@ -971,6 +1001,9 @@ def config_summary(path, base_dir, full=False):
     s = st(path)
     paths = cfg_paths(kv, base_dir)
     missing = [p for p in paths if p["kind"] == "input" and not p["exists"]]
+    role, made_from = cfg_role(text)
+    # the two configs of a board are read whole wherever they are: Station keeps them in step
+    full = full or os.path.basename(path) in ROLE_NAMES or role is not None
     out = {
         "name": os.path.basename(path), "path": path, "size": len(raw),
         "mtime": s["mtime"] if s else None, "md5": hashlib.md5(raw).hexdigest(),
@@ -985,6 +1018,8 @@ def config_summary(path, base_dir, full=False):
         "camera": camera_mode(kv),
         "data_file": kv.get("data.file") or None,
         "lens": [num(kv.get("map.lens_cx")), num(kv.get("map.lens_cy"))] if kv.get("map.lens_cx") else None,
+        "role": role,
+        "made_from": made_from,
     }
     if full:
         out["text"] = text
@@ -1079,16 +1114,36 @@ def build_info(path, name, active_cfgs, matcher_suffixes):
             if cc:
                 b["cmake"] = parse_cmake_cache(cc)
                 b["cmake"]["dir"] = d
-    cfgs, backups = [], []
+    cfgs, backups, dirs = [], [], []
     for f in listdir(path + "/config"):
         full = path + "/config/" + f
         if f.endswith(".cfg") and isfile(full):
             cfgs.append(config_summary(full, path, full=full in active_cfgs))
+        elif isdir(full) and not islink(full):
+            # folders in config/: the .deleted_<time> folders of earlier deletions, or folders put there by hand
+            dirs.append({"name": f, "entries": count_entries(full, 100000) or 0})
         elif ".cfg." in f or f.endswith((".bak", ".orig")):
             backups.append(f)
     b["configs"] = cfgs
     b["config_backups"] = backups
+    b["config_dirs"] = dirs
     return b
+
+
+def config_archives(moj):
+    """What Station set aside from the builds' config folders: <moj>/.config_archive/<build>_<time>/ (and the
+    <build>_backups/ folder of the copies it keeps before each edit), with the names each holds."""
+    root = moj + "/" + ARCHIVE_DIR
+    out = []
+    for name in listdir(root):
+        d = root + "/" + name
+        if not isdir(d) or islink(d):
+            continue
+        names = listdir(d)
+        s = st(d)
+        out.append({"path": d, "name": name, "entries": names[:400], "count": len(names), "truncated": len(names) > 400,
+                    "mtime": s["mtime"] if s else None})
+    return out
 
 
 def matcher_suffix_set(paths):
@@ -1149,13 +1204,15 @@ def builds(units):
         except ValueError:
             agent_release = {"error": "not valid JSON"}
     hist = {}
+    archives = []
     for m in dirs:
         for hn in ("basir_symlink_history.txt", "basir_service_history.txt"):
             t = tail_lines(m + "/" + hn, 30)
             if t:
                 hist[m + "/" + hn] = t["lines"]
+        archives += config_archives(m)
     return {"moj_dirs": dirs, "builds": out, "agent_release": agent_release, "history": hist,
-            "active_configs": sorted(active)}
+            "active_configs": sorted(active), "config_archives": archives}
 
 
 # ───────────────────────────────── data ───────────────────────────────────
@@ -1592,7 +1649,26 @@ def analyze_run(d, keep_track=0):
          "gps_alt_lo": None, "gps_alt_hi": None, "acc_cv": 0.0, "geo_ok": 0, "tx_valid": 0, "tx_rows": 0,
          "log_gap_s": None, "window": None, "vibration_s": 0.0}
     names = listdir(d)
-    if "frames_log.tsv" in names:
+    if isfile(d):
+        # a frame table itself (a HIL config's data.file, e.g. a rebased timestamps file): read like the
+        # recording it comes from, by its columns
+        head = (read_text(d, 65536) or "").split("\n", 1)[0].replace("\0", "").rstrip("\r").split("\t")
+        if "wall_unix_sec" in head and "fus_lat_deg" in head:
+            r["kind"] = "basir_run"
+            cols = ["wall_unix_sec", "fus_lat_deg", "fus_lon_deg", "fus_alt_m", "fus_vn_mps", "fus_ve_mps",
+                    "imu_acc_x_g", "imu_acc_y_g", "imu_acc_z_g", "mohajer_frame_counter"]
+        elif "camera_unix" in head:
+            r["kind"] = "logger_session"
+            cols = ["camera_unix", "fus_lat", "fus_lon", "fus_alt", "fus_vn", "fus_ve", "imu_acc_x", "imu_acc_y",
+                    "imu_acc_z", "matchbox_frame_counter", "nav_lat", "nav_lon", "nav_alt", "nav_vn", "nav_ve",
+                    "f9p_lat", "f9p_lon", "f9p_height"]
+        else:
+            r["error"] = "not a frame table: no camera_unix or wall_unix_sec column"
+            r["evidence"], r["flew"] = [], False
+            return r
+        src = d
+        names = []
+    elif "frames_log.tsv" in names:
         r["kind"] = "basir_run"
         cols = ["wall_unix_sec", "fus_lat_deg", "fus_lon_deg", "fus_alt_m", "fus_vn_mps", "fus_ve_mps",
                 "imu_acc_x_g", "imu_acc_y_g", "imu_acc_z_g", "mohajer_frame_counter"]
@@ -1940,6 +2016,24 @@ def runtime(units):
 
 # ────────────────────────────────── main ──────────────────────────────────
 
+def path_stat(path):
+    """Is `path` on the board, and what is it: a file (its size) or a folder (how many entries)."""
+    s = st(path)
+    out = {"path": path, "exists": s is not None, "kind": None, "size": None, "entries": None, "mtime": None}
+    if s is None:
+        return out
+    out["mtime"] = s["mtime"]
+    if stat.S_ISDIR(s["mode"]):
+        out["kind"] = "dir"
+        out["entries"] = count_entries(path, 1000000)
+    elif stat.S_ISREG(s["mode"]):
+        out["kind"] = "file"
+        out["size"] = s["size"]
+    else:
+        out["kind"] = "other"
+    return out
+
+
 def read_file_entry(path):
     """A small text file as the station edits it: its exact text and the md5 it was read at."""
     raw = read_bytes(path, (1 << 20) + 1)
@@ -1987,6 +2081,11 @@ def selftest():
     assert cfg_label("# Camera calibration TAKI_2026-10-18_HADI1 (calibrated 2026-10-18)", "x.cfg") == \
         "TAKI_2026-10-18_HADI1"
     assert cfg_label("", "2PORT_2026-10-18_HADI1.cfg") == "2PORT_2026-10-18_HADI1"
+    assert cfg_role("# BASIR Station: serial HIL config, made from serial_hil_imx_flight.cfg; recorded frames.\n[a]\n") == \
+        ("serial_hil", "serial_hil_imx_flight.cfg")
+    assert cfg_role("# basir-role: serial-hil\n") == ("serial_hil", None)
+    assert cfg_role("[a]\nx = 1 # basir-role: flight\n# basir-role: flight\n") == ("flight", None)
+    assert cfg_role("[a]\nx = 1\n") == (None, None)
     assert parse_unit_file("StandardOutput=append:/a/b.log\n")["StandardOutputPath"] == "/a/b.log"
 
     def mk(spec):          # (minutes, speed, shaking, altitude) stretches at 1 Hz
@@ -2023,6 +2122,7 @@ def main(argv=None):
     ap.add_argument("--log-lines", type=int, default=200)
     ap.add_argument("--file", action="append", default=[])
     ap.add_argument("--size", action="append", default=[])
+    ap.add_argument("--stat", action="append", default=[])
     ap.add_argument("--budget-s", type=float, default=40.0)
     ap.add_argument("--root", default="")
     ap.add_argument("--selftest", action="store_true")
@@ -2097,6 +2197,8 @@ def main(argv=None):
         rep["files"] = [read_file_entry(p) for p in a.file]
     if a.size:
         rep["sizes"] = [dir_size(p) for p in a.size]
+    if a.stat:
+        rep["stats"] = [path_stat(p) for p in a.stat]
     rep["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     rep["truncated"] = not time_left()
     out = json.dumps(clean(rep), separators=(",", ":"), ensure_ascii=False, allow_nan=False)

@@ -77,3 +77,74 @@ class LinkStatus(unittest.TestCase):
     def test_no_status_line_yet(self):
         self.assertEqual(bp.link_status("[INFO] Poori HIL: /dev/ttyTHS1 @ 115200\n")["link"], "poori")
         self.assertEqual(bp.link_status("[INFO] starting\n"), {"mohajer_pkts": None, "mohajer_bytes": None, "link": None, "crc_fail": None})
+
+
+class TwoConfigs(unittest.TestCase):
+    """What Station needs to keep a board at two configs: which config is which (by name or by Station's header),
+    both read whole, the folders and backups in config/, the archive Station sets things aside in, whether the
+    paths of a recording are on the board, and a frame table's track for the map coverage."""
+
+    M = "/home/vns/Desktop/moj"
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        bp.ROOT, bp.DEADLINE = os.path.realpath(self.root), None
+
+    def tearDown(self):
+        bp.ROOT = ""
+        import shutil
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def put(self, path, text=""):
+        p = self.root + path
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+    def test_roles_folders_and_archives(self):
+        b = self.M + "/Basir_HIL_7948b22"
+        self.put(b + "/run_basir_hil.sh", 'CONFIG="%s/config/serial_hil_imx_flight.cfg"\nexec ./build/basir "$CONFIG"\n' % b)
+        self.put(b + "/config/serial_hil_imx_flight.cfg", "# TAKI_2026-10-18_HADI1\n[hil_camera_serial]\nenabled = true\n")
+        self.put(b + "/config/serial_hil_dataset.cfg", "# by hand\n[hil_camera_serial]\nenabled = false\n[data]\nfile = /x/t.txt\n")
+        self.put(b + "/config/replay.cfg", "# BASIR Station: serial HIL config, made from serial_hil_imx_flight.cfg.\n[a]\nb = 1\n")
+        self.put(b + "/config/kashan_loma_nano.cfg", "[a]\nb = 2\n")
+        self.put(b + "/config/serial_hil_imx_flight.cfg.orig", "old")
+        self.put(b + "/config/.deleted_20261101-101010/old.cfg", "[a]\n")
+        self.put(self.M + "/.config_archive/Basir_HIL_06314e5_20261108/kashan_rgb_full.cfg", "[a]\n")
+        self.put(self.M + "/.config_archive/Basir_HIL_06314e5_20261108/x.cfg.20261021-162640.station.bak", "[a]\n")
+        rep = bp.builds([])
+        bd = [x for x in rep["builds"] if x["name"] == "Basir_HIL_7948b22"][0]
+        by = {c["name"]: c for c in bd["configs"]}
+        self.assertEqual(sorted(by), ["kashan_loma_nano.cfg", "replay.cfg", "serial_hil_dataset.cfg", "serial_hil_imx_flight.cfg"])
+        # the two by name and the marked one are read whole; another config only summarised
+        for n in ("serial_hil_imx_flight.cfg", "serial_hil_dataset.cfg", "replay.cfg"):
+            self.assertIsNotNone(by[n].get("text"), n)
+        self.assertNotIn("text", by["kashan_loma_nano.cfg"])
+        self.assertEqual((by["replay.cfg"]["role"], by["replay.cfg"]["made_from"]), ("serial_hil", "serial_hil_imx_flight.cfg"))
+        self.assertIsNone(by["serial_hil_dataset.cfg"]["role"], "the name alone makes it the serial HIL config")
+        self.assertEqual(bd["config_backups"], ["serial_hil_imx_flight.cfg.orig"])
+        self.assertEqual(bd["config_dirs"], [{"name": ".deleted_20261101-101010", "entries": 1}])
+        a = rep["config_archives"]
+        self.assertEqual([x["name"] for x in a], ["Basir_HIL_06314e5_20261108"])
+        self.assertEqual(a[0]["path"], self.M + "/.config_archive/Basir_HIL_06314e5_20261108")
+        self.assertEqual((a[0]["count"], a[0]["entries"][0]), (2, "kashan_rgb_full.cfg"))
+
+    def test_stat_and_a_frame_table_track(self):
+        rows = ["frame_index\tcamera_unix\tmatchbox_frame_counter\tfus_lat\tfus_lon\tfus_alt"]
+        for i in range(50):
+            # radians, as a logger session writes them
+            rows.append("%d\t%.1f\t%d\t%.6f\t%.6f\t1650" % (i, 1049.0 + i * 0.1, 162646 + 10 * i, 0.5917 + i * 1e-6, 0.8997, ))
+        self.put(self.M + "/data/poori_hil/timestamps_rebased.txt", "\n".join(rows) + "\n")
+        self.put(self.M + "/data/Kashan_2/frame_000001.jpg", "j")
+        s = {x["path"]: x for x in [bp.path_stat(p) for p in (self.M + "/data/poori_hil/timestamps_rebased.txt", self.M + "/data/Kashan_2", "/nowhere")]}
+        self.assertEqual(s[self.M + "/data/Kashan_2"]["kind"], "dir")
+        self.assertEqual(s[self.M + "/data/Kashan_2"]["entries"], 1)
+        self.assertEqual(s[self.M + "/data/poori_hil/timestamps_rebased.txt"]["kind"], "file")
+        self.assertFalse(s["/nowhere"]["exists"])
+        a = bp.analyze_run(self.M + "/data/poori_hil/timestamps_rebased.txt", keep_track=100)
+        self.assertEqual((a["kind"], a["rows"], a["nav"]), ("logger_session", 50, 50))
+        self.assertAlmostEqual(a["lat_lo"], 33.90, places=1)
+        c = bp.coverage(self.M + "/data/poori_hil/timestamps_rebased.txt", self.M + "/data/map/tiles", "")
+        self.assertTrue(c["has_position"])
+        self.assertEqual((c["points"] > 0, c["under"]), (True, 0), "no tiles there")
+        self.assertIn("error", bp.analyze_run(self.M + "/data/Kashan_2/frame_000001.jpg"))

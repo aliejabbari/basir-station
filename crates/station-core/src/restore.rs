@@ -11,10 +11,12 @@
 //!    unit files copied to `.basir-<time>`), then `sudo tar -I zstd -xpf` from `/` — without the
 //!    old root agent and without unit links that would start things at boot;
 //! 5. every file of the archive is checked on disk at its size (`verify`);
-//! 6. `Basir_HIL` points at the build, the units are enabled and started.
+//! 6. `Basir_HIL` points at the build; its config folder keeps the flight config and the serial-HIL config
+//!    made from it, the rest set aside (`configs::after_install`);
+//! 7. the units are enabled and started.
 //!
 //! Progress is the map copy's (`maptransfer::Progress`) with these phases: `md5`, `upload`,
-//! `board_md5`, `list`, `extract`, `verify`, `enable`.
+//! `board_md5`, `list`, `extract`, `verify`, `configs`, `enable`.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -162,6 +164,7 @@ pub fn commands(remote: &str, units_hint: &str) -> Vec<String> {
         format!("sudo tar -I zstd -xpf {remote} -C /{excl}"),
         format!("python3 basir_restore.py verify {remote} /"),
         "ln -sfn <build> ~/Desktop/moj/Basir_HIL".to_string(),
+        "<build>/config: the flight config + serial_hil_dataset.cfg made from it; the rest -> ~/Desktop/moj/.config_archive/<build>_<time>/".to_string(),
         format!("sudo systemctl daemon-reload && sudo systemctl enable {units_hint} && sudo sh -c '{}'", crate::actions::restart_bridge_and_basir()),
     ]
 }
@@ -470,6 +473,7 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     let units: Vec<String> = list["units"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let total = list["bytes"].as_u64().unwrap_or(0);
     p.files_total = list["files"].as_u64().unwrap_or(0);
+    let mut configs_note: Option<crate::configs::Outcome> = None;
 
     // 4. keep what it replaces, then extract
     set_phase(p, "extract", total);
@@ -511,8 +515,8 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
         )));
     }
 
-    // 6. the service runs the build, at boot too
-    set_phase(p, "enable", 0);
+    // 6. the service runs the build, at boot too; its config folder keeps its two configs
+    set_phase(p, "configs", 0);
     report(p);
     if !build_name.is_empty() && !moj.is_empty() {
         // the files the units append to, made as the user first: systemd would make missing ones as root,
@@ -530,7 +534,16 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
         if !r.ok() {
             return Err(Error::Other(format!("link: {}", r.stderr_text().trim())));
         }
+        // the archive brings every config of its build (BASIR's git holds dozens): the flight config, the
+        // serial-HIL config made from it, and nothing else stays in config/ (the rest is set aside, not deleted)
+        let fake = (!root.is_empty() && root != "/").then(|| root.clone());
+        match crate::configs::after_install(session, fake, &build_name, "station").await {
+            Ok(o) => configs_note = Some(o),
+            Err(e) => tracing::warn!("configs after the restore: {e}"),
+        }
     }
+    set_phase(p, "enable", 0);
+    report(p);
     if spec.enable_units {
         let mine: Vec<&str> = ["basir-bridge.service", "basir-hil.service"].into_iter().filter(|u| units.iter().any(|x| x == u)).collect();
         if !mine.is_empty() {
@@ -541,7 +554,10 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     if spec.delete_archive {
         let _ = session.exec(&format!("rm -f {rq}"), None, Duration::from_secs(30)).await;
     }
-    p.meta = Some(format!("Basir_HIL -> {build_name} · md5 {md5}"));
+    let configs = configs_note
+        .map(|o| format!(" · configs: {} + {}, {} set aside", o.flight.unwrap_or_else(|| "-".into()), o.hil.map(|h| format!("{} ({h})", crate::configs::HIL_NAME)).unwrap_or_else(|| format!("no serial HIL ({})", o.hil_why.unwrap_or_default())), o.archived))
+        .unwrap_or_default();
+    p.meta = Some(format!("Basir_HIL -> {build_name} · md5 {md5}{configs}"));
     Ok(())
 }
 

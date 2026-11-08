@@ -581,7 +581,7 @@ mod actions_e2e {
         assert!(!root.join(old.trim_start_matches('/')).exists());
         assert!(root.join(fresh.trim_start_matches('/')).join("basir.log").exists());
 
-        // configs: the one the service runs is refused, another is kept in a backup folder
+        // configs: the one the service runs is refused, another is set aside in the config archive beside the builds
         let one = format!("{M}/Basir_HIL_aaaaaaa/config/one.cfg");
         let two = format!("{M}/Basir_HIL_aaaaaaa/config/two.cfg");
         assert!(actions::plan(&r, &Action::DeleteConfigs { configs: vec![one.clone()] }, &[], 0.0).is_err());
@@ -589,8 +589,10 @@ mod actions_e2e {
         let out = actions::run(&s, &plan, None, 1_792_600_000.0, "test", &opts).await;
         assert!(out.ok, "{:?}", out.error);
         assert!(!root.join(two.trim_start_matches('/')).exists());
-        let kept = root.join(format!("{M}/Basir_HIL_aaaaaaa/config/.deleted_20261021-162640/two.cfg").trim_start_matches('/'));
+        let kept = root.join(format!("{M}/.config_archive/Basir_HIL_aaaaaaa_20261021-162640/two.cfg").trim_start_matches('/'));
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "[map]\nlens_cx = 745.5\n");
+        let names: Vec<String> = std::fs::read_dir(root.join(format!("{M}/Basir_HIL_aaaaaaa/config").trim_start_matches('/'))).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["one.cfg"], "nothing new in the config folder");
         let audit = std::fs::read_to_string(root.join("home/vns/Desktop/moj/basir_station_audit.log")).unwrap();
         assert!(audit.contains("delete_configs") && audit.contains(" ok"), "{audit}");
         s.close().await;
@@ -635,7 +637,7 @@ mod actions_e2e {
         let keys: Vec<&str> = view.changes.iter().map(|k| k.key.as_str()).collect();
         assert_eq!(keys, vec!["hil_camera_serial.frame_log_every", "classical.enabled", "classical.mosaic_source"], "matcher.1 is on already");
 
-        let action = Action::SetConfigValues { config: cfg_path.clone(), changes: view.changes.clone(), restart: Some(false) };
+        let action = Action::SetConfigValues { config: cfg_path.clone(), changes: view.changes.clone(), restart: Some(false), sync: None };
         let plan = actions::plan(&r, &action, r.files.as_deref().unwrap_or(&[]), 1_792_600_000.0).unwrap();
         assert!(plan.steps.iter().all(|st| matches!(st, Step::EditFile { .. })), "no restart in the plan: {:?}", plan.steps);
         assert!(plan.notes.iter().any(|n| n.code == "config.restart_later"));
@@ -648,7 +650,10 @@ mod actions_e2e {
         assert!(text.ends_with("\n[classical]\nenabled           = true\nmosaic_source     = tiles\n"), "{text}");
         let kv = station_core::cfg::parse(&text).kv;
         assert_eq!(kv.len(), station_core::cfg::parse(original).kv.len() + 3);
-        let dir = root.join(format!("{M}/Basir_HIL_aaaaaaa/config").trim_start_matches('/'));
+        // the copy of the old text goes to the config archive: the config folder keeps only configs
+        let cdir = root.join(format!("{M}/Basir_HIL_aaaaaaa/config").trim_start_matches('/'));
+        assert!(std::fs::read_dir(&cdir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".station.bak")));
+        let dir = root.join(format!("{M}/.config_archive/Basir_HIL_aaaaaaa_backups").trim_start_matches('/'));
         let backups: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".station.bak")).collect();
         assert_eq!(backups.len(), 1, "one backup of one.cfg");
         assert!(backups[0].file_name().to_string_lossy().starts_with("one.cfg"));
@@ -746,6 +751,220 @@ mod actions_e2e {
         assert!(out.ok, "{:?}", out.error);
         let c2 = std::fs::read_to_string(root.join(format!("{M}/Basir_HIL_aaaaaaa/config/HIL_TAKI_session15.cfg").trim_start_matches('/'))).unwrap();
         assert!(c2.contains(&format!("{sess}/timestamps.txt")) && c2.contains(&format!("images_dir = {sess}")) || c2.contains(&format!("images_dir        = {sess}")), "{c2}");
+        s.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A board's two configs end to end, on a fake board (vns-04 as it was found): the flight config the service runs,
+/// a serial HIL config made by hand, git's experiment configs, an old copy and a `.deleted_<time>` folder. The
+/// probe names the two; a clean-up sets the rest aside and a restore brings it back; a settings write and a
+/// calibration go into both configs (the serial HIL config keeps its recording); a re-sync and a new recording
+/// remake the serial HIL config from the flight config, every path checked on the board first.
+mod two_configs_e2e {
+    use super::*;
+    use station_core::actions::{self, Action, Calibration, KeyChange, RunOptions, Step};
+    use station_core::configs::{self, FLIGHT_NAME, HIL_NAME};
+    use station_core::model::ProbeReport;
+    use std::path::Path;
+
+    const M: &str = "/home/vns/Desktop/moj";
+    const B: &str = "/home/vns/Desktop/moj/Basir_HIL_7948b22";
+    const FLIGHT: &str = "# Camera calibration TAKI_2026-10-18_HADI1 (calibrated 2026-10-18): this board's own camera.\n[data]\nfile = /home/vns/Desktop/moj/data/Kashan_2/timestamps.txt\nimages_dir = /home/vns/Desktop/moj/data/Kashan_2\nheading_offset_deg = 180.0\n\n[map]\ntiles_root = /home/vns/Desktop/moj/data/map/flight_area\ndem_path = /home/vns/Desktop/moj/data/map/DEM/esfahan.tif\nlens_cx = 745.47\nlens_cy = 579.29\n\n[poori]\nenabled = false\n\n[hil_camera_serial]\nenabled = true\nframe_log = true\n\n[ground_speed]\nenabled = true\nfx = 950.48\nfy = 948.10\n";
+
+    fn w(root: &Path, p: &str, text: &str) {
+        let f = root.join(p.trim_start_matches('/'));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, text).unwrap();
+    }
+
+    fn read(root: &Path, p: &str) -> String {
+        std::fs::read_to_string(root.join(p.trim_start_matches('/'))).unwrap()
+    }
+
+    fn names(root: &Path, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(root.join(dir.trim_start_matches('/'))).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn board() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("station-two-{}-{}", std::process::id(), station_core::fleet::new_id()));
+        w(&root, &format!("{B}/build/basir"), "\0basir\0");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join(format!("{B}/build/basir").trim_start_matches('/')), std::fs::Permissions::from_mode(0o755)).unwrap();
+        w(&root, &format!("{B}/run_basir_hil.sh"), &format!("#!/bin/bash\nBASE_DIR=\"{M}/Basir_HIL\"\nCONFIG=\"$BASE_DIR/config/{FLIGHT_NAME}\"\nexec \"$BASE_DIR/build/basir\" \"$CONFIG\" >> /dev/null 2>&1\n"));
+        w(&root, &format!("{B}/config/{FLIGHT_NAME}"), FLIGHT);
+        // the serial HIL config made by hand on vns-04: the flight config with the recording's keys
+        let mut hil = FLIGHT.replace("file = /home/vns/Desktop/moj/data/Kashan_2/timestamps.txt", "file = /home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt");
+        hil = hil.replace("tiles_root = /home/vns/Desktop/moj/data/map/flight_area", "tiles_root = /home/vns/Desktop/moj/data/map/kashan");
+        hil = hil.replace("[hil_camera_serial]\nenabled = true", "[hil_camera_serial]\nenabled = false");
+        w(&root, &format!("{B}/config/{HIL_NAME}"), &format!("# serial HIL: the flight config with recorded frames (made by hand)\n{hil}"));
+        for n in ["kashan_loma_nano.cfg", "kashan2_gps_north.cfg", "hil_camera_serial.cfg"] {
+            w(&root, &format!("{B}/config/{n}"), "[map]\nlens_cx = 1\n");
+        }
+        w(&root, &format!("{B}/config/serial_hil_imx_flight.cfg.orig"), "old\n");
+        w(&root, &format!("{B}/config/.deleted_20261101-101010/two.cfg"), "[old]\n");
+        std::os::unix::fs::symlink("Basir_HIL_7948b22", root.join("home/vns/Desktop/moj/Basir_HIL")).unwrap();
+        // the recording, the kashan tiles and the DEM
+        let mut rows = String::from("frame_index\tcamera_unix\tmatchbox_frame_counter\tfus_lat\tfus_lon\tfus_alt\n");
+        for i in 0..40 {
+            rows.push_str(&format!("{i}\t{}.0\t{}\t0.591700\t0.899700\t1650\n", 1049 + i, 162646 + 10 * i));
+        }
+        w(&root, &format!("{M}/data/poori_hil/timestamps_rebased.txt"), &rows);
+        w(&root, &format!("{M}/data/Kashan_2/timestamps.txt"), &rows);
+        w(&root, &format!("{M}/data/Kashan_2/frame_000000.jpg"), "jpeg");
+        // the tile under the track at z18 and the ring around it
+        let (lat, lon) = (0.5917f64.to_degrees(), 0.8997f64.to_degrees());
+        let n = 2f64.powi(18);
+        let x = ((lon + 180.0) / 360.0 * n) as i64;
+        let y = ((1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n) as i64;
+        for dx in -4..=4 {
+            for dy in -4..=4 {
+                w(&root, &format!("{M}/data/map/kashan/18/{}/{}.png", x + dx, y + dy), "png");
+            }
+        }
+        w(&root, &format!("{M}/data/map/flight_area/18/1/1.png"), "png");
+        w(&root, &format!("{M}/data/map/DEM/esfahan.tif"), "not a real tiff");
+        w(&root, "/_cmd/systemctl_show.txt", &format!("Id=basir-hil.service\nLoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=0\nWorkingDirectory={M}/Basir_HIL\nExecStart={{ path={M}/Basir_HIL/run_basir_hil.sh ; argv[]={M}/Basir_HIL/run_basir_hil.sh ; }}\nFragmentPath=/etc/systemd/system/basir-hil.service\n\nId=basir-bridge.service\nLoadState=not-found\n"));
+        w(&root, "/_cmd/id.txt", "user=vns home=/home/vns groups=vns\n");
+        root
+    }
+
+    fn probe(root: &Path, extra: &[&str]) -> ProbeReport {
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-I", "-B", "-", "--root"]).arg(root).args(["--sections", "identity,services,builds,runs"]).args(extra);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(station_core::probe::SCRIPT.as_bytes()).unwrap();
+        ProbeReport::parse(&child.wait_with_output().unwrap().stdout).expect("probe JSON")
+    }
+
+    /// The probe of the board with the files a plan of `a` reads.
+    fn probe_for(root: &Path, a: &Action) -> ProbeReport {
+        let r = probe(root, &[]);
+        let mut extra: Vec<String> = Vec::new();
+        for f in actions::files_needed(&r, a) {
+            extra.push("--file".into());
+            extra.push(f);
+        }
+        if let Action::MakeSerialHil { recording, data_file, images_dir, tiles_root, dem_path, .. } = a {
+            let req = configs::HilRequest { recording: recording.as_deref(), data_file: data_file.as_deref(), images_dir: images_dir.as_deref(), tiles_root: tiles_root.as_deref(), dem_path: dem_path.as_deref(), activate: false };
+            let (stats, cov) = configs::make_hil_lookups(&r, &req);
+            for st in stats {
+                extra.push("--stat".into());
+                extra.push(st);
+            }
+            if let Some((t, tiles, dem)) = cov {
+                extra.extend(["--coverage".to_string(), t, "--tiles-root".into(), tiles, "--dem-path".into(), dem]);
+            }
+        }
+        let refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+        probe(root, &refs)
+    }
+
+    async fn go(s: &ssh::Session, root: &Path, a: Action, unix: f64) -> actions::Plan {
+        let r = probe_for(root, &a);
+        let plan = actions::plan(&r, &a, r.files.as_deref().unwrap_or(&[]), unix).unwrap_or_else(|e| panic!("{a:?}: {e}"));
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
+        let out = actions::run(s, &plan, None, unix, "test", &opts).await;
+        assert!(out.ok, "{a:?}: {:?}", out.error);
+        plan
+    }
+
+    #[tokio::test]
+    async fn two_configs_on_a_board() {
+        let root = board();
+        let port = start_server().await;
+        let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+        let flight = format!("{B}/config/{FLIGHT_NAME}");
+        let hil = format!("{B}/config/{HIL_NAME}");
+
+        // 1. which is which: both read whole, in step, three configs, a copy and a folder too many
+        let v = configs::view(&probe(&root, &[]));
+        let (f, h) = (v.flight.as_ref().unwrap(), v.hil.as_ref().unwrap());
+        assert_eq!((f.name.as_str(), f.by, f.active, f.camera), (FLIGHT_NAME, configs::FoundBy::RunScript, true, true));
+        assert_eq!((h.name.as_str(), h.by, h.active, h.camera), (HIL_NAME, configs::FoundBy::Name, false, false));
+        assert_eq!(h.data_file.as_deref(), Some("/home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt"));
+        assert_eq!((f.label.as_deref(), f.calibrated.as_deref()), (Some("TAKI_2026-10-18_HADI1"), Some("2026-10-18")));
+        assert!(v.sync.as_ref().unwrap().differ.is_empty(), "{:?}", v.sync);
+        assert!(v.tidy);
+        assert_eq!(v.extras.len(), 5, "{:?}", v.extras);
+
+        // 2. the clean-up: two configs left, the rest in the archive, nothing deleted
+        go(&s, &root, Action::TidyConfigs { builds: vec![] }, 1_792_600_000.0).await;
+        assert_eq!(names(&root, &format!("{B}/config")), vec![HIL_NAME, FLIGHT_NAME]);
+        let arch = format!("{M}/.config_archive/Basir_HIL_7948b22_20261021-162640");
+        assert_eq!(names(&root, &arch), vec![".deleted_20261101-101010", "hil_camera_serial.cfg", "kashan2_gps_north.cfg", "kashan_loma_nano.cfg", "serial_hil_imx_flight.cfg.orig"]);
+        assert_eq!(read(&root, &format!("{arch}/.deleted_20261101-101010/two.cfg")), "[old]\n");
+        assert!(read(&root, &format!("{M}/basir_station_audit.log")).contains("tidy_configs"));
+        let v = configs::view(&probe(&root, &[]));
+        assert!(!v.tidy && v.extras.is_empty(), "{:?}", v.extras);
+        assert_eq!(v.archives.len(), 1);
+        assert_eq!((v.archives[0].kind, v.archives[0].configs, v.archives[0].build.as_deref()), ("set_aside", 3, Some("Basir_HIL_7948b22")));
+
+        // 3. and back again: every name returns, the empty archive folder goes
+        go(&s, &root, Action::RestoreConfigs { archive: arch.clone() }, 0.0).await;
+        assert_eq!(names(&root, &format!("{B}/config")).len(), 7);
+        assert!(!root.join(arch.trim_start_matches('/')).exists());
+        go(&s, &root, Action::TidyConfigs { builds: vec!["Basir_HIL".into()] }, 1_792_700_000.0).await;
+        assert_eq!(names(&root, &format!("{B}/config")), vec![HIL_NAME, FLIGHT_NAME]);
+
+        // 4. the settings form writes the flight config: the same keys go into the serial HIL config, its recording stays
+        let changes = vec![
+            KeyChange { key: "map.lens_cx".into(), value: "744.10".into() },
+            KeyChange { key: "classical.gate_c".into(), value: "120".into() },
+            KeyChange { key: "data.file".into(), value: "/home/vns/Desktop/moj/data/Kashan_2/timestamps.txt".into() },
+        ];
+        let plan = go(&s, &root, Action::SetConfigValues { config: flight.clone(), changes, restart: Some(false), sync: None }, 1_792_800_000.0).await;
+        assert_eq!(plan.steps.iter().filter(|st| matches!(st, Step::EditFile { .. })).count(), 2);
+        let (fk, hk) = (station_core::cfg::parse(&read(&root, &flight)).kv, station_core::cfg::parse(&read(&root, &hil)).kv);
+        assert_eq!((fk["map.lens_cx"].as_str(), hk["map.lens_cx"].as_str(), hk["classical.gate_c"].as_str()), ("744.10", "744.10", "120"));
+        assert_eq!(hk["data.file"], "/home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt");
+        assert_eq!(hk["map.tiles_root"], "/home/vns/Desktop/moj/data/map/kashan");
+        assert!(configs::sync_diff(&fk, &hk).is_empty());
+        // the copies of both old texts are in the archive, the config folder holds the two configs only
+        assert_eq!(names(&root, &format!("{B}/config")), vec![HIL_NAME, FLIGHT_NAME]);
+        assert_eq!(names(&root, &format!("{M}/.config_archive/Basir_HIL_7948b22_backups")).len(), 2);
+
+        // 5. a calibration of the camera: both configs
+        let c = Calibration { fx: 951.2, fy: 950.9, cx: 744.4, cy: 580.3, dist: vec![0.07, -0.09, 0.0, 0.0, 0.03], rms: 0.27, fov_x: 74.9, fov_y: 59.6, method: "ro".into(), views: 31, width: 1456, height: 1088, sigma_px: Some(1.1), date: "2026-11-08".into() };
+        go(&s, &root, Action::ApplyCalibration { config: flight.clone(), label: "TAKI_2026-11-08_HADI3".into(), calibration: c }, 1_792_900_000.0).await;
+        let (fk, hk) = (station_core::cfg::parse(&read(&root, &flight)).kv, station_core::cfg::parse(&read(&root, &hil)).kv);
+        assert_eq!((fk["map.lens_cx"].as_str(), hk["map.lens_cx"].as_str(), hk["ground_speed.fx"].as_str()), ("744.40", "744.40", "951.20"));
+        assert!(configs::sync_diff(&fk, &hk).is_empty());
+        let v = configs::view(&probe(&root, &[]));
+        assert_eq!(v.hil.as_ref().unwrap().label.as_deref(), Some("TAKI_2026-11-08_HADI3"), "the serial HIL config carries the new label too");
+
+        // 6. edited by hand on the board: the drift shows, a re-sync puts it back, its recording kept
+        let drifted = read(&root, &hil).replace("gate_c", "gate_c_old");
+        w(&root, &hil, &drifted);
+        let v = configs::view(&probe(&root, &[]));
+        assert_eq!(v.sync.as_ref().unwrap().differ.len(), 2, "{:?}", v.sync);
+        let resync = Action::MakeSerialHil { recording: None, data_file: None, images_dir: None, tiles_root: None, dem_path: None, activate: false };
+        go(&s, &root, resync, 1_793_000_000.0).await;
+        let v = configs::view(&probe(&root, &[]));
+        assert!(v.sync.as_ref().unwrap().differ.is_empty() && v.hil.as_ref().unwrap().data_file.as_deref() == Some("/home/vns/Desktop/moj/data/poori_hil/timestamps_rebased.txt"));
+        assert!(read(&root, &hil).starts_with("# BASIR Station: serial HIL config, made from serial_hil_imx_flight.cfg"));
+
+        // 7. another recording: every path checked on the board, the map's coverage measured; a missing one refused
+        let other = Action::MakeSerialHil { recording: None, data_file: Some(format!("{M}/data/Kashan_2/timestamps.txt")), images_dir: Some(format!("{M}/data/Kashan_2")), tiles_root: Some(format!("{M}/data/map/kashan")), dem_path: None, activate: true };
+        let plan = go(&s, &root, other, 1_793_100_000.0).await;
+        assert!(plan.notes.iter().any(|n| n.code == "hil.coverage_ok"), "{:?}", plan.notes.iter().map(|n| n.code).collect::<Vec<_>>());
+        let hk = station_core::cfg::parse(&read(&root, &hil)).kv;
+        assert_eq!(hk["data.file"], format!("{M}/data/Kashan_2/timestamps.txt"));
+        assert!(read(&root, &format!("{B}/run_basir_hil.sh")).contains(&format!("CONFIG=\"{hil}\"")), "made active");
+        let v = configs::view(&probe(&root, &[]));
+        assert!(v.hil.as_ref().unwrap().active && !v.flight.as_ref().unwrap().active);
+        assert_eq!(v.flight.as_ref().unwrap().by, configs::FoundBy::MadeFrom, "while the serial HIL config runs, its header names the flight config");
+        let missing = Action::MakeSerialHil { recording: None, data_file: Some(format!("{M}/data/nowhere/timestamps.txt")), images_dir: None, tiles_root: None, dem_path: None, activate: false };
+        let r = probe_for(&root, &missing);
+        let e = actions::plan(&r, &missing, r.files.as_deref().unwrap_or(&[]), 0.0).unwrap_err().to_string();
+        assert!(e.contains("not on the board") && e.contains("nowhere"), "{e}");
+        let far = Action::MakeSerialHil { recording: None, data_file: None, images_dir: None, tiles_root: Some(format!("{M}/data/map/flight_area")), dem_path: None, activate: false };
+        let r = probe_for(&root, &far);
+        let e = actions::plan(&r, &far, r.files.as_deref().unwrap_or(&[]), 0.0).unwrap_err().to_string();
+        assert!(e.contains("covers only 0 %"), "a map that is not under the recording: {e}");
         s.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1061,9 +1280,15 @@ async fn software_copy_from_a_local_archive() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b).unwrap();
     };
-    put(&moj.join("Basir_HIL_06314e5/run_basir_hil.sh"), b"#!/bin/bash\nexec ./build/basir \"$CONFIG\" --no-viz\n");
+    put(&moj.join("Basir_HIL_06314e5/run_basir_hil.sh"), b"#!/bin/bash\nBASE_DIR=\"/home/vns/Desktop/moj/Basir_HIL\"\nCONFIG=\"$BASE_DIR/config/serial_hil_imx_flight.cfg\"\nexec ./build/basir \"$CONFIG\" --no-viz\n");
     put(&moj.join("Basir_HIL_06314e5/build/basir"), &vec![7u8; 300_000]);
-    put(&moj.join("Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg"), b"[map]\nlens_cx = 713.6\n");
+    let flight_cfg = "# TAKI_2026-10-18_HADI1\n[data]\nfile = /home/vns/Desktop/moj/data/Kashan_2/timestamps.txt\nimages_dir = /home/vns/Desktop/moj/data/Kashan_2\n\n[map]\nlens_cx = 713.6\ntiles_root = /home/vns/Desktop/moj/data/map/tiles\ndem_path = /home/vns/Desktop/moj/data/map/DEM/esfahan.tif\n\n[hil_camera_serial]\nenabled = true\n";
+    put(&moj.join("Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg"), flight_cfg.as_bytes());
+    // what BASIR's git and the source board leave in a config folder
+    put(&moj.join("Basir_HIL_06314e5/config/kashan_loma_nano.cfg"), b"[map]\nlens_cx = 1\n");
+    put(&moj.join("Basir_HIL_06314e5/config/abyek_rgb_full.cfg"), b"[map]\nlens_cx = 2\n");
+    put(&moj.join("Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg.orig"), b"old\n");
+    put(&moj.join("Basir_HIL_06314e5/config/.deleted_20261101-101010/old.cfg"), b"[old]\n");
     put(&moj.join("runtime_libs/libnvinfer.so.10"), &vec![1u8; 200_000]);
     put(&moj.join("switch_basir.sh"), b"#!/bin/bash\n");
     put(&moj.join("data/map/classical/old.bmos"), b"bmos");
@@ -1089,6 +1314,10 @@ async fn software_copy_from_a_local_archive() {
     let bmoj = board.join("home/vns/Desktop/moj");
     put(&bmoj.join("Basir_HIL_06314e5/old.txt"), b"old build");
     put(&bmoj.join("data/map/DEM/esfahan.tif"), b"dem stays");
+    // the recording the flight config names, and its map: the serial HIL config can be made on it
+    put(&bmoj.join("data/Kashan_2/timestamps.txt"), b"frame_index\tcamera_unix\n0\t1.0\n");
+    put(&bmoj.join("data/Kashan_2/frame_000000.jpg"), b"jpeg");
+    put(&bmoj.join("data/map/tiles/18/1/1.png"), b"png");
     let incoming = board.join("home/vns/basir_incoming");
     let remote = incoming.join(&a.name);
     let bytes = std::fs::read(&archive).unwrap();
@@ -1115,7 +1344,7 @@ async fn software_copy_from_a_local_archive() {
     };
     let p = restore::run(&s, spec("r1"), rx.clone(), &report).await;
     assert_eq!(p.state, "done", "{:?}", p.error);
-    assert_eq!(*phases.lock().unwrap(), vec!["md5", "upload", "board_md5", "list", "extract", "verify", "enable"]);
+    assert_eq!(*phases.lock().unwrap(), vec!["md5", "upload", "board_md5", "list", "extract", "verify", "configs", "enable"]);
     assert_eq!(std::fs::read(&remote).unwrap(), bytes, "the resumed upload is the archive byte for byte");
     assert_eq!(std::fs::read(bmoj.join("Basir_HIL_06314e5/build/basir")).unwrap().len(), 300_000);
     assert!(bmoj.join("runtime_libs/libnvinfer.so.10").is_file());
@@ -1131,7 +1360,25 @@ async fn software_copy_from_a_local_archive() {
     assert!(!board.join("etc/systemd/system/multi-user.target.wants/basir-agent.service").exists());
     assert_eq!(std::fs::read_link(bmoj.join("Basir_HIL")).unwrap(), std::path::PathBuf::from("Basir_HIL_06314e5"));
     assert!(std::fs::read_to_string(bmoj.join("basir_symlink_history.txt")).unwrap().contains("Basir_HIL_06314e5"));
-    assert!(p.meta.unwrap().contains(&md5));
+    let meta = p.meta.unwrap();
+    assert!(meta.contains(&md5));
+    // two configs left: the flight config and the serial HIL config made from it; the rest set aside, not deleted
+    let cdir = bmoj.join("Basir_HIL_06314e5/config");
+    let mut left: Vec<String> = std::fs::read_dir(&cdir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, vec!["serial_hil_dataset.cfg", "serial_hil_imx_flight.cfg"], "{meta}");
+    assert!(meta.contains("configs: serial_hil_imx_flight.cfg + serial_hil_dataset.cfg (made), 4 set aside"), "{meta}");
+    assert_eq!(std::fs::read_to_string(cdir.join("serial_hil_imx_flight.cfg")).unwrap(), flight_cfg, "the flight config as it came");
+    let hil = std::fs::read_to_string(cdir.join("serial_hil_dataset.cfg")).unwrap();
+    let (fk, hk) = (station_core::cfg::parse(flight_cfg).kv, station_core::cfg::parse(&hil).kv);
+    assert!(station_core::configs::sync_diff(&fk, &hk).is_empty() && hk["hil_camera_serial.enabled"] == "false", "{hil}");
+    let arch: Vec<std::path::PathBuf> = std::fs::read_dir(bmoj.join(".config_archive")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(arch.len(), 1);
+    let mut kept: Vec<String> = std::fs::read_dir(&arch[0]).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    kept.sort();
+    assert_eq!(kept, vec![".deleted_20261101-101010", "abyek_rgb_full.cfg", "kashan_loma_nano.cfg", "serial_hil_imx_flight.cfg.orig"]);
+    assert_eq!(std::fs::read_to_string(arch[0].join(".deleted_20261101-101010/old.cfg")).unwrap(), "[old]\n");
+    assert!(std::fs::read_to_string(bmoj.join("basir_station_audit.log")).unwrap().contains("tidy_configs"));
 
     // again: the archive is on the board already (its md5 checked there), nothing is sent
     phases.lock().unwrap().clear();

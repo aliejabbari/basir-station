@@ -109,6 +109,61 @@ class Remove(unittest.TestCase):
         self.assertTrue(os.path.exists(self.root + run + "/x"), "a link is never followed into its target")
 
 
+class Archive(unittest.TestCase):
+    """Setting configs aside and bringing them back: a rename into the archive, never an overwrite, never a delete."""
+
+    M = "/home/vns/Desktop/moj"
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_files_and_folders_go_and_come_back(self):
+        c = self.M + "/Basir_HIL_x/config"
+        a = self.M + "/.config_archive/Basir_HIL_x_20261108-120000"
+        write(self.root, c + "/kashan.cfg", "[a]\nb = 1\n")
+        write(self.root, c + "/.deleted_20261101-101010/old.cfg", "[old]\n")
+        r = run_ops(self.root, [{"op": "archive_move", "path": c + "/kashan.cfg", "dst": a + "/kashan.cfg"},
+                                {"op": "archive_move", "path": c + "/.deleted_20261101-101010", "dst": a + "/.deleted_20261101-101010"}])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(os.listdir(self.root + c), [])
+        with open(self.root + a + "/.deleted_20261101-101010/old.cfg") as f:
+            self.assertEqual(f.read(), "[old]\n")
+        # a name taken again in config/ is never overwritten by the archive's copy
+        write(self.root, c + "/kashan.cfg", "new")
+        r = run_ops(self.root, [{"op": "archive_move", "path": a + "/kashan.cfg", "dst": c + "/kashan.cfg"}])
+        self.assertFalse(r["ok"])
+        self.assertIn("already exists", r["error"])
+        os.unlink(self.root + c + "/kashan.cfg")
+        r = run_ops(self.root, [{"op": "archive_move", "path": a + "/kashan.cfg", "dst": c + "/kashan.cfg"},
+                                {"op": "rmdir_empty", "path": a}])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["results"][1]["removed"], False, "the .deleted folder is still in it")
+        r = run_ops(self.root, [{"op": "archive_move", "path": a + "/.deleted_20261101-101010", "dst": c + "/.deleted_20261101-101010"},
+                                {"op": "rmdir_empty", "path": a}])
+        self.assertTrue(r["ok"] and r["results"][1]["removed"], r)
+        self.assertFalse(os.path.exists(self.root + a))
+        # a vanished source is an error, not a silent skip
+        r = run_ops(self.root, [{"op": "archive_move", "path": c + "/gone.cfg", "dst": a + "/gone.cfg"}])
+        self.assertFalse(r["ok"])
+
+    def test_an_edit_keeps_its_copy_in_the_archive(self):
+        import hashlib
+        cfg = self.M + "/Basir_HIL_x/config/serial_hil_imx_flight.cfg"
+        write(self.root, cfg, "[map]\nlens_cx = 1\n")
+        md5 = hashlib.md5(b"[map]\nlens_cx = 1\n").hexdigest()
+        bdir = self.M + "/.config_archive/Basir_HIL_x_backups"
+        r = run_ops(self.root, [{"op": "write_file", "path": cfg, "content_b64": base64.b64encode(b"[map]\nlens_cx = 2\n").decode(),
+                                 "expect_md5": md5, "backup_dir": bdir}])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(os.listdir(self.root + self.M + "/Basir_HIL_x/config"), ["serial_hil_imx_flight.cfg"], "no copy beside it")
+        self.assertEqual(r["results"][0]["backup"], bdir + "/serial_hil_imx_flight.cfg.20261108-120000.station.bak")
+        with open(self.root + r["results"][0]["backup"]) as f:
+            self.assertEqual(f.read(), "[map]\nlens_cx = 1\n")
+
+
 class Sizes(unittest.TestCase):
     def test_size_of_a_recording(self):
         root = tempfile.mkdtemp()

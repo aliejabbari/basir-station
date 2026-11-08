@@ -259,6 +259,8 @@ impl Station {
             jobs: 5,
             cache_dir: self.data_dir().join("build-src"),
             store: Some(self.tool_store(bundled)),
+            // the new build ends with two configs: its flight config and the serial-HIL config made from it
+            configs: crate::configs::build_inputs(&r),
         };
         let plan = pv::plan_build(&s, inp).await?;
         self.provision.lock().await.build.insert(plan.id.clone(), plan.clone());

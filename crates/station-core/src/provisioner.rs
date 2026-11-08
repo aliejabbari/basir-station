@@ -582,6 +582,10 @@ pub struct BuildInputs {
     /// Where this computer keeps source archives.
     pub cache_dir: PathBuf,
     pub store: Option<Store>,
+    /// The running build's configs (`configs::build_inputs`): the new build's config folder ends with its
+    /// flight config, the serial-HIL config made from it and nothing else. None: the folder as git and the
+    /// board leave it.
+    pub configs: Option<crate::configs::BuildIn>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -662,6 +666,8 @@ pub struct BuildPlan {
     pub commands: Vec<String>,
     pub notes: Vec<Note>,
     pub problems: Vec<Note>,
+    /// What the new build's config folder ends with.
+    pub configs: Option<crate::configs::BuildConfigs>,
     #[serde(skip)]
     pub home: String,
     #[serde(skip)]
@@ -775,6 +781,7 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
     let mut carry_items = Vec::new();
     let mut merges = Vec::new();
     let mut keep_board = Vec::new();
+    let mut configs_out: Option<crate::configs::BuildConfigs> = None;
     if let Some(o) = old_for_build {
         let mut rels: Vec<String> = new_tree.keys().cloned().collect();
         if let Some((_, ot)) = &old_tree {
@@ -786,6 +793,13 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
         let mut want: Vec<String> = carry.merge.clone();
         want.extend(carry.carry.iter().cloned());
         want.extend(carry.keep_board.iter().cloned());
+        // the running flight config's text, wherever it comes from (a file git does not have is copied as it is)
+        if let Some(f) = inp.configs.as_ref().and_then(|c| c.flight.clone()) {
+            let rel = format!("config/{f}");
+            if !want.contains(&rel) {
+                want.push(rel);
+            }
+        }
         let tv = script(s, &sp, &format!("texts {}", shell_quote(&o.dir)), Some(serde_json::to_string(&want).unwrap_or_default().as_bytes()), Duration::from_secs(120)).await?;
         let texts = tv["files"].as_object().cloned().unwrap_or_default();
         let text_of = |rel: &str| -> Option<(String, String)> {
@@ -823,6 +837,26 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
             if c.rewrite {
                 notes.push(note("build.config_moved", json!({"file": c.rel, "from": o.name, "to": build})));
             }
+        }
+        // the new build's two configs: its flight config as it will be, the serial-HIL config made from it
+        if let Some(ci) = inp.configs.as_ref() {
+            let flight_text = ci.flight.as_ref().and_then(|f| {
+                let rel = format!("config/{f}");
+                if let Some(m) = merges.iter().find(|m| m.rel == rel) {
+                    Some(m.text.clone())
+                } else if carry.carry.contains(&rel) || carry.keep_board.contains(&rel) || !new_tree.contains_key(&rel) {
+                    text_of(&rel).map(|(t, _)| t)
+                } else {
+                    show(&rel, &inp.commit.commit)
+                }
+            });
+            let git_configs: Vec<String> = new_tree.keys().filter_map(|k| k.strip_prefix("config/")).filter(|n| !n.contains('/') && n.ends_with(".cfg")).map(String::from).collect();
+            let stamp = crate::actions::chrono_stamp(crate::probe::now_unix());
+            let bc = crate::configs::build_configs(ci, flight_text.as_deref(), &git_configs, &moj, &build, &stamp);
+            if let Some(why) = &bc.hil_why {
+                notes.push(note("build.hil_not_made", json!({"why": why, "flight": bc.flight})));
+            }
+            configs_out = Some(bc);
         }
     }
     // CMake: the running build's cache values, the paths checked on the board
@@ -923,6 +957,12 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
         for m in &merges {
             commands.push(format!("{}: the board's file + [{}] from git", m.rel, m.appended.join("], [")));
         }
+        if let Some(c) = &configs_out {
+            commands.push(format!("config/: keep {}; the other {} -> {}", c.keep.join(", "), c.archived.len(), c.archive));
+            if let Some(h) = &c.hil {
+                commands.push(format!("config/{h}: config/{} with data.file, data.images_dir, map.tiles_root, map.dem_path of the recording, hil_camera_serial.enabled = false", c.flight.clone().unwrap_or_default()));
+            }
+        }
         commands.push(format!("cp deploy/CMakeLists.jetson.txt CMakeLists.txt; echo {} > DEPLOYED_COMMIT", inp.commit.commit));
         commands.push(format!("PATH={}:$PATH {} -S {new_dir} -B {new_dir}/build {}", cuda_bin.clone().unwrap_or_default(), cmake.clone().unwrap_or_else(|| "cmake".into()), cmake_args.join(" ")));
         commands.push("grep -- -DBASIR_HAS_GDAL=1 build/CMakeFiles/basir_lib.dir/flags.make".into());
@@ -971,6 +1011,7 @@ pub async fn plan_build(s: &Session, inp: BuildInputs) -> Result<BuildPlan> {
         commands,
         notes,
         problems,
+        configs: configs_out,
         home,
         user: inp.user.clone(),
         cache_dir: inp.cache_dir.clone(),
@@ -1101,6 +1142,11 @@ async fn build_job(sessions: &Sessions, plan: &BuildPlan, sudo: &Sudo, job: &mut
             "commit": {"commit": plan.commit.commit, "short": plan.commit.short, "date": plan.commit.date_unix, "subject": plan.commit.subject},
             "carry": plan.carry.iter().map(|c| json!({"rel": c.rel, "md5": c.md5, "rewrite": if c.rewrite { json!([format!("{}/", old_dir.clone().unwrap_or_default()), format!("{}/", plan.new_dir)]) } else { Value::Null }})).collect::<Vec<_>>(),
             "merge": plan.merges.iter().map(|m| json!({"rel": m.rel, "board_md5": m.board_md5, "content_b64": b64(m.text.as_bytes()), "sections": m.appended})).collect::<Vec<_>>(),
+            "configs": plan.configs.as_ref().map(|c| json!({
+                "keep": c.keep,
+                "archive": c.archive,
+                "write": c.hil.iter().zip(c.hil_text.iter()).map(|(h, t)| json!({"rel": format!("config/{h}"), "content_b64": b64(t.as_bytes())})).collect::<Vec<_>>(),
+            })),
             "cmake": plan.cmake, "cmake_args": plan.cmake_args, "cuda_bin": plan.cuda_bin,
             "expect_cache": provision::expect_cache(&plan.cache),
             "jobs": plan.jobs,

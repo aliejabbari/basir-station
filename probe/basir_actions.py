@@ -9,11 +9,12 @@ with sudo, separately). It prints one JSON result.
 
 Operations (a request is {"ops": [...], "stamp": "20261024-153012"}; they run in order and
 stop at the first failure):
-  write_file      {path, content_b64, expect_md5}
-                  Keeps a copy as <path>.<stamp>.station.bak, refuses if the file is no longer
-                  the one the station read (md5), writes a temporary file beside it and renames
-                  it over the old one, with the old mode. A symlink is followed: the file it
-                  points to is edited, the link stays.
+  write_file      {path, content_b64, expect_md5, backup_dir?}
+                  Keeps a copy as <path>.<stamp>.station.bak (in <backup_dir> when given: a config's
+                  copies go to the config archive, so its folder keeps only the configs), refuses if
+                  the file is no longer the one the station read (md5), writes a temporary file beside
+                  it and renames it over the old one, with the old mode. A symlink is followed: the
+                  file it points to is edited, the link stays.
   copy_file       {src, dst}                refuses to overwrite
   switch_symlink  {link, target, history}   points <link> at <target> (a sibling directory
                   holding build/basir), atomically, and appends "<unix> <old> -> <new>" to
@@ -28,6 +29,11 @@ stop at the first failure):
   delete_dir      {path, root, guard_s}     deletes a recording folder for good. Only a real folder (not
                   a link) directly in <root>; refused when anything in its top two levels was written in
                   the last <guard_s> seconds or a process has a file in it open (or works in it).
+  archive_move    {path, dst}               moves a file or a folder (a config, a backup, a .deleted_<time>
+                  folder) to <dst> (its folder made if missing): a rename, refused when <dst> exists or
+                  <path> is gone. How Station sets configs aside and brings them back.
+  rmdir_empty     {path}                    removes a folder only if it is empty (an archive brought back
+                  whole); a folder that still holds anything stays, and that is not a failure.
 Only delete_dir deletes, and only what the operator confirmed. Python 3.6+, standard library only.
 """
 
@@ -64,7 +70,13 @@ def write_file(op, stamp):
         now = md5_of(real[len(ROOT):] if ROOT else real)
         if want and now != want:
             raise RuntimeError("%s changed on the board since it was read (md5 %s, expected %s)" % (path, now[:8], want[:8]))
-        backup = "%s.%s.station.bak" % (real, stamp)
+        if op.get("backup_dir"):
+            bdir = P(op["backup_dir"])
+            if not os.path.isdir(bdir):
+                os.makedirs(bdir)
+            backup = os.path.join(bdir, "%s.%s.station.bak" % (os.path.basename(real), stamp))
+        else:
+            backup = "%s.%s.station.bak" % (real, stamp)
         shutil.copy2(real, backup)
         mode = os.stat(real).st_mode & 0o7777
     else:
@@ -188,6 +200,30 @@ def trash_file(op, stamp):
     return {"path": op["path"], "moved_to": op["dst"]}
 
 
+def archive_move(op, stamp):
+    src, dst = P(op["path"]), P(op["dst"])
+    if not os.path.lexists(src):
+        raise RuntimeError("%s no longer exists on the board" % op["path"])
+    if os.path.lexists(dst):
+        raise RuntimeError("%s already exists; not overwritten" % op["dst"])
+    d = os.path.dirname(dst)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    os.rename(src, dst)
+    return {"path": op["path"], "moved_to": op["dst"]}
+
+
+def rmdir_empty(op, stamp):
+    d = P(op["path"])
+    if os.path.islink(d) or not os.path.isdir(d):
+        return {"path": op["path"], "removed": False}
+    try:
+        os.rmdir(d)
+    except OSError:
+        return {"path": op["path"], "removed": False, "left": len(os.listdir(d))}
+    return {"path": op["path"], "removed": True}
+
+
 def newest_write(d, depth=2):
     """The newest modification time of <d> and of what lies in its top <depth> levels."""
     newest = os.lstat(d).st_mtime
@@ -269,7 +305,8 @@ def append_line(op, stamp):
 
 
 OPS = {"write_file": write_file, "copy_file": copy_file, "switch_symlink": switch_symlink, "append_line": append_line,
-       "create_file": create_file, "make_dataset": make_dataset, "trash_file": trash_file, "delete_dir": delete_dir}
+       "create_file": create_file, "make_dataset": make_dataset, "trash_file": trash_file, "delete_dir": delete_dir,
+       "archive_move": archive_move, "rmdir_empty": rmdir_empty}
 
 
 def main():
