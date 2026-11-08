@@ -378,7 +378,7 @@ export class DemoWizard {
         `sudo tar -I zstd -xpf ${remote} -C / --exclude=etc/systemd/system/basir-agent.service --exclude=opt/basir-agent --exclude='etc/systemd/system/*.wants/*'`,
         `python3 basir_restore.py verify ${remote} /`,
         "ln -sfn <build> ~/Desktop/moj/Basir_HIL",
-        "sudo systemctl daemon-reload && sudo systemctl enable basir-bridge.service basir-hil.service && sudo systemctl restart basir-bridge basir-hil",
+        "sudo systemctl daemon-reload && sudo systemctl enable basir-bridge.service basir-hil.service && sudo sh -c 'timeout 5 systemctl stop basir-bridge || systemctl kill --signal=SIGKILL basir-bridge; systemctl start basir-bridge; systemctl restart basir-hil'",
       ],
     };
   };
