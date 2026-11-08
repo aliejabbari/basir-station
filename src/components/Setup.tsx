@@ -40,13 +40,16 @@ export function SetupCard({ boardKey }: { boardKey: string }) {
       <ul className="divide-y divide-line">
         {setup.items.map((it) => {
           const p = it.params as Record<string, unknown>;
-          const text = t.setup.items[it.id] ?? { t: it.id, ok: "", bad: "" };
+          // the 40-pin UART is a hardware fact: when it cannot be told, say so rather than name a guess
+          const id = it.id === "uart_setup" && p.known === false ? "uart_setup_unknown" : it.id;
+          const text = t.setup.items[id] ?? { t: it.id, ok: "", bad: "" };
+          const params = id === "uart_setup_unknown" ? { ...p, reason: fill(t.ux.port.reasons[String(p.reason)] ?? String(p.reason), { controller: String(p.controller ?? "—") }) } : p;
           return (
             <li key={it.id} className="flex flex-wrap items-center gap-3 py-2">
               <StateIcon s={it.state} />
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-medium">{text.t}</div>
-                <div className="text-[12px] text-muted">{fill(it.state === "ok" ? text.ok : text.bad, Object.fromEntries(Object.entries(p).map(([k, v]) => [k, show(k, v)])))}</div>
+                <div className="text-[12px] text-muted">{fill(it.state === "ok" ? text.ok : text.bad, Object.fromEntries(Object.entries(params).map(([k, v]) => [k, show(k, v)])))}</div>
               </div>
               {it.fix?.kind === "action" && (
                 <Button size="sm" onClick={() => it.fix?.kind === "action" && requestAction(boardKey, it.fix.action, load)}>

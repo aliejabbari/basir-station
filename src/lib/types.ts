@@ -398,6 +398,8 @@ export interface ProbeReport {
     last_error: string | null;
   } | null;
   logs: LogTail[] | null;
+  /** What the camera logger writes now (its newest session). */
+  logger?: { active: boolean; session: string | null } | null;
   elapsed_ms: number;
   truncated: boolean;
 }
@@ -525,6 +527,29 @@ export interface Found {
   likely_board: boolean;
   known_serial?: string | null;
   known_hostname?: string | null;
+}
+
+/** A board search's answer: an SSH server, named without a password when that was possible. */
+export interface BoardFound extends Found {
+  fingerprint: string | null;
+  /** host_key (a board this station opened before), address (the last board seen there), login (a key login read it). */
+  known_by: "host_key" | "address" | "login" | null;
+  /** A saved board for this address or serial: connecting is one click. */
+  profile_id: string | null;
+  identity: { user: string; auth: string; key_path: string | null; hostname: string | null; serial: string | null; model: string | null } | null;
+  jetson: boolean;
+}
+
+/** What deleting a recording frees (`--size` on the board). */
+export interface DirSize {
+  path: string;
+  exists: boolean;
+  bytes: number;
+  files: number;
+  images: number;
+  newest_age_s: number | null;
+  /** False when the walk stopped early: bytes is a lower bound. */
+  complete: boolean;
 }
 
 export type KeyVerdict =
@@ -655,7 +680,20 @@ export type SettingKind =
   | { type: "choice"; options: SettingOpt[] }
   | { type: "int"; min: number; max: number; step: number; unit: string }
   | { type: "float"; min: number; max: number; step: number; unit: string }
-  | { type: "path"; what: PathWhat; options: SettingOpt[] };
+  | { type: "path"; what: PathWhat; options: SettingOpt[] }
+  /** Not a choice: the board's 40-pin header UART, or null with the reason it is not known. */
+  | { type: "header_port"; port: string | null; controller: string | null; reason: string };
+
+/** The autopilot's UART on a board: the 40-pin header's, read from sysfs (setup::header_uart). */
+export interface HeaderUart {
+  port: string | null;
+  controller: string | null;
+  family: string | null;
+  carriers: string[];
+  pins: string | null;
+  /** header_uart | unknown_model | controller_absent | no_devices */
+  reason: string;
+}
 
 export interface Setting {
   id: string;
@@ -680,6 +718,9 @@ export interface ConfigSettings {
   checks: SettingsCheck[];
   errors: SettingsCheck[];
   changes: KeyChange[];
+  header_uart?: HeaderUart;
+  /** What a write also changes so the link names the header UART at the protocol's speed. */
+  link_fix?: KeyChange[];
 }
 
 export type Action =
@@ -698,7 +739,10 @@ export type Action =
   | { kind: "enable_services" }
   | { kind: "set_mode"; mode: "hil" | "logger" }
   | { kind: "prepare_uart" }
-  | { kind: "install_camera_driver"; carrier: CarrierId };
+  | { kind: "install_camera_driver"; carrier: CarrierId }
+  | { kind: "power"; op: "poweroff" | "reboot" }
+  | { kind: "delete_recordings"; paths: string[] }
+  | { kind: "delete_configs"; configs: string[] };
 
 export interface DiffLine {
   op: " " | "-" | "+" | "~";
@@ -715,7 +759,9 @@ export type PlanStep =
   | { kind: "switch_link"; link: string; from: string; to: string; history: string }
   | { kind: "sudo"; what: string; command: string }
   | { kind: "install_file"; path: string; md5: string; size: number; mode: string; what: string }
-  | { kind: "sudo_edit_file"; path: string; md5: string; diff: DiffLine[] };
+  | { kind: "sudo_edit_file"; path: string; md5: string; diff: DiffLine[] }
+  | { kind: "delete_dir"; path: string; root: string; what: string; bytes: number; files: number; images: number; measured: boolean }
+  | { kind: "trash_file"; path: string; dst: string };
 
 export interface PlanNote {
   code: string;

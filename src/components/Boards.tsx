@@ -1,12 +1,12 @@
 import clsx from "clsx";
-import { ChevronDown, CircleAlert, Cpu, KeyRound, Loader2, Lock, Network, Pencil, Plug, PlugZap, Plus, Rocket, ScanSearch, Server, Unplug, Usb } from "lucide-react";
+import { ChevronDown, CircleAlert, Cpu, KeyRound, Loader2, Lock, Network, Pencil, Plug, PlugZap, Plus, Power, Rocket, ScanSearch, Server, Square, Unplug, Usb, Wifi } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
 import { acceptNewKey, connectProfile } from "../lib/connect";
 import { useBoard, useStore } from "../lib/store";
-import type { AuthKind, Found, KnownBoard, LocalNet, Profile, ProfileView } from "../lib/types";
+import type { AuthKind, BoardFound, LocalNet, Profile, ProfileView } from "../lib/types";
 import { AboutDialog } from "./About";
 import { FlashDialog } from "./Setup";
 import { WizardButton } from "./wizard/Wizard";
@@ -232,21 +232,143 @@ function PasswordPrompt({ view, onClose }: { view: ProfileView; onClose: () => v
 
 // ─────────────────────────── find boards ───────────────────────────
 
+/** A per-computer switch kept in this window's storage (absent storage: the default). */
+export function useLocalFlag(key: string, initial: boolean): [boolean, (v: boolean) => void] {
+  const [v, setV] = useState(() => {
+    try {
+      const s = window.localStorage.getItem(key);
+      return s == null ? initial : s === "1";
+    } catch {
+      return initial;
+    }
+  });
+  const set = (x: boolean) => {
+    setV(x);
+    try {
+      window.localStorage.setItem(key, x ? "1" : "0");
+    } catch {
+      /* storage may be off; the switch still works for this window */
+    }
+  };
+  return [v, set];
+}
+
+/** Save a found board (with the key that opened it, if one did) and connect: one click. */
+async function addAndConnect(x: BoardFound) {
+  const p = emptyProfile(x.ip);
+  p.port = x.port;
+  if (x.identity) {
+    p.user = x.identity.user;
+    p.auth = x.identity.auth === "agent" ? "agent" : "key";
+    p.key_path = x.identity.key_path;
+  }
+  const st = useStore.getState();
+  const saved = await api.saveProfile(p, null);
+  await st.loadProfiles();
+  const view = useStore.getState().profiles.find((v) => v.profile.id === saved.id) ?? { profile: saved, has_password: false, demo: false };
+  await connectProfile(view);
+}
+
+/** The boards a search found, each with its one-click connect. */
+function FoundTable({ found, onPick }: { found: BoardFound[]; onPick?: () => void }) {
+  const { t } = useI18n();
+  const toast = useStore((s) => s.toast);
+  const boards = useStore((s) => s.boards);
+  const profiles = useStore((s) => s.profiles);
+  const select = useStore((s) => s.select);
+  const go = useStore((s) => s.go);
+  const [busy, setBusy] = useState<string | null>(null);
+  const how = (x: BoardFound) => (x.known_by === "host_key" ? t.ux.scan.byKey : x.known_by === "address" ? t.ux.scan.byAddress : x.known_by === "login" ? t.ux.scan.byLogin : null);
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full">
+        <thead className="border-b border-line">
+          <tr>
+            <Th>{t.board.address}</Th>
+            <Th>{t.ux.scan.board}</Th>
+            <Th>SSH</Th>
+            <Th />
+          </tr>
+        </thead>
+        <tbody>
+          {found.map((x) => {
+            const view = profiles.find((v) => v.profile.id === x.profile_id);
+            const b = view ? boards[view.profile.id] : undefined;
+            const connected = !!b?.snapshot && (b.state === "connected" || b.state === "refreshing");
+            const name = x.identity?.hostname ?? x.known_hostname ?? view?.profile.name ?? null;
+            const serial = x.identity?.serial ?? x.known_serial;
+            return (
+              <tr key={x.ip} className="border-b border-line/60 last:border-0">
+                <Td>
+                  <Mono>{x.ip}</Mono>
+                </Td>
+                <Td>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[13px] font-medium">{name ?? <span className="text-dim">{t.ux.scan.unknown}</span>}</span>
+                    {serial && <bdi className="mono text-[11px] text-dim">…{serial.slice(-4)}</bdi>}
+                    {x.jetson ? <Badge tone="ok">{t.ux.scan.jetson}</Badge> : x.likely_board ? <Badge tone="info">{t.board.likely}</Badge> : null}
+                  </div>
+                  {(how(x) || x.identity?.model) && (
+                    <div className="mt-0.5 text-[11.5px] text-dim">
+                      {how(x)}
+                      {x.identity?.model && <> · <bdi>{x.identity.model}</bdi></>}
+                    </div>
+                  )}
+                </Td>
+                <Td className="text-[12px] text-muted">
+                  <Mono>{x.banner?.replace(/^SSH-2\.0-/, "") ?? "—"}</Mono>
+                </Td>
+                <Td className="text-end">
+                  <Button
+                    size="sm"
+                    variant={x.jetson ? "primary" : "secondary"}
+                    busy={busy === x.ip || b?.state === "connecting"}
+                    icon={view ? <Plug className="size-3.5" /> : <Plus className="size-3.5" />}
+                    onClick={async () => {
+                      if (connected && view) {
+                        select(view.profile.id);
+                        go("status");
+                        onPick?.();
+                        return;
+                      }
+                      setBusy(x.ip);
+                      try {
+                        onPick?.();
+                        if (view) await connectProfile(view);
+                        else await addAndConnect(x);
+                      } catch (e) {
+                        toast({ kind: "error", title: asError(e).message });
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    {view ? t.ux.scan.connect : t.ux.scan.addConnect}
+                  </Button>
+                </Td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function ScanDialog({ onClose }: { onClose: () => void }) {
   const { t, f } = useI18n();
   const toast = useStore((s) => s.toast);
-  const setBoardUi = useStore((s) => s.setBoardUi);
   const [nets, setNets] = useState<LocalNet[] | null>(null);
-  const [found, setFound] = useState<Found[] | null>(null);
-  const [known, setKnown] = useState<KnownBoard[]>([]);
+  const [found, setFound] = useState<BoardFound[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [prog, setProg] = useState<[number, number]>([0, 0]);
-  const run = async () => {
+  const [tryKeys, setTryKeys] = useLocalFlag("basir.scan.tryKeys", true);
+  const run = async (keys = tryKeys) => {
     setBusy(true);
     setFound(null);
     setProg([0, 0]);
     try {
-      setFound(await api.scan(22));
+      setFound(await api.scanBoards(22, keys));
     } catch (e) {
       toast({ kind: "error", title: asError(e).message });
     } finally {
@@ -255,14 +377,15 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
   };
   useEffect(() => {
     void api.localNetworks().then(setNets).catch(() => setNets([]));
-    void api.knownBoards().then(setKnown).catch(() => setKnown([]));
     let off: (() => void) | undefined;
     void api.onScanProgress((d, tot) => setProg([d, tot])).then((u) => (off = u));
     void run();
-    return () => off?.();
+    return () => {
+      off?.();
+      void api.cancelScan();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const knownAt = (ip: string) => known.find((k) => k.last_address?.startsWith(`${ip}:`));
   return (
     <Dialog
       open
@@ -274,27 +397,36 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
           <Button variant="ghost" onClick={onClose}>
             {t.common.close}
           </Button>
-          <Button variant="primary" busy={busy} onClick={() => void run()} disabled={!nets?.length} icon={<Network className="size-4" />}>
-            {t.board.find}
-          </Button>
+          {busy ? (
+            <Button variant="secondary" icon={<Square className="size-3.5" />} onClick={() => void api.cancelScan()}>
+              {t.ux.scan.stop}
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={() => void run()} icon={<Network className="size-4" />}>
+              {t.board.find}
+            </Button>
+          )}
         </>
       }
     >
-      <p className="mb-3 text-[12.5px] text-muted">{t.board.scanNote}</p>
+      <p className="mb-2 text-[12.5px] text-muted">{t.ux.scan.scope}</p>
       <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px]">
         <span className="text-dim">{t.board.networks}:</span>
         {nets === null ? (
           <Loader2 className="size-4 animate-spin text-dim" />
-        ) : nets.length === 0 ? (
-          <span className="text-warn">{t.board.noNetworks}</span>
         ) : (
-          nets.map((n) => (
-            <Badge key={`${n.iface}${n.addr}`}>
-              <Mono>{`${n.iface} ${n.addr}/${n.prefix}`}</Mono>
+          [...nets.map((n) => `${n.iface} ${n.addr}/${n.prefix}`), ...(nets.some((n) => n.addr.startsWith("10.0.0.")) ? [] : ["10.0.0.0/24"])].map((n) => (
+            <Badge key={n}>
+              <Mono>{n}</Mono>
             </Badge>
           ))
         )}
       </div>
+      <label className="mb-3 flex items-center gap-2 text-[12.5px] text-muted">
+        <input type="checkbox" checked={tryKeys} disabled={busy} onChange={(e) => setTryKeys(e.target.checked)} />
+        <KeyRound className="size-3.5" />
+        {t.ux.scan.tryKeys}
+      </label>
       {busy && (
         <div className="mb-3">
           <div className="h-1.5 overflow-hidden rounded-full bg-raised">
@@ -306,50 +438,51 @@ function ScanDialog({ onClose }: { onClose: () => void }) {
         </div>
       )}
       {found && found.length === 0 && <div className="text-[13px] text-muted">{t.board.scanNone}</div>}
-      {found && found.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full">
-            <thead className="border-b border-line">
-              <tr>
-                <Th>{t.board.address}</Th>
-                <Th>SSH</Th>
-                <Th />
-                <Th />
-              </tr>
-            </thead>
-            <tbody>
-              {found.map((x) => {
-                const k = knownAt(x.ip);
-                return (
-                  <tr key={x.ip} className="border-b border-line/60 last:border-0">
-                    <Td>
-                      <Mono>{x.ip}</Mono>
-                    </Td>
-                    <Td className="text-[12px] text-muted">
-                      <Mono>{x.banner?.replace(/^SSH-2\.0-/, "") ?? "—"}</Mono>
-                    </Td>
-                    <Td>
-                      {k ? (
-                        <Badge tone="accent">
-                          {t.board.knownAs}: {k.hostname} <bdi className="mono">…{k.serial.slice(-4)}</bdi>
-                        </Badge>
-                      ) : x.likely_board ? (
-                        <Badge tone="ok">{t.board.likely}</Badge>
-                      ) : null}
-                    </Td>
-                    <Td className="text-end">
-                      <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => setBoardUi({ kind: "edit", profile: emptyProfile(x.ip) })}>
-                        {t.board.addThis}
-                      </Button>
-                    </Td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+      {found && found.length > 0 && <FoundTable found={found} onPick={onClose} />}
     </Dialog>
+  );
+}
+
+/** While no board is connected: the network is searched every minute (port 22 and host keys only), and
+ * the boards found are offered with one click. */
+function AutoFind({ onFound }: { onFound: (f: BoardFound[]) => void }) {
+  const { t } = useI18n();
+  const [on, setOn] = useLocalFlag("basir.scan.auto", true);
+  const anyConnected = useStore((s) => Object.values(s.boards).some((b) => !!b.snapshot));
+  const dialogOpen = useStore((s) => s.boardUi?.kind === "scan");
+  const [busy, setBusy] = useState(false);
+  const cb = useRef(onFound);
+  cb.current = onFound;
+  useEffect(() => {
+    if (!on || anyConnected || dialogOpen) return;
+    let gone = false;
+    let timer: number | undefined;
+    const run = async () => {
+      setBusy(true);
+      try {
+        const r = await api.scanBoards(22, false);
+        if (!gone) cb.current(r);
+      } catch {
+        /* a failed search is tried again in a minute */
+      } finally {
+        if (!gone) {
+          setBusy(false);
+          timer = window.setTimeout(() => void run(), 60000);
+        }
+      }
+    };
+    void run();
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+    };
+  }, [on, anyConnected, dialogOpen]);
+  return (
+    <label className="flex items-center gap-2 text-[12.5px] text-muted" title={t.ux.scan.autoHint}>
+      <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} />
+      {busy ? <Loader2 className="size-3.5 animate-spin text-accent" /> : <ScanSearch className="size-3.5" />}
+      {t.ux.scan.auto}
+    </label>
   );
 }
 
@@ -442,7 +575,8 @@ export function BoardPicker() {
   const id = board?.snapshot?.report.identity;
   const cur = profiles.find((p) => p.profile.id === board?.key);
   const label = cur?.profile.name || id?.hostname || t.board.pick;
-  const tone = !board ? "neutral" : board.state === "error" || board.state === "lost" ? "crit" : board.state === "connecting" ? "accent" : board.snapshot?.readiness.state === "blocked" ? "crit" : board.snapshot?.readiness.state === "attention" ? "warn" : "ok";
+  const restarting = useStore((s) => (board ? s.power[board.key]?.op === "reboot" : false));
+  const tone = !board ? "neutral" : restarting && board.state !== "connected" && board.state !== "refreshing" ? "accent" : board.state === "error" || board.state === "lost" ? "crit" : board.state === "connecting" ? "accent" : board.snapshot?.readiness.state === "blocked" ? "crit" : board.snapshot?.readiness.state === "attention" ? "warn" : "ok";
   return (
     <div className="relative" ref={ref}>
       <button
@@ -524,11 +658,15 @@ export function BoardPicker() {
 // ─────────────────────────── shown in place of a page when no board is connected ───────────────────────────
 
 export function BoardsHome() {
-  const { t, f } = useI18n();
+  const { t, f, fill } = useI18n();
   const [flash, setFlash] = useState(false);
+  const [found, setFound] = useState<BoardFound[]>([]);
   const boards = useStore((s) => s.boards);
+  const power = useStore((s) => s.power);
   const setBoardUi = useStore((s) => s.setBoardUi);
   const profiles = useProfiles();
+  const online = new Set(found.map((x) => x.profile_id).filter(Boolean));
+  const fresh = found.filter((x) => !x.profile_id && (x.jetson || x.likely_board));
   return (
     <div className="mx-auto max-w-[920px] pt-6">
       <FlashDialog open={flash} onClose={() => setFlash(false)} />
@@ -553,6 +691,18 @@ export function BoardsHome() {
           </Button>
         </div>
       </div>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <AutoFind onFound={setFound} />
+      </div>
+      {fresh.length > 0 && (
+        <div className="mb-5 rounded-xl border border-accent/40 bg-accent-soft/40 p-3">
+          <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold">
+            <Wifi className="size-4 text-accent" />
+            {t.ux.scan.found}
+          </div>
+          <FoundTable found={fresh} />
+        </div>
+      )}
       {profiles.length === 0 ? (
         <EmptyState icon={<Cpu className="size-9" />} title={t.board.empty} />
       ) : (
@@ -560,7 +710,8 @@ export function BoardsHome() {
           {profiles.map((v) => {
             const b = boards[v.profile.id];
             const connecting = b?.state === "connecting";
-            const err = b?.state === "error" ? b.error : null;
+            const off = power[v.profile.id]?.op === "poweroff" ? power[v.profile.id] : null;
+            const err = b?.state === "error" && !off ? b.error : null;
             return (
               <div key={v.profile.id} className="flex flex-col rounded-xl border border-line bg-card p-4">
                 <div className="flex items-start gap-3">
@@ -571,6 +722,13 @@ export function BoardsHome() {
                     <div className="flex items-center gap-2">
                       <span className="truncate text-[15px] font-semibold">{v.profile.name || v.profile.host}</span>
                       {v.demo && <Badge tone="info">demo</Badge>}
+                      {online.has(v.profile.id) && <Badge tone="ok"><Wifi className="size-3" /></Badge>}
+                      {off && (
+                        <Badge>
+                          <Power className="size-3" />
+                          {fill(t.ux.power.offAt, { time: f.ago(off.at) })}
+                        </Badge>
+                      )}
                     </div>
                     <div className="mt-0.5 text-[12.5px] text-muted">
                       <Mono>{`${v.profile.user}@${v.profile.host}${v.profile.port !== 22 ? `:${v.profile.port}` : ""}`}</Mono>

@@ -4,6 +4,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+import { en } from "../i18n/en";
+import { fa } from "../i18n/fa";
 import { api, asError } from "./api";
 import type { Lang } from "./format";
 import type { Action, ActionOutcome, AppInfo, ConnState, ConnectResult, DownloadProgress, ErrorInfo, LiveView, Observation, Profile, ProfileView, Snapshot, TrackPoint } from "./types";
@@ -82,6 +84,9 @@ interface State {
   wizard: { id: string | null; minimized: boolean } | null;
   /** The new board's password, kept in this window's memory only (never saved by the wizard). */
   wizardSecret: string;
+  /** Boards shut down or restarted from here, by profile: shown as such, never as a connection error. */
+  power: Record<string, { op: "poweroff" | "reboot"; at: number }>;
+  markPower(key: string, op: "poweroff" | "reboot"): void;
   // actions
   setLang(l: Lang): void;
   setTheme(t: Theme): void;
@@ -141,6 +146,10 @@ export const useStore = create<State>()(
       toasts: [],
       wizard: null,
       wizardSecret: "",
+      power: {},
+      markPower(key, op) {
+        set({ power: { ...get().power, [key]: { op, at: Date.now() / 1000 } } });
+      },
 
       setLang: (lang) => set({ lang }),
       setTheme: (theme) => set({ theme }),
@@ -221,6 +230,11 @@ export const useStore = create<State>()(
             },
             selected: r.board_key,
           });
+          if (get().power[key]) {
+            const power = { ...get().power };
+            delete power[key];
+            set({ power });
+          }
           await get().loadProfiles();
           return r;
         } catch (e) {
@@ -257,6 +271,13 @@ export const useStore = create<State>()(
       applySnapshot(key, snap) {
         const b = get().boards[key];
         if (!b) return;
+        const pw = get().power[key];
+        if (pw?.op === "reboot" && Date.now() / 1000 - pw.at > 20) {
+          const power = { ...get().power };
+          delete power[key];
+          set({ power });
+          get().toast({ kind: "success", title: (get().lang === "fa" ? fa : en).ux.power.back });
+        }
         set({
           boards: {
             ...get().boards,

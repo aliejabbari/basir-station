@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { ArrowRightLeft, Copy, Database, FileCog, FilePen, FilePlus2, HardDriveUpload, KeyRound, Loader2, ShieldAlert, Terminal, TriangleAlert } from "lucide-react";
+import { ArchiveRestore, ArrowRightLeft, Copy, Database, FileCog, FilePen, FilePlus2, HardDriveUpload, KeyRound, Loader2, ShieldAlert, Terminal, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../i18n";
@@ -71,6 +71,22 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
         <Mono>{`${s.path} · ${f.bytes(s.size)} · md5 ${s.md5.slice(0, 12)}… · ${s.mode}`}</Mono>
       </div>
     );
+  } else if (s.kind === "delete_dir") {
+    icon = <Trash2 className="size-4 text-crit" />;
+    title = <BidiText text={fill(t.actions.steps.deleteDir, { name: s.path.split("/").pop() ?? s.path })} />;
+    body = (
+      <div className="mt-1 text-[12px] text-muted">
+        <Mono>{`${s.path} · ${s.measured ? "" : "≥ "}${f.bytes(s.bytes)} · ${f.int(s.files)} files · ${f.int(s.images)} img`}</Mono>
+      </div>
+    );
+  } else if (s.kind === "trash_file") {
+    icon = <ArchiveRestore className="size-4" />;
+    title = <BidiText text={fill(t.actions.steps.trash, { name: s.path.split("/").pop() ?? s.path })} />;
+    body = (
+      <div className="mt-1 text-[12px]">
+        <Mono>{s.path}</Mono> <span className="text-dim">{arrow}</span> <Mono>{s.dst}</Mono>
+      </div>
+    );
   } else if (s.kind === "sudo_edit_file") {
     icon = <FileCog className="size-4" />;
     title = <BidiText text={fill(t.actions.steps.sudoEdit, { path: s.path })} />;
@@ -133,6 +149,12 @@ export function actionTitle(a: Action, t: ReturnType<typeof useI18n>["t"], fill:
       return t.actions.titles.prepare_uart;
     case "install_camera_driver":
       return fill(t.actions.titles.install_camera_driver, { carrier: t.wizard.carriers[a.carrier]?.name ?? a.carrier });
+    case "power":
+      return a.op === "poweroff" ? t.actions.titles.power_poweroff : t.actions.titles.power_reboot;
+    case "delete_recordings":
+      return fill(t.actions.titles.delete_recordings, { n: String(a.paths.length) });
+    case "delete_configs":
+      return fill(t.actions.titles.delete_configs, { n: String(a.configs.length) });
   }
 }
 
@@ -171,7 +193,7 @@ export function PlanDialog() {
 
   if (!req) return null;
   const title = actionTitle(req.action, t, fill);
-  const danger = req.action.kind === "switch_build" || (req.action.kind === "service" && req.action.op === "stop");
+  const danger = req.action.kind === "switch_build" || req.action.kind === "power" || req.action.kind === "delete_recordings" || (req.action.kind === "service" && req.action.op === "stop");
   const simple = !!plan && plan.steps.every((st) => st.kind === "sudo") && plan.notes.length === 0;
   const run = async () => {
     if (!plan) return;
@@ -256,7 +278,7 @@ export function PlanDialog() {
                   ))}
                 </ol>
               </div>
-              <p className="text-[12px] text-dim">{t.actions.backupNote}</p>
+              {req.action.kind !== "delete_recordings" && req.action.kind !== "power" && <p className="text-[12px] text-dim">{t.actions.backupNote}</p>}
             </>
           )}
           {plan.needs_sudo && (

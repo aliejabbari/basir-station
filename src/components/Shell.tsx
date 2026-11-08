@@ -1,11 +1,13 @@
 import clsx from "clsx";
-import { Activity, Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Map as MapIcon, Moon, RefreshCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { Activity, Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Loader2, Map as MapIcon, Moon, Network, Power, RefreshCw, RotateCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useI18n } from "../i18n";
+import { api } from "../lib/api";
 import { useBoard, useStore, type Page } from "../lib/store";
+import type { LocalNet } from "../lib/types";
 import { BoardPicker } from "./Boards";
-import { Badge, IconButton } from "./ui";
+import { Badge, IconButton, Mono } from "./ui";
 
 const NAV: { page: Page; icon: ReactNode }[] = [
   { page: "status", icon: <ShieldAlert className="size-[18px]" /> },
@@ -110,6 +112,139 @@ export function ReadinessChip({ compact }: { compact?: boolean }) {
   );
 }
 
+/** Shut the Jetson down or restart it, from the top bar: a plan (BASIR stops first) the operator confirms. */
+function PowerMenu() {
+  const { t } = useI18n();
+  const board = useBoard();
+  const requestAction = useStore((s) => s.requestAction);
+  const markPower = useStore((s) => s.markPower);
+  const disconnect = useStore((s) => s.disconnect);
+  const toast = useStore((s) => s.toast);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("mousedown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("mousedown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  if (!board?.snapshot) return null;
+  const key = board.key;
+  const run = (op: "poweroff" | "reboot") => {
+    setOpen(false);
+    requestAction(key, { kind: "power", op }, (out) => {
+      if (!out.ok) return;
+      markPower(key, op);
+      if (op === "poweroff") {
+        // the board leaves on purpose: show it as shut down, not as a lost link
+        toast({ kind: "info", title: t.ux.power.offTitle, body: t.ux.power.offBody, ttl: 12000 });
+        void disconnect(key);
+      } else {
+        toast({ kind: "info", title: t.ux.power.rebootTitle, body: t.ux.power.rebooting, ttl: 12000 });
+      }
+    });
+  };
+  return (
+    <div className="relative" ref={ref}>
+      <IconButton label={t.ux.power.menu} onClick={() => setOpen(!open)} aria-expanded={open}>
+        <Power className="size-4" />
+      </IconButton>
+      {open && (
+        <div className="enter absolute end-0 top-10 z-40 w-[290px] overflow-hidden rounded-xl border border-line bg-card p-1.5 shadow-2xl">
+          <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] hover:bg-raised" onClick={() => run("reboot")}>
+            <RotateCw className="size-4 text-muted" />
+            {t.ux.power.reboot}
+          </button>
+          <button className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[13px] text-crit hover:bg-crit-soft" onClick={() => run("poweroff")}>
+            <Power className="size-4" />
+            {t.ux.power.poweroff}
+          </button>
+          <p className="px-3 pb-1 pt-1.5 text-[11.5px] leading-5 text-dim">{t.ux.power.menuNote}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A board restarted from here: a note while it is away, instead of a connection error. */
+export function PowerBanner() {
+  const { t, fill } = useI18n();
+  const board = useBoard();
+  const pw = useStore((s) => (board ? s.power[board.key] : undefined));
+  const now = useNow();
+  if (!board || pw?.op !== "reboot") return null;
+  return (
+    <div className="mb-4 flex items-center gap-2 rounded-lg border border-accent/35 bg-accent-soft px-3 py-2 text-[13px]">
+      <Loader2 className="size-4 shrink-0 animate-spin text-accent" />
+      <span className="flex-1">{t.ux.power.rebooting}</span>
+      <span className="text-[12px] text-dim">{fill(t.ux.power.waited, { s: String(Math.max(0, Math.round(now - pw.at))) })}</span>
+    </div>
+  );
+}
+
+/** Boards live on 10.0.0.x: a warning (that does not block anything) when no interface of this computer is there. */
+export function onBoardNet(nets: LocalNet[]): boolean {
+  return nets.some((n) => /^10\.0\.0\.\d+$/.test(n.addr));
+}
+
+export function NetworkBanner() {
+  const { t, fill } = useI18n();
+  const platform = useStore((s) => s.appInfo?.platform ?? "");
+  const [nets, setNets] = useState<LocalNet[] | null>(null);
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    let gone = false;
+    const load = () =>
+      void api
+        .localNetworks()
+        .then((n) => !gone && setNets(n))
+        .catch(() => undefined);
+    load();
+    const id = window.setInterval(load, 15000);
+    window.addEventListener("focus", load);
+    return () => {
+      gone = true;
+      window.clearInterval(id);
+      window.removeEventListener("focus", load);
+    };
+  }, []);
+  if (!nets || hidden || onBoardNet(nets)) return null;
+  const win = platform.startsWith("windows");
+  const linux = platform.startsWith("linux");
+  const now = nets.length ? nets.map((n) => `${n.iface} ${n.addr}/${n.prefix}`).join("، ") : t.ux.net.none;
+  return (
+    <div className="mb-4 rounded-lg border border-warn/35 bg-warn-soft px-3 py-2.5 text-[13px]" role="status">
+      <div className="flex items-start gap-2">
+        <Network className="mt-0.5 size-4 shrink-0 text-warn" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="font-semibold text-warn">{t.ux.net.title}</div>
+          <div className="text-muted">{t.ux.net.body}</div>
+          <div>{t.ux.net.fix}</div>
+          {(linux || !win) && (
+            <div className="text-[12.5px] text-muted">
+              {t.ux.net.linux} <Mono copy>{t.ux.net.linuxCmd}</Mono>
+            </div>
+          )}
+          {(win || !linux) && (
+            <div className="text-[12.5px] text-muted">
+              {t.ux.net.windows} <Mono copy>{t.ux.net.windowsCmd}</Mono>
+            </div>
+          )}
+          <div className="text-[12px] text-dim">{fill(t.ux.net.now, { list: now })}</div>
+        </div>
+        <IconButton label={t.ux.net.hide} onClick={() => setHidden(true)}>
+          <X className="size-4" />
+        </IconButton>
+      </div>
+    </div>
+  );
+}
+
 export function TopBar() {
   const { t, f } = useI18n();
   const board = useBoard();
@@ -135,6 +270,7 @@ export function TopBar() {
           </IconButton>
         </div>
       )}
+      <PowerMenu />
       <div className="flex items-center gap-1 border-s border-line ps-3">
         <IconButton label="فارسی / English" onClick={() => setLang(lang === "fa" ? "en" : "fa")}>
           <span className="flex items-center gap-0.5 text-[11.5px] font-semibold">

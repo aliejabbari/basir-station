@@ -1,12 +1,12 @@
 import clsx from "clsx";
-import { AlertOctagon, AlertTriangle, CheckCircle2, ClipboardList, Info, Loader2, RotateCcw, RotateCw, Undo2 } from "lucide-react";
+import { AlertOctagon, AlertTriangle, CheckCircle2, ClipboardList, Info, Loader2, Lock, RotateCcw, RotateCw, Undo2, Wrench } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
 import { useStore } from "../lib/store";
-import type { CheckLevel, ConfigSettings, ConfigSummary, KeyChange, Setting, SettingOpt, SettingsCheck } from "../lib/types";
-import { BidiText, Button, inputCls, Mono, Segmented, Switch } from "./ui";
+import type { CheckLevel, ConfigSettings, ConfigSummary, HeaderUart, KeyChange, Setting, SettingOpt, SettingsCheck } from "../lib/types";
+import { Badge, BidiText, Button, inputCls, Mono, Segmented, Switch } from "./ui";
 
 type Draft = Record<string, string>;
 
@@ -82,6 +82,41 @@ function PathField({ s, value, onChange, disabled }: { s: Setting; value: string
   );
 }
 
+/** The autopilot's port: not a choice, the board's 40-pin header UART (or why it is not known). */
+function HeaderPortField({ s, header }: { s: Setting; header: HeaderUart | undefined }) {
+  const { t, fill } = useI18n();
+  if (s.kind.type !== "header_port") return null;
+  const k = s.kind;
+  const why = fill(t.ux.port.reasons[k.reason] ?? k.reason, { controller: k.controller ?? "—" });
+  return (
+    <div className="space-y-1">
+      {k.port ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Mono className="text-[13px] font-semibold">{k.port}</Mono>
+          <Badge tone="accent">
+            <Lock className="size-3" />
+            {t.ux.port.fixed}
+          </Badge>
+          {header?.pins && k.controller && (
+            <span className="text-[11.5px] text-dim">
+              <BidiText text={fill(t.ux.port.pins, { pins: header.pins, controller: k.controller })} />
+            </span>
+          )}
+        </div>
+      ) : (
+        <p className="text-[12.5px] text-warn">
+          <BidiText text={`${t.ux.port.unknown} (${why})`} />
+        </p>
+      )}
+      {s.value && s.value !== k.port && (
+        <p className="text-[11.5px] text-dim">
+          <BidiText text={fill(t.ux.port.inConfig, { value: s.value })} />
+        </p>
+      )}
+    </div>
+  );
+}
+
 function Field({
   s,
   value,
@@ -90,6 +125,7 @@ function Field({
   checks,
   error,
   build,
+  header,
   onChange,
   onUndo,
 }: {
@@ -100,6 +136,7 @@ function Field({
   checks: SettingsCheck[];
   error: string | null;
   build: string | null;
+  header?: HeaderUart;
   onChange: (v: string, opt?: SettingOpt) => void;
   onUndo: () => void;
 }) {
@@ -146,6 +183,8 @@ function Field({
         <span className="whitespace-nowrap text-[11.5px] text-dim">{fill(t.settings.range, { min: f.num(k.min, 4), max: f.num(k.max, 4) })}</span>
       </div>
     );
+  } else if (k.type === "header_port") {
+    input = <HeaderPortField s={s} header={header} />;
   } else {
     input = <PathField s={s} value={value} onChange={onChange} disabled={disabled} />;
   }
@@ -181,7 +220,7 @@ function Field({
         </p>
       )}
       {!disabled && inactive && <p className="mt-1.5 text-[12px] text-dim">{inactive}</p>}
-      {!s.in_file && !changed && !disabled && (
+      {!s.in_file && !changed && !disabled && k.type !== "header_port" && (
         <p className="mt-1 text-[11.5px] text-dim">
           <BidiText text={fill(t.settings.notInFile, { value: s.default === "" ? "—" : s.default })} />
         </p>
@@ -317,6 +356,14 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
       if (out.ok) setWritten(null);
     });
   const blocked = changes.length === 0 || errors.size > 0;
+  // what a write also puts right so the link is on the board's fixed UART (the core adds it to the plan)
+  const linkFix = checked?.link_fix ?? [];
+  const fixLink = () =>
+    requestAction(boardKey, { kind: "set_config_values", config: summary.path, changes: linkFix, restart: false }, (out) => {
+      if (!out.ok) return;
+      setWritten({ config: summary.path.split("/").pop() ?? summary.path, active: base.active });
+      void load();
+    });
   const fieldChecks = (key: string) => checks.filter((c) => c.keys[0] === key);
 
   return (
@@ -346,6 +393,28 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
         )}
       </div>
 
+      {changes.length === 0 && linkFix.length > 0 && (
+        <div className="rounded-lg border border-warn/35 bg-warn-soft px-3 py-2.5 text-[12.5px]">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+            <div className="min-w-0 flex-1">
+              <div className="font-medium">{t.ux.port.mismatch}</div>
+              <ul className="mt-1 space-y-0.5" dir="ltr">
+                {linkFix.map((c) => (
+                  <li key={c.key}>
+                    <Mono>{`${c.key} = ${c.value}`}</Mono>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-1 text-[11.5px] text-dim">{t.ux.port.speed}</div>
+            </div>
+            <Button size="sm" variant="primary" icon={<Wrench className="size-3.5" />} onClick={fixLink}>
+              {t.ux.port.fix}
+            </Button>
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-3 xl:grid-cols-2">
         {base.groups.map((g) => (
           <section key={g.id} className="min-w-0 rounded-xl border border-line bg-card">
@@ -365,6 +434,7 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
                       checks={fieldChecks(s.key)}
                       error={errors.get(s.key) ?? null}
                       build={base.build}
+                      header={base.header_uart}
                       onChange={(nv, o) => set(s.key, nv, o)}
                       onUndo={() => undo(s.key)}
                     />
@@ -418,6 +488,14 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
               );
             })}
           </ul>
+        )}
+        {changes.length > 0 && linkFix.length > 0 && (
+          <div className="mt-2 text-[12px] text-muted">
+            {t.ux.port.also}{" "}
+            <bdi className="mono" dir="ltr">
+              {linkFix.map((c) => `${c.key} = ${c.value}`).join(" · ")}
+            </bdi>
+          </div>
         )}
         {errors.size > 0 && <p className="mt-2 text-[12px] text-crit">{t.settings.errorsFirst}</p>}
         <div className="mt-2 flex flex-wrap justify-end gap-2">
