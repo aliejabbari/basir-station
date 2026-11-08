@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 
-PROBE_VERSION = "1.1.1"
+PROBE_VERSION = "1.1.2"
 SCHEMA = 1
 
 ROOT = ""            # --root, for tests
@@ -903,9 +903,16 @@ def section_enabled(kv, section):
     return v is None or v.strip().lower() in ("1", "true", "yes", "on")
 
 
+def camera_mode(kv):
+    """The live camera is on: BASIR takes its frames from the camera and never reads [data]."""
+    return kv.get("hil_camera_serial.enabled", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def cfg_paths(kv, base_dir):
-    """Every key whose value is a path, classified and checked for existence."""
+    """Every key whose value is a path, classified and checked for existence. With the live camera on, the
+    recording in [data] is not read: its paths are "unused", never missing inputs."""
     out = []
+    camera = camera_mode(kv)
     for k, v in kv.items():
         if not v or " " in v.strip():
             continue
@@ -917,6 +924,8 @@ def cfg_paths(kv, base_dir):
         leaf = k.rsplit(".", 1)[-1]
         if not section_enabled(kv, k.rsplit(".", 1)[0] if "." in k else ""):
             kind = "disabled"
+        elif camera and k.startswith("data."):
+            kind = "unused"
         elif p.startswith("/dev/"):
             kind = "device"
         elif p.startswith(("/tmp/", "/run/")):
@@ -973,7 +982,7 @@ def config_summary(path, base_dir, full=False):
                                     and kv.get(k[:-5] + ".enabled", "true").lower() in ("1", "true", "yes", "on"))),
         # what a config is for, readable without its keys: a flight config has the live camera on,
         # a dataset config names the recording it replays
-        "camera": kv.get("hil_camera_serial.enabled", "false").lower() in ("1", "true", "yes", "on"),
+        "camera": camera_mode(kv),
         "data_file": kv.get("data.file") or None,
         "lens": [num(kv.get("map.lens_cx")), num(kv.get("map.lens_cy"))] if kv.get("map.lens_cx") else None,
     }
@@ -1842,6 +1851,34 @@ def logger_runtime(units, home):
     return out
 
 
+LINK_STATUS_RE = re.compile(r"MOHAJER pkts=(?P<mpkts>\d+) bytes=(?P<mbytes>\d+)"
+                            r"|(?P<who>Serial|Poori)\+Camera HIL staged idle: pkts=(?P<pkts>\d+) bytes=(?P<bytes>\d+)")
+
+
+def link_status(text, head=""):
+    """The autopilot's packets from the newest status line of whichever link runs, and which link it is:
+    "Serial HIL: idle… MOHAJER pkts=…", or with the live camera "Serial+Camera HIL staged idle: pkts=…"
+    (MOHAJER) and "Poori+Camera HIL staged idle: pkts=… crc_fail=…" (Poori)."""
+    out = {"mohajer_pkts": None, "mohajer_bytes": None, "link": None, "crc_fail": None}
+    for ln in reversed(text.splitlines()):
+        m = LINK_STATUS_RE.search(ln)
+        if not m:
+            continue
+        if m.group("mpkts") is not None:
+            out.update(mohajer_pkts=int(m.group("mpkts")), mohajer_bytes=int(m.group("mbytes")), link="mohajer")
+        else:
+            c = re.search(r"crc_fail=(\d+)", ln)
+            out.update(mohajer_pkts=int(m.group("pkts")), mohajer_bytes=int(m.group("bytes")),
+                       link="poori" if m.group("who") == "Poori" else "mohajer", crc_fail=int(c.group(1)) if c else None)
+        return out
+    both = head + "\n" + text
+    if re.search(r"Poori HIL: |Poori\+Camera HIL", both):
+        out["link"] = "poori"
+    elif re.search(r"MOHAJER pkts=|Serial\+Camera HIL|Serial HIL: ", both):
+        out["link"] = "mohajer"
+    return out
+
+
 def runtime(units):
     """What the running BASIR says it is doing, read from the tail of its own log: MOHAJER packets seen, the
     config and dataset it loaded, errors. The log is found through the service's main process."""
@@ -1849,7 +1886,8 @@ def runtime(units):
     pid = (u or {}).get("main_pid") or 0
     out = {"pid": pid or None, "log": None, "run_dir": None, "log_age_s": None, "config": None,
            "mohajer_pkts": None, "mohajer_bytes": None, "paired": None, "frames_loaded": None,
-           "errors": 0, "last_error": None, "frames_saved": None, "serial_port_owner": None}
+           "errors": 0, "last_error": None, "frames_saved": None, "serial_port_owner": None,
+           "link": None, "crc_fail": None}
     if not pid:
         return out
     log = None
@@ -1871,11 +1909,7 @@ def runtime(units):
     head = (read_text(log, 65536) or "")
     text = ANSI_RE.sub("", "\n".join((tail or {}).get("lines", [])))
     head = ANSI_RE.sub("", head)
-    for ln in reversed(text.splitlines()):
-        m = re.search(r"MOHAJER pkts=(\d+) bytes=(\d+)", ln)
-        if m:
-            out["mohajer_pkts"], out["mohajer_bytes"] = int(m.group(1)), int(m.group(2))
-            break
+    out.update(link_status(text, head))
     for ln in reversed(text.splitlines()):
         m = re.search(r"pairer: paired=(\d+)", ln)
         if m:

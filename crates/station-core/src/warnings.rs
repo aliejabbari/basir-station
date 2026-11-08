@@ -415,12 +415,16 @@ fn config_rules(r: &ProbeReport, active: Option<&ActiveBuild>, o: &mut Out) {
         return;
     };
     let subj = Some(c.path.clone());
+    // what BASIR needs in this config's mode: with the live camera on, the recording in [data] is not read
+    let (n_missing, missing) = c.missing_required();
+    if n_missing > 0 {
+        o.push("config.missing_inputs", Severity::Critical, Category::Config, subj.clone(), json!({"count": n_missing, "paths": missing}));
+    }
+    let unused = c.unused_missing();
+    if !unused.is_empty() {
+        o.push("config.data_unused", Severity::Info, Category::Config, subj.clone(), json!({"paths": unused}));
+    }
     if let Some(paths) = &c.paths {
-        let missing: Vec<&str> = paths.iter().filter(|p| p.kind == "input" && !p.exists).map(|p| p.path.as_str()).collect();
-        if !missing.is_empty() {
-            o.push("config.missing_inputs", Severity::Critical, Category::Config, subj.clone(),
-                   json!({"count": missing.len(), "paths": missing}));
-        }
         for p in paths.iter().filter(|p| p.kind == "device" && !p.exists) {
             o.push("config.device_missing", Severity::Critical, Category::Device, Some(p.path.clone()), json!({"key": p.key, "path": p.path}));
         }
@@ -436,9 +440,6 @@ fn config_rules(r: &ProbeReport, active: Option<&ActiveBuild>, o: &mut Out) {
                 }
             }
         }
-    } else if c.missing_inputs > 0 {
-        o.push("config.missing_inputs", Severity::Critical, Category::Config, subj.clone(),
-               json!({"count": c.missing_inputs, "paths": c.missing_examples}));
     }
     if !c.duplicates.is_empty() {
         o.push("config.duplicates", Severity::Warn, Category::Config, subj.clone(), json!({"keys": c.duplicates}));
@@ -565,6 +566,49 @@ mod tests {
         let tiers: Vec<Tier> = ws.iter().map(|w| w.tier).collect();
         assert!(tiers.windows(2).all(|p| p[0] >= p[1]), "{tiers:?}");
         assert!(tiers.contains(&Tier::Blocker) && tiers.contains(&Tier::Info));
+    }
+
+    /// With the live camera on BASIR never reads [data]: a recording that is not on the board is no missing
+    /// input (the board of the report: Kashan_2 named in the flight config, not copied to it).
+    #[test]
+    fn the_recording_is_not_required_with_the_live_camera() {
+        let mut r = fixture("probe_vns_full.json");
+        let t = r.identity.as_ref().unwrap().time_unix.unwrap();
+        let path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
+        // (the report carries the running config twice: in its build's list and among the configs read)
+        let each = |r: &mut ProbeReport, f: &dyn Fn(&mut crate::model::ConfigSummary)| {
+            for c in r.builds.iter_mut().flat_map(|b| b.builds.iter_mut()).flat_map(|b| b.configs.iter_mut()).chain(r.configs.iter_mut().flatten()).filter(|c| c.path == path) {
+                f(c);
+            }
+        };
+        each(&mut r, &|c| {
+            assert!(c.camera_mode());
+            for p in c.paths.iter_mut().flatten().filter(|p| p.key.starts_with("data.")) {
+                p.exists = false;
+            }
+        });
+        let ws = evaluate(&r, &Ctx { station_unix: t, prev: None });
+        assert!(!codes(&ws).contains(&"config.missing_inputs"), "{:?}", codes(&ws));
+        let info = ws.iter().find(|w| w.code == "config.data_unused").expect("an information line");
+        assert_eq!(info.tier, Tier::Info);
+        assert_eq!(info.params["paths"], json!(["/home/vns/Desktop/moj/data/Kashan_2/timestamps.txt", "/home/vns/Desktop/moj/data/Kashan_2"]));
+        // replaying the recording (live camera off), the same missing files stop the test
+        each(&mut r, &|c| {
+            if let Some(kv) = c.kv.as_mut() {
+                kv.insert("hil_camera_serial.enabled".into(), "false".into());
+            }
+            c.camera = false;
+        });
+        let ws = evaluate(&r, &Ctx { station_unix: t, prev: None });
+        let w = ws.iter().find(|w| w.code == "config.missing_inputs").expect("a blocker");
+        assert_eq!((w.tier, w.params["count"].clone()), (Tier::Blocker, json!(2)));
+        assert!(!codes(&ws).contains(&"config.data_unused"));
+        // a summary without its path list (counted by an older probe) leaves the recording out the same way
+        let mut c = crate::model::ConfigSummary { camera: true, data_file: Some("/x/Kashan_2/timestamps.txt".into()), missing_inputs: 3, ..Default::default() };
+        c.missing_examples = vec!["/x/Kashan_2/timestamps.txt".into(), "/x/Kashan_2".into(), "/x/dem.tif".into()];
+        assert_eq!(c.missing_required(), (1, vec!["/x/dem.tif".to_string()]));
+        c.camera = false;
+        assert_eq!(c.missing_required().0, 3);
     }
 
     #[test]

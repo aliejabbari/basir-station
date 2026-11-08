@@ -65,6 +65,9 @@ impl Events for UiEvents {
     fn root_job(&self, progress: &station_core::rootjob::JobProgress) {
         let _ = self.0.emit("root-job", progress.clone());
     }
+    fn action_progress(&self, board_key: &str, plan_id: &str, step: usize, total: usize) {
+        let _ = self.0.emit("action-progress", json!({ "board_key": board_key, "plan_id": plan_id, "step": step, "total": total }));
+    }
 }
 
 /// Passwords live in the OS store: Windows Credential Manager, the Secret Service on Linux.

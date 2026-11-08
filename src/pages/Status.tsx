@@ -127,7 +127,7 @@ function Checks({ s, boardKey }: { s: Snapshot; boardKey: string }) {
           return (
             <li key={c.id} className="flex items-start gap-3 py-2.5">
               <CheckIcon state={c.state} />
-              <div className="w-32 shrink-0 text-[13px] font-medium">{i18n.checkTitle(c.id)}</div>
+              <div className="w-32 shrink-0 text-[13px] font-medium">{i18n.checkTitle(c.id, c.params)}</div>
               <div className="min-w-0 flex-1 text-[13px] text-muted">
                 <BidiText text={i18n.checkText(c)} />
               </div>

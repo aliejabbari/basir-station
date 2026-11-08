@@ -465,11 +465,30 @@ fn edit(path: &str, f: &FileText, new_text: String) -> Step {
     Step::EditFile { path: path.to_string(), md5: f.md5.clone().unwrap_or_default(), diff: line_diff(&old, &new_text, 2), content: new_text }
 }
 
+/// The web UI bridge of older BASIR builds (`tools/masih_web_bridge.py`) deadlocks on SIGTERM: its handler
+/// calls `server.shutdown()` in the thread that runs `serve_forever()`, so `systemctl stop` waits out
+/// TimeoutStopSec (90 s). It holds nothing worth a clean stop: after 5 s it is killed.
+pub const BRIDGE: &str = "basir-bridge.service";
+pub const BRIDGE_STOP: &str = "{ timeout 5 systemctl stop basir-bridge.service || systemctl kill --signal=SIGKILL basir-bridge.service; }";
+
+/// Stop a unit; basir-bridge the way that never waits for its stop timeout.
+pub fn stop_command(unit: &str) -> String {
+    if unit == BRIDGE { BRIDGE_STOP.to_string() } else { format!("systemctl stop {unit}") }
+}
+
+/// Restart a unit; basir-bridge as a bounded stop and a start.
+pub fn restart_command(unit: &str) -> String {
+    if unit == BRIDGE { format!("{BRIDGE_STOP}; systemctl start {BRIDGE}") } else { format!("systemctl restart {unit}") }
+}
+
+/// Restart the bridge (when there is one) and BASIR after a new build: the commands software copies and
+/// restores run.
+pub fn restart_bridge_and_basir() -> String {
+    format!("{{ {BRIDGE_STOP} 2>/dev/null; systemctl start {BRIDGE} 2>/dev/null; }}; systemctl restart {SERVICE}")
+}
+
 fn restart_steps(units: &[&str]) -> Vec<Step> {
-    units
-        .iter()
-        .map(|u| Step::Sudo { what: "restart", command: format!("systemctl restart {u}") })
-        .collect()
+    units.iter().map(|u| Step::Sudo { what: "restart", command: restart_command(u) }).collect()
 }
 
 /// Add ` --no-viz` after "$CONFIG" on the run script's exec line.
@@ -521,8 +540,9 @@ fn plan_select(r: &ProbeReport, p: &mut Plan, build: &str, config: &str, files: 
         let f = file(files, &rs.path)?;
         // the build's own real path: a later symlink flip cannot swap this config out
         let new = set_config_line(f.text.as_deref().unwrap_or(""), &c.path).ok_or_else(|| Error::Other("no CONFIG= line in the run script".into()))?;
-        if c.missing_inputs > 0 {
-            p.notes.push(note("config.missing_inputs", json!({"count": c.missing_inputs, "paths": c.missing_examples})));
+        let (n, paths) = c.missing_required();
+        if n > 0 {
+            p.notes.push(note("config.missing_inputs", json!({"count": n, "paths": paths})));
         }
         if let (Some(bin), Some(kv)) = (b.main_binary().filter(|x| x.scanned()), c.kv.as_ref()) {
             let compat = cfg::compatibility(kv, bin);
@@ -558,8 +578,9 @@ fn plan_switch(r: &ProbeReport, p: &mut Plan, to_build: &str) -> Result<()> {
             let real = derive::resolve_alias(cfg_path, r.builds());
             p.notes.push(note("switch.config", json!({"config": real})));
             if let Some(c) = to.configs.iter().find(|c| c.path == real) {
-                if c.missing_inputs > 0 {
-                    p.notes.push(note("config.missing_inputs", json!({"count": c.missing_inputs, "paths": c.missing_examples})));
+                let (n, paths) = c.missing_required();
+                if n > 0 {
+                    p.notes.push(note("config.missing_inputs", json!({"count": n, "paths": paths})));
                 }
             }
         }
@@ -711,11 +732,14 @@ fn plan_power(r: &ProbeReport, p: &mut Plan, op: &str) -> Result<()> {
     if live {
         p.notes.push(note("power.mohajer_live", json!({})));
     }
-    let stop = if running.is_empty() { String::new() } else { format!("systemctl stop {}; ", running.join(" ")) };
+    if !running.is_empty() {
+        // BASIR stops cleanly (its logs close); the bridge never holds the shutdown up for 90 s
+        p.steps.push(Step::Sudo { what: "stop_basir", command: running.iter().map(|u| stop_command(u)).collect::<Vec<_>>().join("; ") });
+    }
     p.steps.push(Step::Sudo {
         what: if verb == "poweroff" { "poweroff" } else { "reboot" },
         // systemd runs it 3 s later, after this answer is home; without systemd-run, a detached shell does
-        command: format!("{stop}sync; systemd-run --on-active=3 --unit=basir-station-{verb}-$(date +%s) systemctl {verb} || {{ nohup sh -c 'sleep 3; systemctl {verb}' >/dev/null 2>&1 & }}"),
+        command: format!("sync; systemd-run --on-active=3 --unit=basir-station-{verb}-$(date +%s) systemctl {verb} || {{ nohup sh -c 'sleep 3; systemctl {verb}' >/dev/null 2>&1 & }}"),
     });
     Ok(())
 }
@@ -857,7 +881,12 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
             if u == SERVICE && op == "stop" {
                 p.notes.push(note("service.stop_tx", json!({})));
             }
-            p.steps.push(Step::Sudo { what: "service", command: format!("systemctl {op} {u}") });
+            let command = match op.as_str() {
+                "stop" => stop_command(&u),
+                "restart" => restart_command(&u),
+                _ => format!("systemctl {op} {u}"),
+            };
+            p.steps.push(Step::Sudo { what: "service", command });
         }
         Action::AddNoViz { build } => {
             let b = real_build(r, build)?;
@@ -992,7 +1021,7 @@ pub fn plan(r: &ProbeReport, action: &Action, files: &[FileText], station_unix: 
                     let ir = if installed("ir-camera-up.service") { " && systemctl enable ir-camera-up.service" } else { "" };
                     p.steps.push(Step::Sudo {
                         what: "mode",
-                        command: format!("systemctl disable --now basir-hil.service basir-bridge.service; systemctl enable --now camera_logger.service{ir}"),
+                        command: format!("systemctl disable basir-hil.service basir-bridge.service; systemctl stop basir-hil.service; {BRIDGE_STOP}; systemctl enable --now camera_logger.service{ir}"),
                     });
                 }
                 "hil" => {
@@ -1066,12 +1095,24 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+/// Told which step of a plan starts now: `(index, total)`.
+#[derive(Clone)]
+pub struct StepProgress(pub std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>);
+
+impl std::fmt::Debug for StepProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepProgress")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     /// Run the file operations under this root (tests).
     pub root: Option<String>,
     /// Record sudo commands instead of running them (tests).
     pub dry_sudo: bool,
+    /// Called as each step (or batch of file steps) starts, so the UI can say what is happening.
+    pub progress: Option<StepProgress>,
 }
 
 fn b64(s: &[u8]) -> String {
@@ -1124,10 +1165,16 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
     let mut batch: Vec<Value> = Vec::new();
     let mut i = 0;
     let steps = &plan.steps;
+    let tell = |k: usize| {
+        if let Some(p) = &opts.progress {
+            (p.0)(k, steps.len());
+        }
+    };
     while i <= steps.len() {
         let flush = i == steps.len() || matches!(steps[i], Step::Sudo { .. } | Step::InstallFile { .. } | Step::SudoEditFile { .. });
         if flush && !batch.is_empty() {
             let n = batch.len();
+            tell(i - n);
             match file_ops(session, std::mem::take(&mut batch), &stamp, opts).await {
                 Ok(v) if v["ok"].as_bool() == Some(true) => {
                     for r in v["results"].as_array().cloned().unwrap_or_default() {
@@ -1168,12 +1215,14 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
                 batch.push(json!({"op": "switch_symlink", "link": link, "target": to, "history": history}))
             }
             Step::InstallFile { path, md5, mode, content, .. } => {
+                tell(i);
                 let r = sudo_put(session, path, content, md5, Some(mode), None, &stamp, sudo_password, opts).await;
                 if !step_result(&mut out, path, r) {
                     break;
                 }
             }
             Step::SudoEditFile { path, md5, content, .. } => {
+                tell(i);
                 let want = format!("{:x}", md5::compute(content.as_bytes()));
                 let r = sudo_put(session, path, content.as_bytes(), &want, None, Some(md5), &stamp, sudo_password, opts).await;
                 if !step_result(&mut out, path, r) {
@@ -1181,6 +1230,7 @@ pub async fn run(session: &Session, plan: &Plan, sudo_password: Option<&str>, st
                 }
             }
             Step::Sudo { command, .. } => {
+                tell(i);
                 let cmd = command.replace("{STATION_UNIX}", &format!("{}", station_unix.round() as i64));
                 match sudo(session, &cmd, sudo_password, opts).await {
                     Ok(s) => out.results.push(StepResult { ok: true, detail: json!({"command": cmd, "output": s.trim()}), error: None }),
@@ -1374,7 +1424,7 @@ mod tests {
             s => panic!("{s:?}"),
         }
         let cmds: Vec<String> = p.steps.iter().filter_map(|s| match s { Step::Sudo { command, .. } => Some(command.clone()), _ => None }).collect();
-        assert_eq!(cmds, vec!["systemctl restart basir-bridge.service", "systemctl restart basir-hil.service"]);
+        assert_eq!(cmds, vec![format!("{BRIDGE_STOP}; systemctl start basir-bridge.service"), "systemctl restart basir-hil.service".to_string()]);
         let codes: Vec<&str> = p.notes.iter().map(|n| n.code).collect();
         assert!(codes.contains(&"switch.current_config_ignored"), "{codes:?}");
         let ign = p.notes.iter().find(|n| n.code == "switch.current_config_ignored").unwrap();
@@ -1388,9 +1438,13 @@ mod tests {
         for (op, verb) in [("poweroff", "poweroff"), ("reboot", "reboot")] {
             let p = plan(&r, &Action::Power { op: op.into() }, &[], 0.0).unwrap();
             assert!(p.needs_sudo);
+            // two steps the UI can name: BASIR stops (cleanly; the bridge within 5 s), then the power command
             let Step::Sudo { what, command } = &p.steps[0] else { panic!() };
+            assert_eq!(*what, "stop_basir");
+            assert_eq!(command, "systemctl stop basir-hil.service; { timeout 5 systemctl stop basir-bridge.service || systemctl kill --signal=SIGKILL basir-bridge.service; }");
+            let Step::Sudo { what, command } = &p.steps[1] else { panic!() };
             assert_eq!(*what, verb);
-            assert!(command.starts_with("systemctl stop basir-hil.service basir-bridge.service; sync; systemd-run --on-active=3"), "{command}");
+            assert!(command.starts_with("sync; systemd-run --on-active=3"), "{command}");
             assert!(command.contains(&format!("systemctl {verb} || {{ nohup sh -c 'sleep 3; systemctl {verb}'")), "{command}");
             assert!(p.notes.iter().any(|n| n.code == format!("power.{verb}")), "{:?}", p.notes);
             assert!(p.notes.iter().any(|n| n.code == "power.mohajer_live"), "MOHAJER is sending on the fixture board");
@@ -1471,6 +1525,39 @@ mod tests {
         let mut r2 = r.clone();
         r2.identity.as_mut().unwrap().model = Some("Unknown carrier".into());
         assert!(plan(&r2, &Action::PrepareUart, &[], 0.0).is_err(), "an unknown 40-pin UART is never guessed");
+    }
+
+    /// basir-bridge of older builds deadlocks on SIGTERM: no plan waits its 90 s stop timeout for it.
+    #[test]
+    fn the_bridge_is_never_waited_for() {
+        let r = fixture("probe_vns_full.json");
+        let cmd = |a: Action| -> Vec<String> {
+            plan(&r, &a, &[], 0.0).unwrap().steps.iter().filter_map(|s| match s { Step::Sudo { command, .. } => Some(command.clone()), _ => None }).collect()
+        };
+        let svc = |op: &str, unit: &str| cmd(Action::Service { unit: unit.into(), op: op.into() });
+        assert_eq!(svc("stop", "basir-bridge.service"), vec![BRIDGE_STOP.to_string()]);
+        assert_eq!(svc("restart", "basir-bridge"), vec![format!("{BRIDGE_STOP}; systemctl start basir-bridge.service")]);
+        assert_eq!(svc("start", "basir-bridge.service"), vec!["systemctl start basir-bridge.service".to_string()]);
+        assert_eq!(svc("stop", "basir-hil.service"), vec!["systemctl stop basir-hil.service".to_string()], "BASIR itself stops cleanly");
+        // every command a plan, a copy or a restore runs for the bridge is bounded, and is valid sh
+        let mut all: Vec<String> = Vec::new();
+        for op in ["poweroff", "reboot"] {
+            all.extend(cmd(Action::Power { op: op.into() }));
+        }
+        all.extend(cmd(Action::SwitchBuild { to_build: "Basir_HIL_8244240".into() }));
+        all.extend(cmd(Action::SetMode { mode: "logger".into() }));
+        all.extend([svc("stop", "basir-bridge"), svc("restart", "basir-bridge")].concat());
+        all.push(restart_bridge_and_basir());
+        for c in &all {
+            if c.contains("basir-bridge") && (c.contains("stop basir-bridge") || c.contains("restart basir-bridge")) {
+                assert!(!c.contains("systemctl restart basir-bridge") && c.contains("timeout 5 systemctl stop basir-bridge.service"), "{c}");
+            }
+            #[cfg(unix)]
+            {
+                let ok = std::process::Command::new("sh").args(["-n", "-c", c]).status().map(|s| s.success()).unwrap_or(true);
+                assert!(ok, "not valid sh: {c}");
+            }
+        }
     }
 
     #[test]
@@ -1631,7 +1718,7 @@ mod tests {
         assert_eq!(derive::board_mode(&r), "hil");
         let p = plan(&r, &Action::SetMode { mode: "logger".into() }, &[], 0.0).unwrap();
         let Step::Sudo { command, .. } = &p.steps[0] else { panic!() };
-        assert!(command.starts_with("systemctl disable --now basir-hil.service basir-bridge.service; systemctl enable --now camera_logger.service"), "{command}");
+        assert!(command.starts_with("systemctl disable basir-hil.service basir-bridge.service; systemctl stop basir-hil.service; { timeout 5 systemctl stop basir-bridge.service || systemctl kill --signal=SIGKILL basir-bridge.service; }; systemctl enable --now camera_logger.service"), "{command}");
         assert!(plan(&r, &Action::SetMode { mode: "hil".into() }, &[], 0.0).is_err(), "already HIL");
         assert!(plan(&r, &Action::SetMode { mode: "fly".into() }, &[], 0.0).is_err());
     }

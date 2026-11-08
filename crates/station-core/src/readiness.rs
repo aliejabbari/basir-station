@@ -68,6 +68,30 @@ pub fn config_mode(kv: &BTreeMap<String, String>) -> &'static str {
     }
 }
 
+/// The autopilot protocol BASIR runs: what its own log shows (`runtime.link`), else what the config asks for
+/// (`poori.enabled`, when the build reads `[poori]` or its binary was not scanned): `poori` or `mohajer`.
+pub fn link_protocol(r: &ProbeReport, kv: Option<&BTreeMap<String, String>>, build: Option<&crate::model::Build>) -> &'static str {
+    match r.runtime.as_ref().filter(|x| x.pid.is_some()).and_then(|x| x.link.as_deref()) {
+        Some("poori") => return "poori",
+        Some("mohajer") => return "mohajer",
+        _ => {}
+    }
+    let on = kv.and_then(|k| k.get("poori.enabled")).map(|v| cfg::truthy(v)).unwrap_or(false);
+    let reads = build.and_then(|b| b.main_binary()).filter(|b| b.scanned()).map(|b| b.cfg_keys.iter().any(|k| k == "poori.enabled"));
+    if on && reads != Some(false) { "poori" } else { "mohajer" }
+}
+
+/// The serial port BASIR opens for that protocol, as its `config.cpp` reads it: Poori's `poori.port`
+/// (default /dev/ttyTHS1); MOHAJER's `hil_serial.port` when set, else `streamer.port`.
+pub fn link_port(kv: &BTreeMap<String, String>, protocol: &str) -> Option<String> {
+    let get = |k: &str| kv.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if protocol == "poori" {
+        get("poori.port").or_else(|| Some("/dev/ttyTHS1".into()))
+    } else {
+        get("hil_serial.port").or_else(|| get("streamer.port"))
+    }
+}
+
 fn has(ws: &[Warning], codes: &[&str]) -> bool {
     ws.iter().any(|w| codes.contains(&w.code) && w.tier == Tier::Blocker)
 }
@@ -118,8 +142,9 @@ pub fn evaluate(r: &ProbeReport, active: Option<&ActiveBuild>, ws: &[Warning], s
                "dataset": kv.and_then(|k| k.get("data.file")).filter(|_| mode == "dataset")}),
     ));
 
-    // 4. the UART to MOHAJER
-    let port = kv.and_then(|k| k.get("streamer.port")).cloned();
+    // 4. the UART to the autopilot (MOHAJER or Poori, whichever this config and build run)
+    let protocol = link_protocol(r, kv, build);
+    let port = kv.and_then(|k| link_port(k, protocol));
     let holders: Vec<&crate::model::Proc> = r.processes.iter().flat_map(|p| p.watched.iter())
         .filter(|p| port.as_deref().map(|d| p.devices.iter().any(|x| x == d)).unwrap_or(false)).collect();
     let main_pid = unit.map(|u| u.main_pid).unwrap_or(0);
@@ -128,21 +153,21 @@ pub fn evaluate(r: &ProbeReport, active: Option<&ActiveBuild>, ws: &[Warning], s
     checks.push(check(
         "uart",
         if port.is_none() { State::Unknown } else if shared { State::Fail } else if by_basir { State::Ok } else if unit.map(|u| u.is_active()).unwrap_or(false) { State::Warn } else { State::Unknown },
-        json!({"port": port, "held_by_basir": by_basir, "holders": holders.iter().map(|p| p.comm.clone()).collect::<Vec<_>>()}),
+        json!({"port": port, "held_by_basir": by_basir, "holders": holders.iter().map(|p| p.comm.clone()).collect::<Vec<_>>(), "protocol": protocol}),
     ));
 
-    // 5. MOHAJER's packets, from BASIR's own log
+    // 5. the autopilot's packets (MOHAJER's or Poori's), from BASIR's own log
     let rt = r.runtime.as_ref().filter(|x| x.pid.is_some() && x.log.is_some());
     let before = prev.and_then(|p| p.runtime.as_ref()).and_then(|x| x.mohajer_pkts);
     checks.push(match rt {
-        None => check("mohajer", State::Unknown, json!({})),
+        None => check("mohajer", State::Unknown, json!({"protocol": protocol})),
         Some(x) => match x.mohajer_pkts {
-            None => check("mohajer", State::Unknown, json!({"log_age_s": x.log_age_s})),
-            Some(0) => check("mohajer", State::Warn, json!({"packets": 0})),
+            None => check("mohajer", State::Unknown, json!({"log_age_s": x.log_age_s, "protocol": protocol})),
+            Some(0) => check("mohajer", State::Warn, json!({"packets": 0, "protocol": protocol})),
             Some(n) => {
                 let stale = x.log_age_s.map(|a| a > 30.0).unwrap_or(false);
                 let still = before.map(|b| b == n).unwrap_or(false);
-                check("mohajer", if stale || still { State::Warn } else { State::Ok }, json!({"packets": n, "silent": stale || still}))
+                check("mohajer", if stale || still { State::Warn } else { State::Ok }, json!({"packets": n, "silent": stale || still, "protocol": protocol, "crc_fail": x.crc_fail}))
             }
         },
     });
@@ -306,6 +331,46 @@ mod tests {
 
     fn state(r: &Readiness, id: &str) -> State {
         r.checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no check {id}")).state
+    }
+
+    fn check_of<'a>(r: &'a Readiness, id: &str) -> &'a Check {
+        r.checks.iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// Poori runs on `poori.port` and reports its packets in its own status line; the checks say which link.
+    #[test]
+    fn the_link_checks_follow_the_protocol() {
+        let mut r = fixture("probe_vns_full.json");
+        let t = r.identity.as_ref().unwrap().time_unix.unwrap();
+        let rd = ready(&r, t);
+        assert_eq!((check_of(&rd, "uart").params["protocol"].clone(), check_of(&rd, "mohajer").params["protocol"].clone()), (json!("mohajer"), json!("mohajer")));
+        assert_eq!(check_of(&rd, "uart").params["port"], json!("/dev/ttyTHS1"));
+        // the flight config switched to Poori on ttyTHS2, and BASIR's log shows Poori's status line
+        let path = "/home/vns/Desktop/moj/Basir_HIL_06314e5/config/serial_hil_imx_flight.cfg";
+        for c in r.builds.iter_mut().flat_map(|b| b.builds.iter_mut()).flat_map(|b| b.configs.iter_mut()).chain(r.configs.iter_mut().flatten()).filter(|c| c.path == path) {
+            if let Some(kv) = c.kv.as_mut() {
+                kv.insert("poori.enabled".into(), "true".into());
+                kv.insert("poori.port".into(), "/dev/ttyTHS2".into());
+            }
+        }
+        let rt = r.runtime.as_mut().unwrap();
+        rt.link = Some("poori".into());
+        rt.mohajer_pkts = Some(250);
+        rt.crc_fail = Some(4);
+        let rd = ready(&r, t);
+        let uart = check_of(&rd, "uart");
+        assert_eq!((uart.params["protocol"].clone(), uart.params["port"].clone()), (json!("poori"), json!("/dev/ttyTHS2")));
+        let pk = check_of(&rd, "mohajer");
+        assert_eq!((pk.params["protocol"].clone(), pk.params["packets"].clone(), pk.params["crc_fail"].clone()), (json!("poori"), json!(250), json!(4)));
+        // without a status line yet, the config decides; a build that does not read [poori] runs MOHAJER
+        r.runtime.as_mut().unwrap().link = None;
+        assert_eq!(link_protocol(&r, r.configs.as_ref().unwrap().iter().find(|c| c.path == path).and_then(|c| c.kv.as_ref()), None), "poori");
+        let b = r.build("Basir_HIL_06314e5").unwrap();
+        assert_eq!(link_protocol(&r, r.configs.as_ref().unwrap().iter().find(|c| c.path == path).and_then(|c| c.kv.as_ref()), Some(b)), "mohajer", "06314e5 has no [poori]");
+        // MOHAJER: hil_serial.port overrides streamer.port, as BASIR reads them
+        let kv: BTreeMap<String, String> = [("streamer.port".to_string(), "/dev/ttyTHS1".to_string()), ("hil_serial.port".to_string(), "/dev/ttyUSB0".to_string())].into();
+        assert_eq!(link_port(&kv, "mohajer").as_deref(), Some("/dev/ttyUSB0"));
+        assert_eq!(link_port(&BTreeMap::new(), "poori").as_deref(), Some("/dev/ttyTHS1"), "Poori's default");
     }
 
     #[test]

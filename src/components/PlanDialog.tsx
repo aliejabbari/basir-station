@@ -114,6 +114,34 @@ function StepView({ s, n }: { s: PlanStep; n: number }) {
   );
 }
 
+/** What a step does, in a few words (the progress line while a plan runs). */
+function stepText(s: PlanStep, t: ReturnType<typeof useI18n>["t"], fill: ReturnType<typeof useI18n>["fill"]): string {
+  const two = (p: string) => p.split("/").slice(-2).join("/");
+  const leaf = (p: string) => p.split("/").pop() ?? p;
+  switch (s.kind) {
+    case "edit_file":
+      return fill(t.actions.steps.edit, { path: two(s.path) });
+    case "copy_file":
+      return t.actions.steps.copy;
+    case "create_file":
+      return fill(t.actions.steps.create, { path: two(s.path) });
+    case "make_dataset":
+      return fill(t.actions.steps.dataset, { dst: two(s.dst) });
+    case "switch_link":
+      return fill(t.actions.steps.link, { link: leaf(s.link) });
+    case "install_file":
+      return fill(t.actions.steps.install, { what: t.actions.installWhat[s.what] ?? s.what, path: s.path });
+    case "sudo_edit_file":
+      return fill(t.actions.steps.sudoEdit, { path: s.path });
+    case "delete_dir":
+      return fill(t.actions.steps.deleteDir, { name: leaf(s.path) });
+    case "trash_file":
+      return fill(t.actions.steps.trash, { name: leaf(s.path) });
+    case "sudo":
+      return t.actions.sudoWhat[s.what] ?? s.what;
+  }
+}
+
 export function actionTitle(a: Action, t: ReturnType<typeof useI18n>["t"], fill: ReturnType<typeof useI18n>["fill"]): string {
   const base = (p: string) => p.split("/").pop() ?? p;
   switch (a.kind) {
@@ -172,6 +200,8 @@ export function PlanDialog() {
   const [useLogin, setUseLogin] = useState(true);
   const [running, setRunning] = useState(false);
   const [outcome, setOutcome] = useState<ActionOutcome | null>(null);
+  // the step the board runs now (stopping BASIR → shutting down), as the core reports it
+  const [now, setNow] = useState<{ step: number; total: number } | null>(null);
   const loginPw = !!profiles.find((p) => p.profile.id === req?.boardKey && (p.has_password || p.profile.auth === "password"));
 
   useEffect(() => {
@@ -190,6 +220,23 @@ export function PlanDialog() {
       gone = true;
     };
   }, [req]);
+
+  useEffect(() => {
+    setNow(null);
+    if (!plan) return;
+    let live = true;
+    let off: (() => void) | undefined;
+    void api
+      .onActionProgress((p) => p.plan_id === plan.id && setNow({ step: p.step, total: p.total }))
+      .then((u) => {
+        if (live) off = u;
+        else u();
+      });
+    return () => {
+      live = false;
+      off?.();
+    };
+  }, [plan]);
 
   if (!req) return null;
   const title = actionTitle(req.action, t, fill);
@@ -249,6 +296,18 @@ export function PlanDialog() {
             <ShieldAlert className="size-4 text-accent" />
             <BidiText text={fill(t.actions.onBoard, { hostname: plan.hostname ?? "—", serial: plan.serial ?? "—" })} />
           </div>
+          {running && (
+            <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/60 px-3 py-2 text-[13px]" role="status" data-progress>
+              <Loader2 className="size-4 shrink-0 animate-spin text-accent" />
+              <BidiText
+                text={
+                  now && plan.steps[now.step]
+                    ? fill(t.actions.progress, { n: String(now.step + 1), total: String(now.total), what: stepText(plan.steps[now.step], t, fill) })
+                    : t.actions.starting
+                }
+              />
+            </div>
+          )}
           {plan.notes.length > 0 && (
             <ul className="space-y-1.5">
               {plan.notes.map((nt, i) => (

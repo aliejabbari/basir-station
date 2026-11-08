@@ -178,62 +178,39 @@ export function EditValue({ keys, onPlan }: { keys: string[]; onPlan: (key: stri
   );
 }
 
-export function ConfigViewer({ s, boardKey, summary, builds }: { s: Snapshot; boardKey: string; summary: ConfigSummary; builds: string[] }) {
-  const { t, f, fill } = useI18n();
+/** A config's full text (and parsed keys), read once per opening and again only when the file changes on
+ * the board (its md5): board snapshots arrive every few seconds and must not reload or clear it. */
+function useConfigText(boardKey: string, summary: ConfigSummary, wanted: boolean) {
   const toast = useStore((st) => st.toast);
-  const requestAction = useStore((st) => st.requestAction);
-  const [editing, setEditing] = useState(false);
-  const ownBuild = (s.report.builds?.builds ?? []).find((b) => !b.alias_of && b.configs.some((c) => c.path === summary.path))?.name ?? null;
-  const isActive = s.active?.config_real === summary.path;
   const [full, setFull] = useState<ConfigSummary | null>(summary.text ? summary : null);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<"settings" | "text" | "files" | "diff">("settings");
-  const [compat, setCompat] = useState<Record<string, Compatibility>>({});
-  const [other, setOther] = useState<string>("");
-  const [diff, setDiff] = useState<CfgDiff | null>(null);
-  const allConfigs = (s.report.builds?.builds ?? []).filter((b) => !b.alias_of).flatMap((b) => b.configs.map((c) => ({ b: b.name, c })));
-
+  const version = summary.md5 ?? String(summary.mtime ?? "");
+  const path = summary.path;
   useEffect(() => {
-    setFull(summary.text ? summary : null);
-    setCompat({});
-    setDiff(null);
-    setOther("");
-    let cancelled = false;
-    const load = async () => {
-      setLoading(true);
-      try {
-        const c = summary.text ? summary : await api.readConfig(boardKey, summary.path);
-        if (cancelled) return;
-        setFull(c.text ? c : null);
-        const out: Record<string, Compatibility> = {};
-        for (const b of builds) {
-          try {
-            out[b] = await api.compat(boardKey, summary.path, b);
-          } catch {
-            /* a build without a scanned binary has no answer */
-          }
-        }
-        if (!cancelled) setCompat(out);
-      } catch (e) {
-        if (!cancelled) toast({ kind: "error", title: asError(e).message });
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    void load();
+    if (!wanted) return;
+    let gone = false;
+    setLoading(true);
+    // the text shown stays until the new one is in
+    api
+      .readConfig(boardKey, path)
+      .then((c) => !gone && c.text && setFull(c))
+      .catch((e) => !gone && toast({ kind: "error", title: asError(e).message }))
+      .finally(() => !gone && setLoading(false));
     return () => {
-      cancelled = true;
+      gone = true;
     };
-  }, [summary, boardKey, builds, toast]);
+  }, [boardKey, path, version, wanted, toast]);
+  return { full, loading };
+}
 
-  useEffect(() => {
-    if (!other) return;
-    void api.diff(boardKey, summary.path, other).then(setDiff).catch((e) => toast({ kind: "error", title: asError(e).message }));
-  }, [other, boardKey, summary.path, toast]);
-
-  const activeBuild = s.active?.unit_build ?? "";
-  const unknown = new Set(compat[activeBuild]?.unknown_keys ?? []);
-  const dups = new Set(summary.duplicates);
+/** The config the operator opened: its settings (the default) or its text, and making it active. */
+export function ConfigViewer({ s, boardKey, summary }: { s: Snapshot; boardKey: string; summary: ConfigSummary }) {
+  const { t } = useI18n();
+  const requestAction = useStore((st) => st.requestAction);
+  const ownBuild = (s.report.builds?.builds ?? []).find((b) => !b.alias_of && b.configs.some((c) => c.path === summary.path))?.name ?? null;
+  const isActive = s.active?.config_real === summary.path;
+  const [tab, setTab] = useState<"settings" | "text">("settings");
+  const { full, loading } = useConfigText(boardKey, summary, tab === "text");
   const missing = new Set((full?.paths ?? []).filter((p) => !p.exists && p.kind === "input").map((p) => p.value));
   return (
     <Card
@@ -245,101 +222,121 @@ export function ConfigViewer({ s, boardKey, summary, builds }: { s: Snapshot; bo
       }
       icon={<FileText className="size-4" />}
       actions={
-        <Segmented
-          value={tab}
-          onChange={setTab}
-          options={[
-            { value: "settings", label: t.settings.tab },
-            { value: "text", label: t.software.text },
-            { value: "files", label: t.software.files },
-            { value: "diff", label: t.software.diffTitle },
-          ]}
-        />
-      }
-    >
-      <div className="mb-3 flex flex-wrap items-center gap-2 text-[12px] text-muted">
-        <span>{f.bytes(summary.size)}</span>·<span>{f.date(summary.mtime)}</span>·<Mono>{summary.md5?.slice(0, 8) ?? null}</Mono>·
-        <span>{f.int(summary.n_keys)} {t.software.keys}</span>
-        {summary.duplicates.length > 0 && <Badge tone="info">{f.int(summary.duplicates.length)} {t.software.duplicate}</Badge>}
-      </div>
-      <div className="mb-3 flex flex-wrap gap-2">
-        {ownBuild && !isActive && (
-          <Button size="sm" variant="primary" icon={<Play className="size-3.5" />} onClick={() => requestAction(boardKey, { kind: "activate", config: summary.path })}>
-            {t.software.activate}
-          </Button>
-        )}
-        <Button size="sm" variant={editing ? "secondary" : "ghost"} icon={<PenLine className="size-3.5" />} onClick={() => setEditing(!editing)}>
-          {t.software.editValue}
-        </Button>
-      </div>
-      {editing && (
-        <div className="mb-3 rounded-lg border border-line bg-raised/40 p-3">
-          <EditValue
-            keys={Object.keys(full?.kv ?? summary.kv ?? {})}
-            onPlan={(key, value) => requestAction(boardKey, { kind: "set_config_values", config: summary.path, changes: [{ key, value }] })}
+        <div className="flex items-center gap-2">
+          {ownBuild && !isActive && summary.missing_inputs === 0 && (
+            <Button size="sm" variant="primary" icon={<Play className="size-3.5" />} onClick={() => requestAction(boardKey, { kind: "activate", config: summary.path })}>
+              {t.software.activate}
+            </Button>
+          )}
+          <Segmented
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: "settings", label: t.settings.tab },
+              { value: "text", label: t.software.text },
+            ]}
           />
         </div>
-      )}
-      {Object.keys(compat).length > 0 && (
-        <div className="mb-3 rounded-lg border border-line bg-raised/50 p-3">
-          <div className="mb-2 text-[12.5px] font-semibold text-muted">{t.software.compat}</div>
-          <div className="flex flex-col gap-1.5">
-            {Object.entries(compat).map(([b, c]) => {
-              const n = c.unknown_keys.length;
-              return (
-                <div key={b} className="flex flex-wrap items-center gap-2 text-[12.5px]">
-                  {n ? <CircleAlert className="size-4 text-warn" /> : <CheckCircle2 className="size-4 text-ok" />}
-                  <Mono>{b}</Mono>
-                  <span className={n ? "text-warn" : "text-ok"}>{n ? fill(t.software.compatIgnored, { n: f.int(n) }) : t.software.compatOk}</span>
-                  {n > 0 && (
-                    <span className="flex flex-wrap gap-1">
-                      {c.unknown_keys.slice(0, 6).map((k) => (
-                        <Badge key={k} tone="warn">
-                          <bdi className="mono">{k}</bdi>
-                        </Badge>
-                      ))}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-      {tab === "settings" && <ConfigSettingsForm boardKey={boardKey} summary={summary} />}
-      {tab === "text" &&
-        (full?.text ? (
-          <ConfigText text={full.text} unknown={unknown} duplicates={dups} missingPaths={missing} />
-        ) : (
-          <div className="flex items-center gap-3 rounded-lg border border-dashed border-line p-6 text-[13px] text-muted">
-            {loading ? t.common.loading : t.software.noText}
-          </div>
-        ))}
-      {tab === "files" && (full ? <PathsTable c={full} /> : <div className="text-[13px] text-muted">{loading ? t.common.loading : t.software.noText}</div>)}
-      {tab === "diff" && (
-        <div className="space-y-3">
-          <label className="flex items-center gap-2 text-[13px]">
-            <GitCompareArrows className="size-4 text-muted" />
-            {t.software.compareWith}
-            <select className={clsx(inputCls, "mono h-8 max-w-md")} dir="ltr" value={other} onChange={(e) => setOther(e.target.value)}>
-              <option value="">—</option>
-              {allConfigs
-                .filter(({ c }) => c.path !== summary.path)
-                .map(({ b, c }) => (
-                  <option key={c.path} value={c.path}>
-                    {b.replace("Basir_HIL_", "")} / {c.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          {diff && <DiffView d={diff} />}
-        </div>
-      )}
-
+      }
+    >
+      <div data-section="viewer">
+        {tab === "settings" && <ConfigSettingsForm boardKey={boardKey} summary={summary} />}
+        {tab === "text" &&
+          (full?.text ? (
+            <ConfigText text={full.text} unknown={new Set()} duplicates={new Set(summary.duplicates)} missingPaths={missing} />
+          ) : (
+            <div className="flex min-h-24 items-center gap-3 rounded-lg border border-dashed border-line p-6 text-[13px] text-muted">{loading ? t.common.loading : t.software.noText}</div>
+          ))}
+      </div>
     </Card>
   );
 }
 
+/** The opened config's advanced tools (inside the page's Advanced section): which builds read its keys,
+ * its files on the board, a comparison with another config, and changing any key by name. */
+export function ConfigAdvanced({ s, boardKey, summary, builds }: { s: Snapshot; boardKey: string; summary: ConfigSummary; builds: string[] }) {
+  const { t, f, fill } = useI18n();
+  const toast = useStore((st) => st.toast);
+  const requestAction = useStore((st) => st.requestAction);
+  const { full } = useConfigText(boardKey, summary, true);
+  const [compat, setCompat] = useState<Record<string, Compatibility>>({});
+  const [other, setOther] = useState<string>("");
+  const [diff, setDiff] = useState<CfgDiff | null>(null);
+  const version = summary.md5 ?? String(summary.mtime ?? "");
+  const buildsKey = builds.join("|");
+  const allConfigs = (s.report.builds?.builds ?? []).filter((b) => !b.alias_of).flatMap((b) => b.configs.map((c) => ({ b: b.name, c })));
+
+  useEffect(() => {
+    let gone = false;
+    void (async () => {
+      const out: Record<string, Compatibility> = {};
+      for (const b of buildsKey.split("|").filter(Boolean)) {
+        try {
+          out[b] = await api.compat(boardKey, summary.path, b);
+        } catch {
+          /* a build without a scanned binary has no answer */
+        }
+      }
+      if (!gone) setCompat(out);
+    })();
+    return () => {
+      gone = true;
+    };
+  }, [boardKey, summary.path, version, buildsKey]);
+
+  useEffect(() => {
+    if (!other) return;
+    let gone = false;
+    void api
+      .diff(boardKey, summary.path, other)
+      .then((d) => !gone && setDiff(d))
+      .catch((e) => toast({ kind: "error", title: asError(e).message }));
+    return () => {
+      gone = true;
+    };
+  }, [other, boardKey, summary.path, version, toast]);
+
+  return (
+    <Card title={<Mono>{summary.name}</Mono>} icon={<FileText className="size-4" />}>
+      <div className="space-y-4">
+        {Object.keys(compat).length > 0 && (
+          <div>
+            <div className="mb-1.5 text-[12.5px] font-semibold text-muted">{t.software.compat}</div>
+            <div className="flex flex-col gap-1.5">
+              {Object.entries(compat).map(([b, c]) => {
+                const n = c.unknown_keys.length;
+                return (
+                  <div key={b} className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                    {n ? <CircleAlert className="size-4 text-warn" /> : <CheckCircle2 className="size-4 text-ok" />}
+                    <Mono>{b}</Mono>
+                    <span className={n ? "text-warn" : "text-ok"}>{n ? fill(t.software.compatIgnored, { n: f.int(n) }) : t.software.compatOk}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        {full && <PathsTable c={full} />}
+        <label className="flex flex-wrap items-center gap-2 text-[13px]">
+          <GitCompareArrows className="size-4 text-muted" />
+          {t.software.compareWith}
+          <select className={clsx(inputCls, "mono h-8 max-w-md")} dir="ltr" value={other} onChange={(e) => setOther(e.target.value)}>
+            <option value="">—</option>
+            {allConfigs
+              .filter(({ c }) => c.path !== summary.path)
+              .map(({ b, c }) => (
+                <option key={c.path} value={c.path}>
+                  {b.replace("Basir_HIL_", "")} / {c.name}
+                </option>
+              ))}
+          </select>
+        </label>
+        {other && diff && <DiffView d={diff} />}
+        <EditValue keys={Object.keys(full?.kv ?? summary.kv ?? {})} onPlan={(key, value) => requestAction(boardKey, { kind: "set_config_values", config: summary.path, changes: [{ key, value }] })} />
+      </div>
+    </Card>
+  );
+}
 
 function Mark({ v }: { v: boolean | null }) {
   if (v === null) return <Minus className="mx-auto size-4 text-dim" />;

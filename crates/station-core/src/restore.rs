@@ -162,7 +162,7 @@ pub fn commands(remote: &str, units_hint: &str) -> Vec<String> {
         format!("sudo tar -I zstd -xpf {remote} -C /{excl}"),
         format!("python3 basir_restore.py verify {remote} /"),
         "ln -sfn <build> ~/Desktop/moj/Basir_HIL".to_string(),
-        format!("sudo systemctl daemon-reload && sudo systemctl enable {units_hint} && sudo systemctl restart basir-bridge basir-hil"),
+        format!("sudo systemctl daemon-reload && sudo systemctl enable {units_hint} && sudo sh -c '{}'", crate::actions::restart_bridge_and_basir()),
     ]
 }
 
@@ -500,7 +500,7 @@ async fn restore(session: &Session, spec: &Spec, cancel: &watch::Receiver<bool>,
     if spec.enable_units {
         let mine: Vec<&str> = ["basir-bridge.service", "basir-hil.service"].into_iter().filter(|u| units.iter().any(|x| x == u)).collect();
         if !mine.is_empty() {
-            let cmd = format!("systemctl daemon-reload && systemctl enable {} && (systemctl restart basir-bridge.service 2>/dev/null; systemctl restart basir-hil.service)", mine.join(" "));
+            let cmd = format!("systemctl daemon-reload && systemctl enable {} && {{ {}; }}", mine.join(" "), crate::actions::restart_bridge_and_basir());
             as_root(session, &spec.root_access, &cmd, Duration::from_secs(120)).await?;
         }
     }
@@ -545,5 +545,9 @@ mod tests {
         assert!(tar.contains("--exclude=etc/systemd/system/basir-agent.service"));
         assert!(tar.contains("--exclude='etc/systemd/system/*.wants/*'"));
         assert!(tar.contains("-C /"));
+        // the restart never waits basir-bridge's 90 s stop timeout
+        let restart = c.last().unwrap();
+        assert!(restart.contains("timeout 5 systemctl stop basir-bridge.service || systemctl kill --signal=SIGKILL basir-bridge.service"), "{restart}");
+        assert!(!restart.contains("systemctl restart basir-bridge"), "{restart}");
     }
 }

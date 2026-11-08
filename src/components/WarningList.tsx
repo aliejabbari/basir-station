@@ -60,9 +60,12 @@ function Group({ title, tone, items, fix, onFix }: { title: string; tone: Tier; 
     <section>
       <h3 className={clsx("mb-2 text-[13px] font-semibold", tone === "blocker" ? "text-crit" : tone === "attention" ? "text-warn" : "text-muted")}>{title}</h3>
       <ul className="space-y-2">
-        {items.map((w, i) => (
-          <Item key={`${w.code}-${w.subject ?? ""}-${i}`} w={w} fix={fix?.(w)} onFix={onFix} />
-        ))}
+        {items.map((w, i) => {
+          // keyed by what it is (an index key would reopen or close an item when another one comes or goes)
+          const id = `${w.code}-${w.subject ?? ""}`;
+          const n = items.slice(0, i).filter((x) => `${x.code}-${x.subject ?? ""}` === id).length;
+          return <Item key={`${id}-${n}`} w={w} fix={fix?.(w)} onFix={onFix} />;
+        })}
       </ul>
     </section>
   );

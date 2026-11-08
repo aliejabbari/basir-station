@@ -93,6 +93,7 @@ export class BrowserBackend implements Backend {
   /** The board the wizard flashed, once it was saved (it shows the troubled demo board's data). */
   private newBoard: Profile | null = null;
   private planned = new Map<string, Action>();
+  private steps = new Map<string, number>();
   /** What the demo "deleted": recordings and configs disappear from its listings. */
   private gone = new Set<string>();
   private scanStop = false;
@@ -258,8 +259,12 @@ export class BrowserBackend implements Backend {
     });
     if (action.kind === "power") {
       const units = (b.snapshot.report.services?.units ?? []).filter((u) => ["basir-hil.service", "basir-bridge.service", "camera_logger.service"].includes(u.name ?? "") && u.active === "active").map((u) => u.name ?? "");
+      const stop = units.map((u) => (u === "basir-bridge.service" ? "{ timeout 5 systemctl stop basir-bridge.service || systemctl kill --signal=SIGKILL basir-bridge.service; }" : `systemctl stop ${u}`)).join("; ");
       return plan(
-        [{ kind: "sudo", what: action.op, command: `systemctl stop ${units.join(" ")}; sync; systemd-run --on-active=3 --unit=basir-station-${action.op}-$(date +%s) systemctl ${action.op}` }],
+        [
+          ...(units.length ? [{ kind: "sudo" as const, what: "stop_basir", command: stop }] : []),
+          { kind: "sudo", what: action.op, command: `sync; systemd-run --on-active=3 --unit=basir-station-${action.op}-$(date +%s) systemctl ${action.op}` },
+        ],
         [{ code: `power.${action.op}`, params: { units } }, { code: "power.mohajer_live", params: {} }],
       );
     }
@@ -1021,6 +1026,7 @@ export class BrowserBackend implements Backend {
     const ux = await this.uxPlan(boardKey, action);
     if (ux) {
       this.planned.set(ux.id, action);
+      this.steps.set(ux.id, ux.steps.length);
       return ux;
     }
     if (action.kind === "set_config_values") {
@@ -1039,8 +1045,18 @@ export class BrowserBackend implements Backend {
     this.planned.set(p.id, action);
     return p;
   };
-  runAction = async (_boardKey: string, planId: string): Promise<ActionOutcome> => {
-    await sleep(900);
+  private progressCbs = new Set<(p: { board_key: string; plan_id: string; step: number; total: number }) => void>();
+  onActionProgress = async (cb: (p: { board_key: string; plan_id: string; step: number; total: number }) => void) => {
+    this.progressCbs.add(cb);
+    return () => this.progressCbs.delete(cb);
+  };
+  runAction = async (boardKey: string, planId: string): Promise<ActionOutcome> => {
+    // step by step, as the board runs it
+    const total = this.steps.get(planId) ?? 1;
+    for (let step = 0; step < total; step++) {
+      this.progressCbs.forEach((cb) => cb({ board_key: boardKey, plan_id: planId, step, total }));
+      await sleep(Math.round(900 / total));
+    }
     const a = this.planned.get(planId);
     if (a) this.wiz.ran(a);
     if (a?.kind === "delete_recordings") a.paths.forEach((p) => this.gone.add(p));

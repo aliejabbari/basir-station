@@ -22,7 +22,8 @@ export interface I18n {
   planNote(n: PlanNote): string;
   /** One line about a readiness check, from its id, state and numbers. */
   checkText(c: Check): string;
-  checkTitle(id: string): string;
+  /** The row name of a readiness check; the autopilot rows follow the protocol (`params.protocol`). */
+  checkTitle(id: string, params?: Record<string, unknown>): string;
   verdictNote(n: VerdictNote): string;
 }
 
@@ -74,14 +75,16 @@ export function makeI18n(lang: Lang, persianDigits: boolean): I18n {
     planNote(n) {
       return fill(t.actions.notes[n.code] ?? n.code, paramsOf(n.params, f, lang));
     },
-    checkTitle(id) {
-      return t.checkTitle[id] ?? id;
+    checkTitle(id, params) {
+      const poori = params?.protocol === "poori" ? t.checkTitle[`${id}_poori`] : undefined;
+      return poori ?? t.checkTitle[id] ?? id;
     },
     checkText(c) {
       const p = c.params;
       let key = `${c.id}.${c.state}`;
       if (c.id === "service" && p.installed === false) key = p.logger ? "service.logger" : "service.missing";
       if (c.id === "mohajer" && c.state === "warn" && p.silent) key = "mohajer.silent";
+      if (c.id === "mohajer" && p.protocol === "poori") key = key.replace(/^mohajer\./, "mohajer_poori.");
       if (c.id === "recording" && c.state === "ok") key = p.mode === "dataset" ? "recording.dataset" : "recording.camera";
       if (c.id === "clock" && c.state === "warn" && p.reset) key = "clock.reset";
       if (c.id === "config" && (c.state === "ok" || c.state === "warn")) {

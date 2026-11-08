@@ -194,6 +194,8 @@ export interface Backend {
   onSnapshot(cb: (boardKey: string, snap: Snapshot) => void): Promise<Unlisten>;
   onBoardEvent(cb: (e: BoardEvent) => void): Promise<Unlisten>;
   onScanProgress(cb: (done: number, total: number) => void): Promise<Unlisten>;
+  /** Step `step` (0-based, of `total`) of a running plan started. */
+  onActionProgress(cb: (p: { board_key: string; plan_id: string; step: number; total: number }) => void): Promise<Unlisten>;
 }
 
 export function asError(e: unknown): ErrorInfo {
@@ -377,6 +379,8 @@ class TauriBackend implements Backend {
   onSnapshot = (cb: (k: string, s: Snapshot) => void) => this.on<{ board_key: string; snapshot: Snapshot }>("board-snapshot", (p) => cb(p.board_key, p.snapshot));
   onBoardEvent = (cb: (e: BoardEvent) => void) => this.on<BoardEvent>("board-event", cb);
   onScanProgress = (cb: (d: number, t: number) => void) => this.on<{ done: number; total: number }>("scan-progress", (p) => cb(p.done, p.total));
+  onActionProgress = (cb: (p: { board_key: string; plan_id: string; step: number; total: number }) => void) =>
+    this.on<{ board_key: string; plan_id: string; step: number; total: number }>("action-progress", cb);
 }
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

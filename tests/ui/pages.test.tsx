@@ -9,6 +9,7 @@ import { createRoot } from "react-dom/client";
 
 import App from "../../src/App";
 import { NetworkBanner, onBoardNet } from "../../src/components/Shell";
+import { makeI18n } from "../../src/i18n";
 import { api, initApi } from "../../src/lib/api";
 import { useStore } from "../../src/lib/store";
 
@@ -24,6 +25,21 @@ after(async () => {
   for (const k of Object.keys(useStore.getState().boards)) await useStore.getState().disconnect(k);
   // the demo's toasts and timers would keep the test process alive
   setTimeout(() => process.exit(0), 100).unref();
+});
+
+test("the autopilot rows of the readiness list follow the protocol", () => {
+  for (const lang of ["fa", "en"] as const) {
+    const i = makeI18n(lang, false);
+    const poori = { protocol: "poori" };
+    assert.notEqual(i.checkTitle("uart", poori), i.checkTitle("uart", { protocol: "mohajer" }));
+    assert.notEqual(i.checkTitle("mohajer", poori), i.checkTitle("mohajer"));
+    assert.equal(i.checkTitle("service", poori), i.checkTitle("service"), "other rows keep their name");
+  }
+  const en = makeI18n("en", false);
+  assert.equal(en.checkTitle("uart", { protocol: "poori" }), "Poori port");
+  assert.equal(en.checkTitle("mohajer", { protocol: "poori" }), "Poori packets");
+  assert.match(en.checkText({ id: "mohajer", state: "ok", params: { packets: 250, protocol: "poori" } }), /^Poori is sending: 250/);
+  assert.match(en.checkText({ id: "mohajer", state: "ok", params: { packets: 250, protocol: "mohajer" } }), /^MOHAJER is sending/);
 });
 
 test("the boards' subnet test counts wired links only", () => {
@@ -87,7 +103,8 @@ test("pages render with the demo boards", async () => {
   await settle(600);
   assert.doesNotMatch(text(), /This page hit an error|Run this one/);
   assert.match(text(), /serial_hil_imx_flight\.cfg/);
-  assert.match(text(), /basir-hil service/, "the running config is marked");
+  assert.match(text(), /The service runs it/, "whether the service runs the build");
+  assert.ok([...document.querySelectorAll("[data-config]")].some((r) => /serial_hil_imx_flight\.cfg/.test(r.textContent ?? "") && /active/.test(r.textContent ?? "")), "the running config is marked");
   assert.ok(document.querySelectorAll('input[type="checkbox"][aria-label^="Select to delete"]').length > 0, "configs can be picked for deletion");
 
   // a config's settings: the autopilot port is shown, fixed, not offered as a choice
@@ -105,7 +122,16 @@ test("pages render with the demo boards", async () => {
   await act(async () => (reboot as HTMLButtonElement).click());
   await settle(700);
   assert.match(text(), /BASIR stops first/);
-  await act(async () => useStore.getState().closeAction());
+  // running it says which step the board is on: stopping BASIR, then the restart
+  const runBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Run") as HTMLButtonElement;
+  await act(async () => runBtn.click());
+  await settle(150);
+  assert.match(document.querySelector("[data-progress]")?.textContent ?? "", /Step 1 of 2: Stop BASIR/);
+  await settle(450);
+  assert.match(document.querySelector("[data-progress]")?.textContent ?? "", /Step 2 of 2: Restart the board/);
+  await settle(900);
+  assert.equal(useStore.getState().actionRequest, null, "the plan closed when it was done");
+  assert.match(text(), /The Jetson is restarting; Station reconnects by itself/);
 
   await act(async () => useStore.getState().go("recordings"));
   await settle(2500);

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { api, asError } from "../lib/api";
 import { useStore } from "../lib/store";
-import type { CheckLevel, ConfigSettings, ConfigSummary, HeaderUart, KeyChange, Setting, SettingOpt, SettingsCheck } from "../lib/types";
+import type { CheckLevel, ConfigSettings, ConfigSummary, HeaderUart, KeyChange, Setting, SettingOpt } from "../lib/types";
 import { Badge, BidiText, Button, inputCls, Mono, Segmented, Switch } from "./ui";
 
 type Draft = Record<string, string>;
@@ -122,7 +122,6 @@ function Field({
   value,
   changed,
   inactive,
-  checks,
   error,
   build,
   header,
@@ -133,16 +132,13 @@ function Field({
   value: string;
   changed: boolean;
   inactive: string | null;
-  checks: SettingsCheck[];
   error: string | null;
   build: string | null;
   header?: HeaderUart;
   onChange: (v: string, opt?: SettingOpt) => void;
   onUndo: () => void;
 }) {
-  const { t, f, fill, lang } = useI18n();
-  const sep = lang === "fa" ? "، " : ", ";
-  const num = (n: number) => f.num(n, 4);
+  const { t, f, fill } = useI18n();
   const tx = t.settings.fields[s.id] ?? { label: s.id, help: "" };
   const label = fill(tx.label, s.params);
   const help = fill(tx.help, s.params);
@@ -196,12 +192,13 @@ function Field({
         (disabled || inactive) && !changed && "opacity-60",
       )}
       data-setting={s.key}
+      title={!disabled && inactive ? inactive : undefined}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[13px] font-medium">{label}</span>
-        <bdi className="mono text-[11px] text-dim" dir="ltr">
-          {s.key}
-        </bdi>
+        {/* the explanation and the config key are a hover away, not on the page */}
+        <span className="cursor-help text-[13px] font-medium" title={[help, s.key].filter(Boolean).join("\n")}>
+          {label}
+        </span>
         {changed && (
           <span className="inline-flex items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
             {t.settings.changed}
@@ -212,26 +209,13 @@ function Field({
         )}
         {s.validated && <span className="rounded-md bg-ok-soft px-1.5 py-0.5 text-[11px] text-ok">{fill(t.settings.validated, { value: s.validated })}</span>}
       </div>
-      {help && <p className="mt-0.5 text-[12px] leading-5 text-muted">{help}</p>}
       <div className="mt-2">{input}</div>
       {disabled && (
         <p className="mt-1.5 text-[12px] text-warn">
           <BidiText text={fill(t.settings.disabled[s.disabled ?? ""] ?? s.disabled ?? "", { build: build ?? "—" })} />
         </p>
       )}
-      {!disabled && inactive && <p className="mt-1.5 text-[12px] text-dim">{inactive}</p>}
-      {!s.in_file && !changed && !disabled && k.type !== "header_port" && (
-        <p className="mt-1 text-[11.5px] text-dim">
-          <BidiText text={fill(t.settings.notInFile, { value: s.default === "" ? "—" : s.default })} />
-        </p>
-      )}
       {error && <p className="mt-1.5 text-[12px] text-crit">{error}</p>}
-      {checks.map((c, i) => (
-        <p key={i} className="mt-1.5 flex items-start gap-1.5 text-[12px]">
-          <LevelIcon level={c.level} className="mt-0.5 size-3.5" />
-          <BidiText text={fill(t.settings.checks[c.code] ?? c.code, paramStrings(c.params, sep, num))} />
-        </p>
-      ))}
     </div>
   );
 }
@@ -364,34 +348,20 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
       setWritten({ config: summary.path.split("/").pop() ?? summary.path, active: base.active });
       void load();
     });
-  const fieldChecks = (key: string) => checks.filter((c) => c.keys[0] === key);
+  const warnings = checks.filter((c) => c.level !== "info");
 
   return (
     <div className="space-y-3">
-      <p className="text-[12.5px] leading-6 text-muted">{t.settings.intro}</p>
-      {!base.binary_scanned && <p className="text-[12px] text-dim">{t.settings.notScanned}</p>}
-      {api.kind === "browser" && <p className="text-[12px] text-dim">{t.settings.demo}</p>}
-      <div className="rounded-lg border border-line bg-raised/40 p-3">
-        <div className="mb-1.5 flex items-center gap-2 text-[12.5px] font-semibold text-muted">
-          <ClipboardList className="size-4" />
-          {t.settings.checksTitle}
-        </div>
-        {checks.length === 0 ? (
-          <div className="flex items-center gap-1.5 text-[12.5px] text-ok">
-            <CheckCircle2 className="size-4" />
-            {t.settings.allGood}
-          </div>
-        ) : (
-          <ul className="space-y-1">
-            {checks.map((c, i) => (
-              <li key={i} className="flex items-start gap-1.5 text-[12.5px]">
-                <LevelIcon level={c.level} className="mt-0.5" />
-                <BidiText text={fill(t.settings.checks[c.code] ?? c.code, paramStrings(c.params, sep, num))} />
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+      {warnings.length > 0 && (
+        <ul className="space-y-1 rounded-lg border border-line bg-raised/40 px-3 py-2" data-section="checks">
+          {warnings.map((c) => (
+            <li key={`${c.code}:${c.keys.join(",")}`} className="flex items-start gap-1.5 text-[12.5px]">
+              <LevelIcon level={c.level} className="mt-0.5" />
+              <BidiText text={fill(t.settings.checks[c.code] ?? c.code, paramStrings(c.params, sep, num))} />
+            </li>
+          ))}
+        </ul>
+      )}
 
       {changes.length === 0 && linkFix.length > 0 && (
         <div className="rounded-lg border border-warn/35 bg-warn-soft px-3 py-2.5 text-[12.5px]">
@@ -406,7 +376,6 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
                   </li>
                 ))}
               </ul>
-              <div className="mt-1 text-[11.5px] text-dim">{t.ux.port.speed}</div>
             </div>
             <Button size="sm" variant="primary" icon={<Wrench className="size-3.5" />} onClick={fixLink}>
               {t.ux.port.fix}
@@ -431,7 +400,6 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
                       value={v}
                       changed={draft[s.key] !== undefined && draft[s.key] !== s.value}
                       inactive={inactive(s)}
-                      checks={fieldChecks(s.key)}
                       error={errors.get(s.key) ?? null}
                       build={base.build}
                       header={base.header_uart}
@@ -451,6 +419,7 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
         ))}
       </div>
 
+      {(changes.length > 0 || written) && (
       <div className="sticky bottom-0 z-10 rounded-xl border border-line bg-card/95 p-3 shadow-lg backdrop-blur">
         {written && (
           <div className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-accent/35 bg-accent-soft px-3 py-2.5 text-[13px]">
@@ -472,9 +441,7 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
           {t.settings.summaryTitle}
           {changes.length > 0 && <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[11.5px] text-accent">{fill(t.settings.summaryCount, { n: f.int(changes.length) })}</span>}
         </div>
-        {changes.length === 0 ? (
-          <p className="text-[12.5px] text-dim">{t.settings.summaryEmpty}</p>
-        ) : (
+        {changes.length > 0 && (
           <ul className="max-h-24 space-y-0.5 overflow-auto text-[12px]" dir="ltr">
             {changes.map((c) => {
               const s = byKey.get(c.key);
@@ -507,6 +474,7 @@ export function ConfigSettingsForm({ boardKey, summary }: { boardKey: string; su
           </Button>
         </div>
       </div>
+      )}
     </div>
   );
 }

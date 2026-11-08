@@ -23,12 +23,28 @@ export function SetupCard({ boardKey }: { boardKey: string }) {
   const show = (k: string, v: unknown): string =>
     Array.isArray(v) ? v.join("، ") : v == null ? "—" : typeof v === "boolean" ? (v ? "✓" : "✗") : typeof v === "number" ? (k.endsWith("_s") ? f.duration(Math.abs(v)) : f.int(v)) : String(v);
   const requestAction = useStore((s) => s.requestAction);
-  const snapAt = useStore((s) => s.boards[boardKey]?.snapshot?.at_unix);
+  // asked again only when something the checklist reads has changed, not on every snapshot (every few
+  // seconds); a failed ask keeps what is shown, and an equal answer changes nothing
+  const sig = useStore((s) => {
+    const snap = s.boards[boardKey]?.snapshot;
+    if (!snap) return "";
+    const units = (snap.report.services?.units ?? []).map((u) => `${u.name}:${u.active}:${u.enabled}`).join(",");
+    const builds = (snap.report.builds?.builds ?? []).map((b) => `${b.name}:${b.binaries[0]?.mtime ?? ""}:${b.configs.length}`).join(",");
+    const checks = snap.readiness.checks.map((c) => `${c.id}:${c.state}`).join(",");
+    return [units, builds, checks, snap.warnings.map((w) => w.code).join(","), snap.report.identity?.boot_id ?? ""].join("|");
+  });
   const [setup, setSetup] = useState<Setup | null>(null);
   const [copy, setCopy] = useState(false);
   const [flash, setFlash] = useState(false);
-  const load = useCallback(() => void api.setupChecklist(boardKey).then(setSetup).catch(() => setSetup(null)), [boardKey]);
-  useEffect(load, [load, snapAt]);
+  const load = useCallback(
+    () =>
+      void api
+        .setupChecklist(boardKey)
+        .then((next) => setSetup((cur) => (cur && JSON.stringify(cur) === JSON.stringify(next) ? cur : next)))
+        .catch(() => undefined),
+    [boardKey],
+  );
+  useEffect(load, [load, sig]);
   if (!setup) return null;
   const all = setup.done === setup.items.length;
   return (

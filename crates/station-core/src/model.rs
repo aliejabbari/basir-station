@@ -638,6 +638,45 @@ pub struct RunEntry {
     pub ir_images: u64,
 }
 
+impl ConfigSummary {
+    /// The live camera is on: BASIR takes its frames from the camera and never reads `[data]`.
+    pub fn camera_mode(&self) -> bool {
+        match &self.kv {
+            Some(kv) => kv.get("hil_camera_serial.enabled").map(|v| crate::cfg::truthy(v)).unwrap_or(false),
+            None => self.camera,
+        }
+    }
+
+    /// The input files it names that are not on the board, which BASIR needs in this config's mode: with the
+    /// live camera on, the recording in `[data]` is not one of them. Returns the count and up to a few paths.
+    pub fn missing_required(&self) -> (usize, Vec<String>) {
+        let camera = self.camera_mode();
+        match &self.paths {
+            Some(paths) => {
+                let v: Vec<String> = paths.iter().filter(|p| p.kind == "input" && !p.exists && !(camera && p.key.starts_with("data."))).map(|p| p.path.clone()).collect();
+                (v.len(), v)
+            }
+            None => {
+                // a summary only (an older probe counted [data] in camera mode): leave out the recording's paths
+                let data = self.data_file.as_deref().unwrap_or("");
+                let rec = data.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let skip = |p: &str| camera && !data.is_empty() && (p == data || p == rec || p.starts_with(&format!("{rec}/")));
+                let dropped = self.missing_examples.iter().filter(|p| skip(p)).count();
+                let v: Vec<String> = self.missing_examples.iter().filter(|p| !skip(p)).cloned().collect();
+                ((self.missing_inputs as usize).saturating_sub(dropped), v)
+            }
+        }
+    }
+
+    /// The recording's paths that are missing but not read (the live camera is on): an information only.
+    pub fn unused_missing(&self) -> Vec<String> {
+        if !self.camera_mode() {
+            return vec![];
+        }
+        self.paths.iter().flatten().filter(|p| (p.kind == "unused" || p.key.starts_with("data.")) && p.kind != "disabled" && !p.exists).map(|p| p.path.clone()).collect()
+    }
+}
+
 impl RunEntry {
     pub fn total_file_bytes(&self) -> u64 {
         self.files.values().sum()
@@ -794,6 +833,10 @@ pub struct Runtime {
     pub errors: u64,
     pub last_error: Option<String>,
     pub frames_saved: Option<u64>,
+    /// The autopilot link BASIR's log shows: `mohajer` or `poori` (`mohajer_pkts` counts its packets).
+    pub link: Option<String>,
+    /// Packets that failed their CRC (Poori's status line).
+    pub crc_fail: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -471,7 +471,7 @@ mod actions_e2e {
         let root = tree();
         let port = start_server().await;
         let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
-        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
         let script = format!("{M}/Basir_HIL_aaaaaaa/run_basir_hil.sh");
 
         // 1. select two.cfg: the run script gets the build's real path, a backup is kept
@@ -509,6 +509,41 @@ mod actions_e2e {
         s.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// A plan says which step runs now, so the UI shows "stopping BASIR → shutting down", not a bare spinner.
+    #[tokio::test]
+    async fn a_plan_reports_each_step_as_it_starts() {
+        let root = tree();
+        let port = start_server().await;
+        let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+        let r = probe_sections(&root, "services,builds", &[]);
+        let mut r = r;
+        // basir-hil runs on the test tree: the power plan stops it first, then powers off
+        for u in r.services.as_mut().unwrap().units.iter_mut() {
+            if u.name.as_deref() == Some("basir-hil.service") {
+                u.active = Some("active".into());
+            }
+        }
+        let plan = actions::plan(&r, &Action::Power { op: "poweroff".into() }, &[], 0.0).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let opts = RunOptions {
+            root: Some(root.display().to_string()),
+            dry_sudo: true,
+            progress: Some(actions::StepProgress(Arc::new(move |i, n| log.lock().unwrap().push((i, n))))),
+        };
+        let out = actions::run(&s, &plan, None, 0.0, "test", &opts).await;
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 2), (1, 2)]);
+        assert!(out.results[0].detail["command"].as_str().unwrap().contains("timeout 5 systemctl stop basir-bridge.service") || !plan_has_bridge(&plan));
+        s.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn plan_has_bridge(p: &actions::Plan) -> bool {
+        p.steps.iter().any(|s| matches!(s, Step::Sudo { command, .. } if command.contains("basir-bridge")))
+    }
+
     /// Removing things, end to end: an old recording is deleted, one written seconds ago is left alone,
     /// a config goes into a `.deleted_<time>` folder beside the others, the running config stays.
     #[tokio::test]
@@ -525,7 +560,7 @@ mod actions_e2e {
         assert!(st.success());
         let port = start_server().await;
         let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
-        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
 
         let mut cmd = std::process::Command::new("python3");
         cmd.args(["-I", "-B", "-", "--root"]).arg(&root).args(["--sections", "services,builds,runs,runtime", "--size", &old, "--size", &fresh]);
@@ -575,7 +610,7 @@ mod actions_e2e {
         w(&root, &cfg_path, original);
         let port = start_server().await;
         let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
-        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
 
         // the form, from the probe's reading of the config
         let read = |root: &Path| {
@@ -670,7 +705,7 @@ mod actions_e2e {
         }
         let port = start_server().await;
         let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
-        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
         let script = format!("{M}/Basir_HIL_aaaaaaa/run_basir_hil.sh");
         let run_path = run.clone();
 
@@ -1147,7 +1182,7 @@ async fn camera_driver_files_go_in_place_checked() {
         ..Default::default()
     };
     let plan = camera_driver::plan(&Default::default(), "seeed_a603", &facts).unwrap();
-    let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+    let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true, ..Default::default() };
     let out = actions::run(&s, &plan, None, 1_700_000_000.0, "test", &opts).await;
     assert!(out.ok, "{:?}", out.error);
     let ko = std::fs::read(root.join(format!("lib/modules/{KERNEL}/extra/nv_imx296.ko"))).unwrap();

@@ -58,6 +58,8 @@ pub trait Events: Send + Sync + 'static {
     fn map_scan(&self, _progress: &maps_ops::MapScan) {}
     /// A root script on this computer (kit preparation, flash) moved on.
     fn root_job(&self, _progress: &crate::rootjob::JobProgress) {}
+    /// Step `step` (of `total`) of a running plan started on a board.
+    fn action_progress(&self, _board_key: &str, _plan_id: &str, _step: usize, _total: usize) {}
 }
 
 /// The OS keyring (or a test double). Passwords never touch the station's files.
@@ -931,7 +933,10 @@ impl Station {
         }
         let who = format!("station@{}", std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "pc".into()));
         tracing::info!(board = key, action = ?plan.action, "running action");
-        let out = actions::run(&session, &plan, pw.as_deref(), probe::now_unix(), &who, &actions::RunOptions::default()).await;
+        let events = self.events.clone();
+        let (k, id) = (key.to_string(), plan.id.clone());
+        let opts = actions::RunOptions { progress: Some(actions::StepProgress(Arc::new(move |step, total| events.action_progress(&k, &id, step, total)))), ..Default::default() };
+        let out = actions::run(&session, &plan, pw.as_deref(), probe::now_unix(), &who, &opts).await;
         tracing::info!(board = key, ok = out.ok, error = ?out.error, "action finished");
         if out.error.as_deref() == Some("sudo.rejected") {
             return Err(Error::SudoRejected);

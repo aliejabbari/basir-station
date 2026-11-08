@@ -146,7 +146,7 @@ impl Station {
                 let link = format!("cd {moj} && ln -sfn {} Basir_HIL && echo \"$(date '+%F %T') -> {} (copied by BASIR Station)\" >> basir_symlink_history.txt", shell_quote(&plan.build), plan.build);
                 let r = dst.exec(&link, None, Duration::from_secs(30)).await;
                 let units = plan.units.join(" ");
-                let cmd = format!("sudo -S -p '' -- sh -c {}", shell_quote(&format!("systemctl daemon-reload && systemctl enable {units} && systemctl restart basir-bridge.service; systemctl restart basir-hil.service")));
+                let cmd = format!("sudo -S -p '' -- sh -c {}", shell_quote(&format!("systemctl daemon-reload && systemctl enable {units} && {{ {}; }}", crate::actions::restart_bridge_and_basir())));
                 let s = dst.exec(&cmd, Some(format!("{pw}\n").as_bytes()), Duration::from_secs(120)).await;
                 match (r, s) {
                     (Ok(a), Ok(b)) if a.ok() && b.ok() => p.meta = Some(format!("Basir_HIL -> {}", plan.build)),
