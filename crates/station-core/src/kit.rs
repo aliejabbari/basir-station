@@ -589,15 +589,20 @@ fn render_prepare(req: &PrepareRequest, archives: &[Archive]) -> String {
     put("rootfs_done()  { [[ -f \"$L4T/rootfs/etc/os-release\" && -d \"$L4T/rootfs/usr/bin\" ]]; }");
     put("rootfs_owned() { [[ \"$(stat -c %u \"$L4T/rootfs/usr/bin/sudo\" 2>/dev/null)\" == 0 && -u \"$L4T/rootfs/usr/bin/sudo\" ]]; }");
     put("binaries_done(){ [[ -d \"$L4T/rootfs/usr/lib/aarch64-linux-gnu/tegra\" && -f \"$L4T/rootfs/etc/nv_tegra_release\" ]]; }");
-    put("overlay_done() {");
-    put("  [[ -z \"$OVERLAY\" ]] && return 0");
-    put("  (cd \"$L4T\" && md5sum -c --quiet - >/dev/null 2>&1 <<'BASIR_MD5'");
-    for f in info.overlay_files {
-        put(&format!("{}  {}", f.md5, f.rel));
+    if info.overlay_files.is_empty() {
+        // no carrier overlay (the devkit): nothing of it to find in the kit
+        put("overlay_done() { return 0; }");
+    } else {
+        put("overlay_done() {");
+        put("  [[ -z \"$OVERLAY\" ]] && return 0");
+        put("  (cd \"$L4T\" && md5sum -c --quiet - >/dev/null 2>&1 <<'BASIR_MD5'");
+        for f in info.overlay_files {
+            put(&format!("{}  {}", f.md5, f.rel));
+        }
+        put("BASIR_MD5");
+        put("  )");
+        put("}");
     }
-    put("BASIR_MD5");
-    put("  )");
-    put("}");
     put("");
 
     // 1. preflight
