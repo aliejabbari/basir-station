@@ -101,6 +101,13 @@
   color: var(--c-fg);
 }
 
+/* a turned (heading-up) ground map: every tile a pixel larger, so the antialiased edges overlap the
+   next tile instead of letting the dark background through as dotted seams */
+.gcs-turned .leaflet-tile {
+  width: 257px !important;
+  height: 257px !important;
+}
+
 :root[data-theme="light"] {
   color-scheme: light;
   --c-bg: #f3f5f8;

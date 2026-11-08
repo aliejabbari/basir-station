@@ -169,6 +169,14 @@ export function easeAngle(current: number, target: number, dt: number, tau = 0.2
   return current + d * k;
 }
 
+/** One animation frame of the map turning toward `want` (degrees, -180..180): eased the short way,
+ *  and exactly there once close, so a map turned back north ends at 0 and not at a few hundredths. */
+export function stepTurn(rot: number, want: number, dt: number): number {
+  if (Math.abs(angleDelta(rot, want)) <= 1e-6) return rot;
+  const r = ((((easeAngle(rot, want, dt, 0.3) + 180) % 360) + 360) % 360) - 180;
+  return Math.abs(r) < 1e-6 ? 0 : r;
+}
+
 // ───────────────────────────── staleness ─────────────────────────────
 
 /** Seconds after which a value of the view counts as old. */

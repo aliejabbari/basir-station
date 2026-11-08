@@ -10,7 +10,7 @@ import App from "../../src/App";
 import { ageText, fx } from "../../src/components/ground/Hud";
 import { lerpPose } from "../../src/components/ground/overlay";
 import { initApi } from "../../src/lib/api";
-import { afterUserGesture, angleDelta, easeAngle, mapRotation, mercX, mercY, takeTrail, Trail, TRAIL_CAPS, trailsFor } from "../../src/lib/ground";
+import { afterUserGesture, angleDelta, easeAngle, mapRotation, mercX, mercY, stepTurn, takeTrail, Trail, TRAIL_CAPS, trailsFor } from "../../src/lib/ground";
 import { useStore } from "../../src/lib/store";
 import type { GroundView, LiveView, TrailPt } from "../../src/lib/types";
 
@@ -42,6 +42,31 @@ test("follow: any gesture lets go, heading-up turns only a followed map, the sho
     a = easeAngle(a, 10, 1 / 60);
     const norm = ((a % 360) + 360) % 360;
     assert.ok(norm >= 349.9 || norm <= 10.1, `went the long way: ${norm}`);
+  }
+  // the map turns back to exactly north (no rotate(0.04deg) left over), and stops changing
+  let r = -106;
+  let frames = 0;
+  while (r !== 0 && frames < 600) {
+    r = stepTurn(r, 0, 1 / 60);
+    frames++;
+  }
+  assert.equal(r, 0, `still turned after ${frames} frames`);
+  assert.ok(frames < 200, `${frames} frames`);
+  assert.equal(stepTurn(0, 0, 1 / 60), 0);
+  // heading 270: the map turns to +90 (= -270) the short way and then holds still
+  r = 10;
+  for (let i = 0; i < 400; i++) {
+    const next = stepTurn(r, mapRotation({ on: true, headingUp: true }, 270), 1 / 60);
+    assert.ok(Math.abs(angleDelta(r, next)) < 10, `a jump: ${r} -> ${next}`);
+    r = next;
+  }
+  assert.equal(r, 90);
+  assert.equal(stepTurn(r, -270, 1 / 60), r, "there: unchanged, so nothing is redrawn for it");
+  // 170 -> -170 goes through 180, not through 0
+  r = 170;
+  for (let i = 0; i < 60; i++) {
+    r = stepTurn(r, -170, 1 / 60);
+    assert.ok(Math.abs(r) >= 169.9, `went the long way: ${r}`);
   }
   // the pose eases the same way: yaw 359 -> 1 passes 0
   const p = lerpPose({ pos: [33, 51], yaw: 359, footprint: null, axis: null }, { pos: [33.001, 51.001], yaw: 1, footprint: null, axis: null }, 0.5);

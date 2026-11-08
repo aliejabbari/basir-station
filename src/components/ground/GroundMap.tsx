@@ -5,7 +5,7 @@ import L from "leaflet";
 import { Crosshair, Eraser, Layers as LayersIcon, Maximize2, Minus, Navigation2, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { afterUserGesture, easeAngle, mapRotation, STALE, trailsFor, type Follow } from "../../lib/ground";
+import { afterUserGesture, mapRotation, STALE, stepTurn, trailsFor, type Follow } from "../../lib/ground";
 import type { GroundView } from "../../lib/types";
 import { draw, lerpPose, poseOf, type Layers, type Pose } from "./overlay";
 
@@ -48,6 +48,12 @@ const DEFAULT_CENTER: [number, number] = [33.9, 51.57];
 const hideTile = (e: L.TileErrorEvent) => {
   e.tile.style.display = "none";
 };
+
+/** The map turned by `deg` (0: north up); a turned map's tiles overlap by a pixel (styles.css). */
+function turn(rotor: HTMLElement, deg: number) {
+  rotor.style.transform = deg === 0 ? "none" : `rotate(${deg}deg)`;
+  rotor.classList.toggle("gcs-turned", deg !== 0);
+}
 
 /**
  * The ground-control map. Leaflet draws the tiles inside a square "rotor" as large as the viewport's
@@ -104,7 +110,7 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     if (s.rot !== 0 && rotor.current) {
       // north-up before Leaflet reads the event: a drag in a turned map would move the other way
       s.rot = 0;
-      rotor.current.style.transform = "none";
+      turn(rotor.current, 0);
     }
     if (s.follow.on) onFollowRef.current(afterUserGesture(s.follow));
   }, []);
@@ -327,11 +333,10 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
         }
       }
       // heading-up: the map turns under a following aircraft, the short way round
-      const want = mapRotation(s.follow, pose?.yaw);
-      if (Math.abs(((want - s.rot + 540) % 360) - 180) > 0.05) {
-        s.rot = easeAngle(s.rot, want, dt, 0.3);
-        s.rot = ((((s.rot + 180) % 360) + 360) % 360) - 180;
-        r.style.transform = s.rot === 0 ? "none" : `rotate(${s.rot}deg)`;
+      const rot = stepTurn(s.rot, mapRotation(s.follow, pose?.yaw), dt);
+      if (rot !== s.rot) {
+        s.rot = rot;
+        turn(r, s.rot);
         moving = true;
         s.dirty = true;
       }
@@ -382,7 +387,7 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     const b = trailsFor(s.key).bounds();
     if (s.follow.on) onFollow({ ...s.follow, on: false });
     s.rot = 0;
-    if (rotor.current) rotor.current.style.transform = "none";
+    if (rotor.current) turn(rotor.current, 0);
     if (b) s.fitTo?.(b);
     else if (s.shown && map.current) map.current.setView([s.shown.pos[0], s.shown.pos[1]], 16, { animate: false });
     s.dirty = true;
