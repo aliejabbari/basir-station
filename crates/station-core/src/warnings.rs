@@ -239,6 +239,22 @@ fn health_rules(r: &ProbeReport, o: &mut Out) {
     }
 }
 
+/// How long the unit's current main process has run, from the board's uptime and the unit's
+/// monotonic start time.
+fn run_age_s(r: &ProbeReport, u: &crate::model::Unit) -> Option<f64> {
+    let up = r.identity.as_ref().and_then(|i| i.uptime_s)?;
+    if u.exec_main_start_mono_us == 0 {
+        return None;
+    }
+    let age = up - u.exec_main_start_mono_us as f64 / 1e6;
+    (age >= 0.0).then_some(age)
+}
+
+/// Active, and its current process has run at least `secs`.
+fn steady_for(r: &ProbeReport, u: &crate::model::Unit, secs: f64) -> bool {
+    u.is_active() && u.sub.as_deref() == Some("running") && run_age_s(r, u).map(|a| a >= secs).unwrap_or(false)
+}
+
 fn service_rules(r: &ProbeReport, active: Option<&ActiveBuild>, o: &mut Out) {
     let Some(_) = &r.services else { return };
     let hil = r.unit(SERVICE).filter(|u| u.installed());
@@ -257,9 +273,15 @@ fn service_rules(r: &ProbeReport, active: Option<&ActiveBuild>, o: &mut Out) {
             if u.active.as_deref() == Some("failed") {
                 o.push("service.failed", Severity::Critical, Category::Service, Some(SERVICE.into()),
                        json!({"result": u.result, "exit_status": u.exec_main_status}));
-            } else if sub == "auto-restart" || u.restarts >= 3 {
+            } else if sub == "auto-restart" || (u.restarts >= 3 && !steady_for(r, u, 60.0)) {
                 o.push("service.restart_loop", Severity::Critical, Category::Service, Some(SERVICE.into()),
                        json!({"restarts": u.restarts}));
+            } else if u.restarts >= 3 {
+                // restarted earlier (a deliberate kill, a restart by hand) but running for a while now:
+                // NRestarts counts since boot, so the count alone is not a loop
+                let up = run_age_s(r, u).unwrap_or(0.0);
+                o.push("service.restarted", Severity::Info, Category::Service, Some(SERVICE.into()),
+                       json!({"restarts": u.restarts, "up_min": (up / 60.0).floor() as i64}));
             } else if !u.is_active() && crate::derive::board_mode(r) == "logger" {
                 // the board was switched to the camera logger on purpose
                 o.push("service.logger_unit", Severity::Info, Category::Service, None, json!({}));
@@ -518,6 +540,37 @@ mod tests {
     fn fixture(name: &str) -> ProbeReport {
         let p = format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         ProbeReport::parse(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn old_restarts_with_a_steady_service_are_not_a_loop() {
+        // NRestarts counts since boot: three deliberate kills an hour ago are not a restart loop
+        let mut r = fixture("probe_vns_full.json");
+        let up = r.identity.as_ref().and_then(|i| i.uptime_s).unwrap();
+        let hil = r.services.as_mut().unwrap().units.iter_mut().find(|u| u.name.as_deref() == Some(SERVICE)).unwrap();
+        hil.active = Some("active".into());
+        hil.sub = Some("running".into());
+        hil.restarts = 3;
+        hil.exec_main_start_mono_us = ((up - 600.0).max(0.0) * 1e6) as u64;
+        let t = r.identity.as_ref().and_then(|i| i.time_unix).unwrap_or(1_792_600_000.0);
+        let ws = evaluate(&r, &Ctx { station_unix: t, prev: None });
+        let c = codes(&ws);
+        assert!(!c.contains(&"service.restart_loop"), "{c:?}");
+        let w = ws.iter().find(|w| w.code == "service.restarted").expect("an info line instead");
+        assert_eq!(w.tier, Tier::Info);
+        assert_eq!(w.params["restarts"], json!(3));
+        // the same count with a process that started 10 s ago is a loop
+        let hil = r.services.as_mut().unwrap().units.iter_mut().find(|u| u.name.as_deref() == Some(SERVICE)).unwrap();
+        hil.exec_main_start_mono_us = ((up - 10.0).max(0.0) * 1e6) as u64;
+        let ws = evaluate(&r, &Ctx { station_unix: t, prev: None });
+        assert!(codes(&ws).contains(&"service.restart_loop"));
+        // and so is one waiting to restart, whatever its count
+        let hil = r.services.as_mut().unwrap().units.iter_mut().find(|u| u.name.as_deref() == Some(SERVICE)).unwrap();
+        hil.restarts = 1;
+        hil.sub = Some("auto-restart".into());
+        hil.active = Some("activating".into());
+        let ws = evaluate(&r, &Ctx { station_unix: t, prev: None });
+        assert!(codes(&ws).contains(&"service.restart_loop"));
     }
 
     fn codes(ws: &[Warning]) -> Vec<&'static str> {

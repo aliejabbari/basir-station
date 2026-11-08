@@ -1748,6 +1748,7 @@ export const faWarnings: Record<string, { t: string; d?: string; h?: string }> =
   "service.logger_unit": { t: "این برد ثبت‌کننده است", d: "سرویس basir-hil نصب نیست و camera_logger فعال است." },
   "service.failed": { t: "سرویس BASIR از کار افتاده است", d: "basir-hil متوقف شده (نتیجه {result}، کد خروج {exit_status}).", h: "آخر لاگ سرویس را ببینید." },
   "service.restart_loop": { t: "سرویس BASIR مدام از نو راه می‌افتد", d: "basir-hil تا حالا {restarts} بار از نو راه افتاده است.", h: "آخر لاگ سرویس معمولاً علت را نشان می‌دهد." },
+  "service.restarted": { t: "سرویس BASIR پیش‌تر از نو راه افتاده بود", d: "basir-hil از روشن شدن برد {restarts} بار از نو راه افتاده، ولی الان {up_min} دقیقه است که بی‌وقفه کار می‌کند.", h: "اگر خودتان آن را از نو راه نینداخته‌اید، آخر لاگ سرویس علت را نشان می‌دهد." },
   "service.stopped": { t: "سرویس BASIR اجرا نمی‌شود", d: "سرویس basir-hil الان متوقف است.", h: "اگر باید کار کند، آن را راه بیندازید." },
   "service.bridge_down": { t: "پل مسیح کار نمی‌کند", d: "basir-bridge خاموش است؛ تله‌متری زنده و رابط مسیح در دسترس نیستند.", h: "basir-bridge را پیش از basir-hil راه بیندازید." },
   "service.camera_conflict": { t: "دو سرویس دوربین و سریال را با هم می‌خواهند", d: "camera_logger و basir-hil هر دو روشن‌اند. Argus فقط یک کاربر دوربین را می‌پذیرد و دو خواننده روی یک سریال بسته‌ها را بین خودشان تقسیم می‌کنند.", h: "فقط یکی از این دو سرویس باید روشن باشد." },

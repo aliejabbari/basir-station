@@ -1745,6 +1745,7 @@ export const enWarnings: Record<string, { t: string; d?: string; h?: string }> =
   "service.logger_unit": { t: "This board is a logger", d: "basir-hil is not installed and camera_logger is active." },
   "service.failed": { t: "The BASIR service has failed", d: "basir-hil stopped (result {result}, exit code {exit_status}).", h: "Read the end of the service log." },
   "service.restart_loop": { t: "The BASIR service keeps restarting", d: "basir-hil has restarted {restarts} times.", h: "The end of the service log usually says why." },
+  "service.restarted": { t: "The BASIR service restarted earlier", d: "basir-hil has restarted {restarts} times since the board booted, but has now run for {up_min} minutes without a break.", h: "If you did not restart it yourself, the end of the service log says why." },
   "service.stopped": { t: "The BASIR service is not running", d: "basir-hil is stopped.", h: "Start it if it should be running." },
   "service.bridge_down": { t: "The Masih bridge is down", d: "basir-bridge is stopped; live telemetry and the Masih UI are unavailable.", h: "Start basir-bridge before basir-hil." },
   "service.camera_conflict": { t: "Two services want the camera and the serial port", d: "camera_logger and basir-hil are both running. Argus takes one camera client, and two readers on one UART split the packets between them.", h: "Only one of the two should run." },
