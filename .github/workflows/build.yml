@@ -168,7 +168,10 @@ jobs:
         shell: bash
         run: |
           cargo test -p station-core --lib field
-          cargo test -p basir-station --features field
+          # the app crate's test binary carries no Windows application manifest, so Windows cannot load it
+          # (STATUS_ENTRYPOINT_NOT_FOUND, comctl32 v6): those tests run on Ubuntu, and on Windows the installed
+          # program itself is started below
+          if [ "${{ matrix.name }}" != windows ]; then cargo test -p basir-station --features field; fi
           npm run test:field-bundle
 
       - name: Bundle
