@@ -51,6 +51,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download board-wheels -R ${{ github.repository }} -p "*.whl" -D src-tauri/resources/camera --clobber
 
+      # what the new-board wizard puts on a Jetson without internet (NVIDIA's camera plugins, a portable CMake)
+      - name: Board tools
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download board-tools -R ${{ github.repository }} -D src-tauri/resources/board-tools --clobber
+          cd src-tauri/resources/board-tools && sha256sum -c SHA256SUMS
+
       - name: Python for the camera test
         if: matrix.name == 'ubuntu'
         run: pip3 install numpy "opencv-python-headless==4.10.0.84"

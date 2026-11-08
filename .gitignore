@@ -9,3 +9,6 @@
 /src-tauri/resources/camera/*.whl
 tsconfig.tsbuildinfo
 __pycache__/
+/src-tauri/resources/board-tools/*.deb
+/src-tauri/resources/board-tools/*.tar.gz
+/src-tauri/resources/board-tools/SHA256SUMS
