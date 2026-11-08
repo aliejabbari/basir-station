@@ -4,7 +4,7 @@ import { BoardDialogs, BoardsHome, emptyProfile } from "./components/Boards";
 import { DownloadsDock } from "./components/Downloads";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PlanDialog } from "./components/PlanDialog";
-import { Sidebar, Toasts, TopBar } from "./components/Shell";
+import { NetworkBanner, PowerBanner, Sidebar, Toasts, TopBar } from "./components/Shell";
 import { Wizard, WizardResumeChip } from "./components/wizard/Wizard";
 import { useI18n } from "./i18n";
 import { api } from "./lib/api";
@@ -125,6 +125,8 @@ export default function App() {
         <TopBar />
         <main ref={mainRef} className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[1360px] px-6 py-6">
+            <NetworkBanner />
+            {connected && <PowerBanner />}
             <ErrorBoundary resetKey={`${page}${connected}`}>
               {!connected && <BoardsHome />}
               {connected && page === "status" && <StatusPage />}

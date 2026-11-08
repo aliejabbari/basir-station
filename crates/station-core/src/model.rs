@@ -33,6 +33,8 @@ pub struct ProbeReport {
     pub logger: Option<LoggerRuntime>,
     pub logs: Option<Vec<LogTail>>,
     pub files: Option<Vec<crate::actions::FileText>>,
+    /// Folder sizes asked for with `--size` (recordings about to be deleted).
+    pub sizes: Option<Vec<DirSize>>,
     pub elapsed_ms: u64,
     pub truncated: bool,
 }
@@ -744,6 +746,21 @@ pub struct Coverage {
     /// The sampled route, [lat, lon] (a few hundred points), to draw and to send the map along.
     pub track: Vec<[f64; 2]>,
     pub error: Option<String>,
+}
+
+/// A folder's size as `--size` measures it: what deleting it frees.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DirSize {
+    pub path: String,
+    pub exists: bool,
+    pub bytes: u64,
+    pub files: u64,
+    pub images: u64,
+    /// Seconds since anything in the folder's top two levels was written.
+    pub newest_age_s: Option<f64>,
+    /// False when the walk stopped early (time budget, an unreadable folder): `bytes` is a lower bound.
+    pub complete: bool,
 }
 
 /// The camera logger's newest session and how recently each stream was written.

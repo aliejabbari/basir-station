@@ -42,6 +42,8 @@ import type {
   DownloadProgress,
   ErrorInfo,
   Found,
+  BoardFound,
+  DirSize,
   HilPreflight,
   HilVerification,
   KeyChange,
@@ -89,6 +91,9 @@ export class BrowserBackend implements Backend {
   /** The board the wizard flashed, once it was saved (it shows the troubled demo board's data). */
   private newBoard: Profile | null = null;
   private planned = new Map<string, Action>();
+  /** What the demo "deleted": recordings and configs disappear from its listings. */
+  private gone = new Set<string>();
+  private scanStop = false;
 
   private async board(key: string): Promise<DemoBoardData> {
     const id = key === DEMO_NEW_BOARD ? "demo-troubled" : key;
@@ -110,6 +115,9 @@ export class BrowserBackend implements Backend {
     h.power_w = w(s.health.power_w, 1.1, 5, 0, 60);
     h.cpu_cores_pct = s.health.cpu_cores_pct.map((c, i) => w(c, 18, 6 + i) ?? 0);
     const report = { ...s.report };
+    if (this.gone.size && report.builds) {
+      report.builds = { ...report.builds, builds: report.builds.builds.map((b) => ({ ...b, configs: b.configs.filter((c) => !this.gone.has(c.path)) })) };
+    }
     if (report.identity) {
       report.identity = { ...report.identity, uptime_s: (report.identity.uptime_s ?? 0) + t * 3, time_unix: (report.identity.time_unix ?? 0) + t * 3 };
     }
@@ -179,6 +187,91 @@ export class BrowserBackend implements Backend {
       { ip: "10.0.0.3", port: 22, banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", rtt_ms: 1, via: "eth0", likely_board: true, known_serial: "1423125011012", known_hostname: "vns" },
     ];
   };
+
+  scanBoards = async (): Promise<BoardFound[]> => {
+    this.scanStop = false;
+    for (let i = 1; i <= 10 && !this.scanStop; i++) {
+      await sleep(150);
+      this.scanCbs.forEach((cb) => cb(i * 25, 254));
+    }
+    const banner = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13";
+    const base = { port: 22, banner, rtt_ms: 1, via: "eth0", likely_board: true, fingerprint: "SHA256:demo" };
+    return [
+      { ...base, ip: "10.0.0.3", known_serial: "1423125011012", known_hostname: "vns", known_by: "host_key", profile_id: "demo-vns", identity: null, jetson: true },
+      {
+        ...base,
+        ip: "10.0.0.7",
+        fingerprint: "SHA256:demo-new",
+        known_serial: "1423125019999",
+        known_hostname: "vns-04",
+        known_by: "login",
+        profile_id: null,
+        identity: { user: "vns", auth: "agent", key_path: null, hostname: "vns-04", serial: "1423125019999", model: "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super" },
+        jetson: true,
+      },
+      { ...base, ip: "10.0.0.20", banner: "SSH-2.0-dropbear_2020.81", likely_board: false, fingerprint: "SHA256:other", known_serial: null, known_hostname: null, known_by: null, profile_id: null, identity: null, jetson: false },
+    ];
+  };
+  cancelScan = async () => {
+    this.scanStop = true;
+  };
+  recordingSizes = async (boardKey: string, paths: string[]): Promise<DirSize[]> => {
+    const b = await this.board(boardKey);
+    await sleep(400);
+    const all = b.recordings_first.flatMap((r) => r.items).map((i) => i.entry);
+    return paths.flatMap((p) => {
+      const e = all.find((x) => x.path === p);
+      if (!e) return [];
+      const files = Object.values(e.files).reduce((a, n) => a + n, 0);
+      const images = e.images + (e.ir_images ?? 0);
+      return [{ path: p, exists: true, bytes: files + images * 182_000, files: Object.keys(e.files).length + images, images, newest_age_s: 86400, complete: true }];
+    });
+  };
+  /** The plans of the power and removal actions, made here as the core makes them. */
+  private async uxPlan(boardKey: string, action: Action): Promise<Plan | null> {
+    const b = await this.board(boardKey);
+    const id = b.snapshot.report.identity;
+    const plan = (steps: Plan["steps"], notes: Plan["notes"]): Plan => ({
+      id: `demo-${Date.now()}`, action, serial: id?.serial ?? null, hostname: id?.hostname ?? null, needs_sudo: steps.some((x) => x.kind === "sudo"), steps, notes,
+    });
+    if (action.kind === "power") {
+      const units = (b.snapshot.report.services?.units ?? []).filter((u) => ["basir-hil.service", "basir-bridge.service", "camera_logger.service"].includes(u.name ?? "") && u.active === "active").map((u) => u.name ?? "");
+      return plan(
+        [{ kind: "sudo", what: action.op, command: `systemctl stop ${units.join(" ")}; sync; systemd-run --on-active=3 --unit=basir-station-${action.op}-$(date +%s) systemctl ${action.op}` }],
+        [{ code: `power.${action.op}`, params: { units } }, { code: "power.mohajer_live", params: {} }],
+      );
+    }
+    if (action.kind === "delete_recordings") {
+      const roots = b.recordings_first;
+      const sizes = await this.recordingSizes(boardKey, action.paths);
+      const steps: Plan["steps"] = [];
+      let bytes = 0;
+      let images = 0;
+      for (const p of action.paths) {
+        const root = roots.find((r) => r.items.some((i) => i.entry.path === p));
+        const it = root?.items.find((i) => i.entry.path === p);
+        const sz = sizes.find((x) => x.path === p);
+        if (!root || !it || !sz) continue;
+        bytes += sz.bytes;
+        images += sz.images;
+        steps.push({ kind: "delete_dir", path: p, root: root.root, what: it.entry.kind, bytes: sz.bytes, files: sz.files, images: sz.images, measured: true });
+      }
+      if (!steps.length) throw { code: "other", message: "nothing to delete" } as ErrorInfo;
+      return plan(steps, [{ code: "delete.permanent", params: { count: steps.length, bytes, images } }]);
+    }
+    if (action.kind === "delete_configs") {
+      if (action.configs.includes(b.snapshot.active?.config_real ?? "")) throw { code: "other", message: "the running config cannot be deleted" } as ErrorInfo;
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+      const dirs = new Set<string>();
+      const steps: Plan["steps"] = action.configs.map((c) => {
+        const dir = c.slice(0, c.lastIndexOf("/"));
+        dirs.add(`${dir}/.deleted_${stamp}`);
+        return { kind: "trash_file", path: c, dst: `${dir}/.deleted_${stamp}/${c.split("/").pop()}` };
+      });
+      return plan(steps, [{ code: "configs.trash", params: { count: steps.length, dirs: [...dirs] } }]);
+    }
+    return null;
+  }
 
   connect = async (profileId: string): Promise<ConnectResult> => {
     const b = await this.board(profileId);
@@ -285,7 +378,7 @@ export class BrowserBackend implements Backend {
     const recPath = b.recordings_full.flatMap((r) => r.items).find((i) => i.recommended)?.entry.path;
     return b.recordings_first.map((root) => ({
       ...root,
-      items: root.items.map((it) => {
+      items: root.items.filter((it) => !this.gone.has(it.entry.path)).map((it) => {
         const f = done.has(it.entry.path) ? full.get(it.entry.path) : null;
         return f ? { ...f, recommended: f.entry.path === recPath } : it;
       }),
@@ -903,6 +996,11 @@ export class BrowserBackend implements Backend {
         return made;
       }
     }
+    const ux = await this.uxPlan(boardKey, action);
+    if (ux) {
+      this.planned.set(ux.id, action);
+      return ux;
+    }
     if (action.kind === "set_config_values") {
       const cp = await this.configPlan(boardKey, action);
       this.planned.set(cp.id, action);
@@ -923,6 +1021,8 @@ export class BrowserBackend implements Backend {
     await sleep(900);
     const a = this.planned.get(planId);
     if (a) this.wiz.ran(a);
+    if (a?.kind === "delete_recordings") a.paths.forEach((p) => this.gone.add(p));
+    if (a?.kind === "delete_configs") a.configs.forEach((p) => this.gone.add(p));
     return { ok: true, results: [], error: null } as unknown as ActionOutcome;
   };
   openLogDir = async () => {};

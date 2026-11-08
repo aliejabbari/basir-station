@@ -33,7 +33,7 @@ function paramText(name: string, v: unknown, f: Fmt, lang: Lang): string {
     return items.slice(0, 8).join(lang === "fa" ? "، " : ", ") + (items.length > 8 ? " …" : "");
   }
   if (typeof v === "number") {
-    if (["avail", "total"].includes(name)) return f.bytes(v);
+    if (["avail", "total", "bytes"].includes(name)) return f.bytes(v);
     if (name === "skew_s") return f.skew(v);
     if (name === "board_unix") return f.date(v);
     if (name === "temp_c") return f.temp(v);

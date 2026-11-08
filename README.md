@@ -98,6 +98,12 @@ cargo test -p station-core
 npx tsc -b --noEmit && npm run build
 ```
 
+رفتار رابط کاربری (فوکوس پنجره‌ها، و صفحه‌ها با بردهای نمونه در یک پنجرهٔ happy-dom، بدون مرورگر):
+
+```bash
+npm test
+```
+
 ## داده‌ها و امنیت
 
 - **رمزها:** در انبار امن سیستم‌عامل نگه داشته می‌شوند: Credential Manager در ویندوز و Secret Service در اوبونتو.

@@ -23,7 +23,12 @@ stop at the first failure):
                   dataset format BASIR's HIL reads (frame_index, image_path, the MOHAJER fields under
                   the names the adapter wants); frames without an image are left out
   append_line     {path, line}              the audit log
-Nothing is ever deleted. Python 3.8+, standard library only.
+  trash_file      {path, dst}               moves a file (a config) into a backup folder (<dst>'s folder,
+                  made if missing); refuses to overwrite. Nothing is lost: the file is renamed.
+  delete_dir      {path, root, guard_s}     deletes a recording folder for good. Only a real folder (not
+                  a link) directly in <root>; refused when anything in its top two levels was written in
+                  the last <guard_s> seconds or a process has a file in it open (or works in it).
+Only delete_dir deletes, and only what the operator confirmed. Python 3.6+, standard library only.
 """
 
 import argparse
@@ -168,6 +173,95 @@ def make_dataset(op, stamp):
             "fc_lo": fc_lo, "fc_hi": fc_hi}
 
 
+def trash_file(op, stamp):
+    src, dst = P(op["path"]), P(op["dst"])
+    if not os.path.lexists(src):
+        raise RuntimeError("%s no longer exists on the board" % op["path"])
+    if os.path.isdir(src) and not os.path.islink(src):
+        raise RuntimeError("%s is a folder, not a file" % op["path"])
+    if os.path.lexists(dst):
+        raise RuntimeError("%s already exists; not overwritten" % op["dst"])
+    d = os.path.dirname(dst)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    os.rename(src, dst)
+    return {"path": op["path"], "moved_to": op["dst"]}
+
+
+def newest_write(d, depth=2):
+    """The newest modification time of <d> and of what lies in its top <depth> levels."""
+    newest = os.lstat(d).st_mtime
+    stack = [(d, 0)]
+    while stack:
+        cur, lv = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    m = e.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                if m > newest:
+                    newest = m
+                if lv + 1 < depth and e.is_dir(follow_symlinks=False):
+                    stack.append((e.path, lv + 1))
+    return newest
+
+
+def users_of(d):
+    """Processes (that this user may look at) with a file open in <d>, or working in it."""
+    pids = []
+    prefix = os.path.realpath(d).rstrip("/") + "/"
+    try:
+        procs = [x for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return pids
+    for pid in procs:
+        if int(pid) == os.getpid():
+            continue
+        links = []
+        try:
+            links.append(os.readlink("/proc/%s/cwd" % pid))
+        except OSError:
+            pass
+        try:
+            for fd in os.listdir("/proc/%s/fd" % pid):
+                try:
+                    links.append(os.readlink("/proc/%s/fd/%s" % (pid, fd)))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        if any((l.rstrip("/") + "/").startswith(prefix) for l in links):
+            pids.append(int(pid))
+    return pids
+
+
+def delete_dir(op, stamp):
+    path, root = op["path"].rstrip("/"), op["root"].rstrip("/")
+    rest = path[len(root) + 1:] if path.startswith(root + "/") else ""
+    if len(root) < 2 or not rest or "/" in rest or rest in (".", ".."):
+        raise RuntimeError("%s is not a folder directly in %s; not deleted" % (path, root))
+    d = P(path)
+    if os.path.islink(d) or not os.path.isdir(d):
+        raise RuntimeError("%s is not a folder (or is a link); not deleted" % path)
+    guard = float(op.get("guard_s", 30))
+    age = time.time() - newest_write(d)
+    if age < guard:
+        raise RuntimeError("%s was written %d s ago and may still be recording; not deleted" % (path, int(max(age, 0))))
+    pids = users_of(d)
+    if pids:
+        raise RuntimeError("%s is in use by process %s; not deleted" % (path, ", ".join(str(x) for x in pids[:5])))
+    errors = []
+    shutil.rmtree(d, onerror=lambda fn, p, exc: errors.append("%s: %s" % (p[len(ROOT):] if ROOT else p, exc[1])))
+    if errors:
+        raise RuntimeError("%s was only partly deleted (%d errors, first: %s)" % (path, len(errors), errors[0]))
+    return {"path": path, "deleted": True}
+
+
 def append_line(op, stamp):
     with open(P(op["path"]), "a") as fh:
         fh.write(op["line"].rstrip("\n") + "\n")
@@ -175,7 +269,7 @@ def append_line(op, stamp):
 
 
 OPS = {"write_file": write_file, "copy_file": copy_file, "switch_symlink": switch_symlink, "append_line": append_line,
-       "create_file": create_file, "make_dataset": make_dataset}
+       "create_file": create_file, "make_dataset": make_dataset, "trash_file": trash_file, "delete_dir": delete_dir}
 
 
 def main():

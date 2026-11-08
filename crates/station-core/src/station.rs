@@ -40,6 +40,8 @@ mod camera_ops;
 mod maps_ops;
 mod software_ops;
 mod wizard_ops;
+mod board_ops;
+pub use board_ops::{BoardFound, Identified};
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
 pub use maps_ops::{Holes, MapCopy, MapScan, MapSide};
@@ -887,8 +889,20 @@ impl Station {
         if let Action::SetConfigValues { config, .. } = &action {
             req.configs = vec![config.clone()];
         }
-        let r = if need.is_empty() { ProbeReport::default() } else { self.extras(key, req).await? };
+        // a deletion is judged on what the board does right now: who writes where, and each folder's size
+        let deleting = matches!(action, Action::DeleteRecordings { .. });
+        if let Action::DeleteRecordings { paths } = &action {
+            req.sizes = paths.clone();
+            req.sections = vec!["services".into(), "runtime".into()];
+        }
+        let r = if need.is_empty() && !deleting { ProbeReport::default() } else { self.extras(key, req).await? };
         let mut report = full;
+        if deleting {
+            report.sizes = r.sizes.clone();
+            report.services = r.services.clone().or(report.services);
+            report.runtime = r.runtime.clone().or(report.runtime);
+            report.logger = r.logger.clone().or(report.logger);
+        }
         if let Some(cs) = r.configs {
             // fresh parsed keys of the config being edited
             for c in cs {
@@ -926,8 +940,11 @@ impl Station {
         if out.error.as_deref() == Some("sudo.rejected") {
             return Err(Error::SudoRejected);
         }
-        if let Ok(snap) = self.refresh_board(&b, true).await {
-            self.events.snapshot(key, &snap);
+        // a board that is shutting down or restarting is not probed again: its link is about to go
+        if !matches!(plan.action, Action::Power { .. }) {
+            if let Ok(snap) = self.refresh_board(&b, true).await {
+                self.events.snapshot(key, &snap);
+            }
         }
         Ok(out)
     }

@@ -156,6 +156,18 @@ fn target(port: u16) -> Target {
     Target { host: "127.0.0.1".into(), port, user: "vns".into() }
 }
 
+/// Finding boards: the host key comes from the key exchange alone, the same one a login sees.
+#[tokio::test]
+async fn host_key_without_logging_in() {
+    let port = start_server().await;
+    let k = ssh::Session::host_key(&target(port), Duration::from_secs(3)).await.expect("host key");
+    let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+    assert_eq!(k.fingerprint, s.host_key.fingerprint);
+    s.close().await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert!(ssh::Session::host_key(&target(closed), Duration::from_secs(2)).await.is_err());
+}
+
 #[tokio::test]
 async fn connect_exec_and_probe() {
     let port = start_server().await;
@@ -456,6 +468,59 @@ mod actions_e2e {
         s.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// Removing things, end to end: an old recording is deleted, one written seconds ago is left alone,
+    /// a config goes into a `.deleted_<time>` folder beside the others, the running config stays.
+    #[tokio::test]
+    async fn deleting_recordings_and_configs_end_to_end() {
+        let root = tree();
+        let runs = format!("{M}/Basir_HIL_aaaaaaa/run_outputs");
+        let old = format!("{runs}/run_20260101_000000_1");
+        let fresh = format!("{runs}/run_20260101_000000_2");
+        w(&root, &format!("{old}/frames_log.tsv"), "h\n");
+        w(&root, &format!("{old}/frames/frame_000001.jpg"), "jpeg");
+        w(&root, &format!("{fresh}/basir.log"), "x");
+        let hour_ago = format!("@{}", station_core::probe::now_unix() as i64 - 3600);
+        let st = std::process::Command::new("find").arg(root.join(old.trim_start_matches('/'))).args(["-exec", "touch", "-h", "-d", &hour_ago, "{}", "+"]).status().unwrap();
+        assert!(st.success());
+        let port = start_server().await;
+        let s = ssh::Session::connect(&target(port), &Credential::Password("test-pass".into()), &Options::default()).await.unwrap();
+        let opts = RunOptions { root: Some(root.display().to_string()), dry_sudo: true };
+
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-I", "-B", "-", "--root"]).arg(&root).args(["--sections", "services,builds,runs,runtime", "--size", &old, "--size", &fresh]);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(station_core::probe::SCRIPT.as_bytes()).unwrap();
+        let r = ProbeReport::parse(&child.wait_with_output().unwrap().stdout).expect("probe JSON");
+        let listed: Vec<&str> = r.runs.iter().flatten().flat_map(|x| x.runs.iter()).map(|e| e.path.as_str()).collect();
+        assert!(listed.contains(&old.as_str()) && listed.contains(&fresh.as_str()), "{listed:?}");
+        let sz = r.sizes.as_ref().unwrap();
+        assert_eq!((sz[0].bytes, sz[0].files, sz[0].images), (6, 2, 1));
+
+        let plan = actions::plan(&r, &Action::DeleteRecordings { paths: vec![old.clone(), fresh.clone()] }, &[], 0.0).unwrap();
+        assert_eq!(plan.steps.len(), 1, "the folder written a moment ago is left out");
+        assert!(plan.notes.iter().any(|n| n.code == "delete.skipped_recent"));
+        let out = actions::run(&s, &plan, None, 0.0, "test", &opts).await;
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!root.join(old.trim_start_matches('/')).exists());
+        assert!(root.join(fresh.trim_start_matches('/')).join("basir.log").exists());
+
+        // configs: the one the service runs is refused, another is kept in a backup folder
+        let one = format!("{M}/Basir_HIL_aaaaaaa/config/one.cfg");
+        let two = format!("{M}/Basir_HIL_aaaaaaa/config/two.cfg");
+        assert!(actions::plan(&r, &Action::DeleteConfigs { configs: vec![one.clone()] }, &[], 0.0).is_err());
+        let plan = actions::plan(&r, &Action::DeleteConfigs { configs: vec![two.clone()] }, &[], 1_792_600_000.0).unwrap();
+        let out = actions::run(&s, &plan, None, 1_792_600_000.0, "test", &opts).await;
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!root.join(two.trim_start_matches('/')).exists());
+        let kept = root.join(format!("{M}/Basir_HIL_aaaaaaa/config/.deleted_20261021-162640/two.cfg").trim_start_matches('/'));
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "[map]\nlens_cx = 745.5\n");
+        let audit = std::fs::read_to_string(root.join("home/vns/Desktop/moj/basir_station_audit.log")).unwrap();
+        assert!(audit.contains("delete_configs") && audit.contains(" ok"), "{audit}");
+        s.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The settings form, end to end: the config read by the probe, the form's view of it, several
     /// changes planned as one action (a key added to a section the file lacks), run over SSH; the file
     /// keeps its comments, a backup holds the old text, and BASIR is not restarted until asked.
