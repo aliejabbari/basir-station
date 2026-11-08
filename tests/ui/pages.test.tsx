@@ -8,8 +8,8 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 
 import App from "../../src/App";
-import { onBoardNet } from "../../src/components/Shell";
-import { initApi } from "../../src/lib/api";
+import { NetworkBanner, onBoardNet } from "../../src/components/Shell";
+import { api, initApi } from "../../src/lib/api";
 import { useStore } from "../../src/lib/store";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -26,10 +26,36 @@ after(async () => {
   setTimeout(() => process.exit(0), 100).unref();
 });
 
-test("the boards' subnet test", () => {
-  assert.equal(onBoardNet([{ iface: "eth0", addr: "10.0.0.1", prefix: 24 }]), true);
-  assert.equal(onBoardNet([{ iface: "wlan0", addr: "192.168.1.5", prefix: 24 }, { iface: "eth1", addr: "10.0.1.5", prefix: 24 }]), false);
-  assert.equal(onBoardNet([]), false);
+test("the boards' subnet test counts wired links only", () => {
+  const wifi = { name: "wlo1", addrs: ["10.0.0.50/24"], wired: false, why_not: "wireless" };
+  assert.equal(onBoardNet({ links: [{ iface: "enp0s31f6", addr: "10.0.0.1", prefix: 24 }], ifaces: [] }), true);
+  // a Wi-Fi network that is itself 10.0.0.x is no link (the core leaves it out of `links`)
+  assert.equal(onBoardNet({ links: [], ifaces: [wifi] }), false);
+});
+
+test("without a wired port on 10.0.0.x the banner says so and names what is not used", async () => {
+  await initApi();
+  useStore.setState({ lang: "en" });
+  const real = api.boardNet;
+  (api as { boardNet: typeof api.boardNet }).boardNet = async () => ({
+    links: [],
+    ifaces: [
+      { name: "docker0", addrs: ["172.17.0.1/16"], wired: false, why_not: "virtual" },
+      { name: "enp0s31f6", addrs: [], wired: true, why_not: null },
+      { name: "wlo1", addrs: ["192.168.100.20/24"], wired: false, why_not: "wireless" },
+    ],
+  });
+  const el = document.createElement("div");
+  document.body.appendChild(el);
+  const root = createRoot(el);
+  await act(async () => root.render(<NetworkBanner />));
+  await settle(200);
+  assert.match(el.textContent ?? "", /No wired Ethernet port of this computer is on the BASIR boards' network/);
+  assert.match(el.textContent ?? "", /wired Ethernet port cabled to the board/);
+  assert.match(el.textContent ?? "", /enp0s31f6 no IPv4 address/);
+  assert.match(el.textContent ?? "", /wlo1 \(Wi-Fi\)/);
+  await act(async () => root.unmount());
+  (api as { boardNet: typeof api.boardNet }).boardNet = real;
 });
 
 test("pages render with the demo boards", async () => {
@@ -40,9 +66,16 @@ test("pages render with the demo boards", async () => {
   const root = createRoot(el);
   await act(async () => root.render(<App />));
   await settle(2500);
-  // no board yet: the search by itself finds the board the station does not know
-  assert.match(text(), /Boards found on the network/);
+  // no board yet: the search by itself (10.0.0.x through the wired port) finds what no saved board is
+  assert.match(text(), /Found on 10\.0\.0\.x/);
   assert.match(text(), /10\.0\.0\.7/);
+  assert.match(text(), /SSH device/, "an unknown SSH server is a device, not a Jetson");
+  assert.doesNotMatch(text(), /Probably a Jetson|probably/i);
+  // vns and vns-03 are both saved on 10.0.0.3: the host key there is vns's
+  const card = (name: string) => [...document.querySelectorAll("[data-presence]")].find((e) => e.closest(".rounded-xl")?.querySelector("span.truncate")?.textContent === name);
+  assert.equal(card("vns-03")?.getAttribute("data-presence"), "other_board");
+  assert.match(card("vns-03")?.textContent ?? "", /Not here: another board \(vns\) is at this address/);
+  assert.equal(card("vns")?.getAttribute("data-presence"), "here");
 
   await act(async () => {
     await useStore.getState().connect("demo-vns");

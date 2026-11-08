@@ -5,9 +5,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import { api } from "../lib/api";
 import { useBoard, useStore, type Page } from "../lib/store";
-import type { LocalNet } from "../lib/types";
+import type { BoardNet } from "../lib/types";
 import { BoardPicker } from "./Boards";
-import { Badge, IconButton, Mono } from "./ui";
+import { Badge, BidiText, IconButton, Mono } from "./ui";
 
 const NAV: { page: Page; icon: ReactNode }[] = [
   { page: "status", icon: <ShieldAlert className="size-[18px]" /> },
@@ -187,22 +187,23 @@ export function PowerBanner() {
   );
 }
 
-/** Boards live on 10.0.0.x: a warning (that does not block anything) when no interface of this computer is there. */
-export function onBoardNet(nets: LocalNet[]): boolean {
-  return nets.some((n) => /^10\.0\.0\.\d+$/.test(n.addr));
+/** Boards live on 10.0.0.x behind a wired Ethernet port: a warning (that does not block anything) when no wired
+ * Ethernet port of this computer has an address there. Wi-Fi, bridges and VPNs never count. */
+export function onBoardNet(net: BoardNet): boolean {
+  return net.links.some((n) => /^10\.0\.0\.\d+$/.test(n.addr));
 }
 
 export function NetworkBanner() {
-  const { t, fill } = useI18n();
+  const { t, fill, lang } = useI18n();
   const platform = useStore((s) => s.appInfo?.platform ?? "");
-  const [nets, setNets] = useState<LocalNet[] | null>(null);
+  const [net, setNet] = useState<BoardNet | null>(null);
   const [hidden, setHidden] = useState(false);
   useEffect(() => {
     let gone = false;
     const load = () =>
       void api
-        .localNetworks()
-        .then((n) => !gone && setNets(n))
+        .boardNet()
+        .then((n) => !gone && setNet(n))
         .catch(() => undefined);
     load();
     const id = window.setInterval(load, 15000);
@@ -213,18 +214,28 @@ export function NetworkBanner() {
       window.removeEventListener("focus", load);
     };
   }, []);
-  if (!nets || hidden || onBoardNet(nets)) return null;
+  if (!net || hidden || onBoardNet(net)) return null;
   const win = platform.startsWith("windows");
   const linux = platform.startsWith("linux");
-  const now = nets.length ? nets.map((n) => `${n.iface} ${n.addr}/${n.prefix}`).join("، ") : t.ux.net.none;
+  const sep = lang === "fa" ? "، " : ", ";
+  const why = (r: string | null) => t.ux.net.why[r ?? "unknown"] ?? r ?? "";
+  const wired = net.ifaces.filter((i) => i.wired || i.why_not === "down");
+  const ports = wired.length ? wired.map((i) => `${i.name} ${i.addrs.length ? i.addrs.join(" ") : t.ux.net.noAddr}${i.wired ? "" : ` (${why(i.why_not)})`}`).join(sep) : t.ux.net.none;
+  const notUsed = net.ifaces.filter((i) => !i.wired && i.why_not !== "down");
   return (
     <div className="mb-4 rounded-lg border border-warn/35 bg-warn-soft px-3 py-2.5 text-[13px]" role="status">
       <div className="flex items-start gap-2">
         <Network className="mt-0.5 size-4 shrink-0 text-warn" />
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="font-semibold text-warn">{t.ux.net.title}</div>
-          <div className="text-muted">{t.ux.net.body}</div>
-          <div>{t.ux.net.fix}</div>
+          <div className="font-semibold text-warn">
+            <BidiText text={t.ux.net.title} />
+          </div>
+          <div className="text-muted">
+            <BidiText text={t.ux.net.body} />
+          </div>
+          <div>
+            <BidiText text={t.ux.net.fix} />
+          </div>
           {(linux || !win) && (
             <div className="text-[12.5px] text-muted">
               {t.ux.net.linux} <Mono copy>{t.ux.net.linuxCmd}</Mono>
@@ -235,7 +246,14 @@ export function NetworkBanner() {
               {t.ux.net.windows} <Mono copy>{t.ux.net.windowsCmd}</Mono>
             </div>
           )}
-          <div className="text-[12px] text-dim">{fill(t.ux.net.now, { list: now })}</div>
+          <div className="text-[12px] text-dim">
+            <BidiText text={fill(t.ux.net.now, { list: ports })} />
+          </div>
+          {notUsed.length > 0 && (
+            <div className="text-[12px] text-dim">
+              <BidiText text={fill(t.ux.net.notUsed, { list: notUsed.map((i) => `${i.name} (${why(i.why_not)})`).join(sep) })} />
+            </div>
+          )}
         </div>
         <IconButton label={t.ux.net.hide} onClick={() => setHidden(true)}>
           <X className="size-4" />

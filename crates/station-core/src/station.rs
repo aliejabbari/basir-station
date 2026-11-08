@@ -41,7 +41,7 @@ mod maps_ops;
 mod software_ops;
 mod wizard_ops;
 mod board_ops;
-pub use board_ops::{BoardFound, Identified};
+pub use board_ops::{BoardFound, BoardScan, Identified, SavedPresence};
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
 pub use maps_ops::{Holes, MapCopy, MapScan, MapSide};
@@ -387,18 +387,14 @@ impl Station {
         discovery::local_networks()
     }
 
+    /// The search of `scan_boards` (wired Ethernet on 10.0.0.x only), as the older list; a board is named
+    /// by its host key, never by the address it answers at.
     pub async fn scan(self: &Arc<Self>, port: u16) -> Vec<FoundView> {
-        let nets = discovery::local_networks();
-        let me = self.clone();
-        let found = discovery::scan(&nets, port, Duration::from_millis(700), 64, move |d, t| me.events.scan_progress(d, t)).await;
-        let f = self.fleet.lock().await;
-        found
+        self.scan_boards(port, false)
+            .await
+            .found
             .into_iter()
-            .map(|x| {
-                let serial = f.data.addresses.get(&format!("{}:{}", x.ip, x.port)).cloned();
-                let hostname = serial.as_ref().and_then(|s| f.data.boards.get(s)).and_then(|b| b.hostname.clone());
-                FoundView { found: x, known_serial: serial, known_hostname: hostname }
-            })
+            .map(|b| FoundView { found: b.found, known_serial: b.known_serial, known_hostname: b.known_hostname })
             .collect()
     }
 

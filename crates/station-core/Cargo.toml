@@ -20,6 +20,10 @@ if-addrs = "0.15"
 md5 = "0.7"
 crc32fast = "1"
 
+# Windows: which adapters are wired Ethernet (IfType, description) for the board search
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "process"] }
 rand = "0.10"

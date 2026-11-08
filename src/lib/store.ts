@@ -8,7 +8,7 @@ import { en } from "../i18n/en";
 import { fa } from "../i18n/fa";
 import { api, asError } from "./api";
 import type { Lang } from "./format";
-import type { Action, ActionOutcome, AppInfo, ConnState, ConnectResult, DownloadProgress, ErrorInfo, LiveView, Observation, Profile, ProfileView, Snapshot, TrackPoint } from "./types";
+import type { Action, ActionOutcome, AppInfo, BoardScan, ConnState, ConnectResult, DownloadProgress, ErrorInfo, LiveView, Observation, Profile, ProfileView, Snapshot, TrackPoint } from "./types";
 
 /** The places of the app: is the board ready, what it recorded, its map, its camera, the live view, what runs on it. */
 export type Page = "status" | "recordings" | "map" | "camera" | "live" | "software";
@@ -87,6 +87,9 @@ interface State {
   /** Boards shut down or restarted from here, by profile: shown as such, never as a connection error. */
   power: Record<string, { op: "poweroff" | "reboot"; at: number }>;
   markPower(key: string, op: "poweroff" | "reboot"): void;
+  /** The last board search (the dialog's or the one that runs by itself): who answers where. */
+  lastScan: BoardScan | null;
+  setLastScan(s: BoardScan): void;
   // actions
   setLang(l: Lang): void;
   setTheme(t: Theme): void;
@@ -147,6 +150,10 @@ export const useStore = create<State>()(
       wizard: null,
       wizardSecret: "",
       power: {},
+      lastScan: null,
+      setLastScan(lastScan) {
+        set({ lastScan });
+      },
       markPower(key, op) {
         set({ power: { ...get().power, [key]: { op, at: Date.now() / 1000 } } });
       },

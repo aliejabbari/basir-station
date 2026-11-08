@@ -521,23 +521,59 @@ export interface LocalNet {
 export interface Found {
   ip: string;
   port: number;
+  /** The SSH identification line: an SSH server, never proof of a board. */
   banner: string | null;
   rtt_ms: number;
+  /** The interface it was reached through. */
   via: string;
-  likely_board: boolean;
   known_serial?: string | null;
   known_hostname?: string | null;
 }
 
-/** A board search's answer: an SSH server, named without a password when that was possible. */
+/** A board search's answer: an SSH server, named only when that is certain. */
 export interface BoardFound extends Found {
   fingerprint: string | null;
-  /** host_key (a board this station opened before), address (the last board seen there), login (a key login read it). */
-  known_by: "host_key" | "address" | "login" | null;
-  /** A saved board for this address or serial: connecting is one click. */
+  /** login (its serial, read by a key login) or host_key (the current key of one board opened here); null: not known. */
+  known_by: "host_key" | "login" | null;
+  /** Its host key is the current key of several known boards: the key cannot tell which. */
+  shared_key: boolean;
+  /** The saved board it is (by serial). */
   profile_id: string | null;
   identity: { user: string; auth: string; key_path: string | null; hostname: string | null; serial: string | null; model: string | null } | null;
+  /** Confirmed: a board opened here, or a key login that read a Jetson's device tree. */
   jetson: boolean;
+}
+
+/** Where a saved board is after a search. */
+export interface SavedPresence {
+  profile_id: string;
+  state: "here" | "other_board" | "unknown_device" | "unconfirmed" | "shared_key" | "absent" | "not_searched";
+  other_serial: string | null;
+  other_hostname: string | null;
+  other_profile_id: string | null;
+  /** Where it answered, when not at its own address. */
+  seen_at: string | null;
+}
+
+/** An interface of this computer, judged: only wired Ethernet is used for boards. */
+export interface NetIface {
+  name: string;
+  addrs: string[];
+  wired: boolean;
+  why_not: string | null;
+}
+
+/** The wired Ethernet links on 10.0.0.0/24 (the only ones a search uses) and every interface, judged. */
+export interface BoardNet {
+  links: LocalNet[];
+  ifaces: NetIface[];
+}
+
+export interface BoardScan extends BoardNet {
+  found: BoardFound[];
+  saved: SavedPresence[];
+  /** False: no wired Ethernet port on 10.0.0.x, nothing was searched. */
+  searched: boolean;
 }
 
 /** What deleting a recording frees (`--size` on the board). */
