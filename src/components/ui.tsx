@@ -307,6 +307,22 @@ export function Segmented<T extends string>({ value, options, onChange }: { valu
 
 // ───────────────────────────── dialog ─────────────────────────────
 
+/** Open dialogs, innermost last: only the one on top answers Escape. */
+const openDialogs: number[] = [];
+let dialogSeq = 0;
+
+/**
+ * The first focus of a dialog that just opened: a field that asked for it (`autoFocus`, already
+ * focused by React), else the first field of its body, else the dialog itself. Never the header's
+ * close button: a key pressed then would close the dialog.
+ */
+export function focusFirst(root: HTMLElement | null) {
+  if (!root || root.contains(document.activeElement)) return;
+  const body = root.querySelector<HTMLElement>("[data-dialog-body]") ?? root;
+  const field = body.querySelector<HTMLElement>("[autofocus],input:not([type=hidden]):not([disabled]),select:not([disabled]),textarea:not([disabled])");
+  (field ?? root).focus();
+}
+
 export function Dialog({
   open,
   onClose,
@@ -327,13 +343,31 @@ export function Dialog({
   tone?: "crit";
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // The latest onClose, read when Escape is pressed. Callers pass a new function on every render
+  // (`onClose={() => setX(null)}`); keeping it out of the effect below means the effect runs once per
+  // opening, not on every render of the parent (which re-renders with each board snapshot).
+  const closeRef = useRef(onClose);
+  useEffect(() => {
+    closeRef.current = onClose;
+  });
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const id = ++dialogSeq;
+    openDialogs.push(id);
+    // Escape closes the dialog on top only (a plan opened from another dialog closes alone)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openDialogs[openDialogs.length - 1] === id) closeRef.current();
+    };
     window.addEventListener("keydown", onKey);
-    ref.current?.querySelector<HTMLElement>("input,select,textarea,button")?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    focusFirst(ref.current);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      openDialogs.splice(openDialogs.indexOf(id), 1);
+      // back to where the operator was (the button that opened it), if it is still there
+      if (before?.isConnected && (!ref.current || ref.current.contains(document.activeElement) || document.activeElement === document.body)) before.focus();
+    };
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]" style={{ zIndex: z }} onMouseDown={onClose}>
@@ -341,9 +375,10 @@ export function Dialog({
         ref={ref}
         role="dialog"
         aria-modal
+        tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
         className={clsx(
-          "enter flex max-h-[90vh] w-full flex-col rounded-2xl border bg-card shadow-2xl",
+          "enter flex max-h-[90vh] w-full flex-col rounded-2xl border bg-card shadow-2xl outline-none",
           wide ? "max-w-3xl" : "max-w-lg",
           tone === "crit" ? "border-crit/50" : "border-line",
         )}
@@ -354,7 +389,9 @@ export function Dialog({
             <X className="size-4" />
           </IconButton>
         </header>
-        <div className="overflow-y-auto px-5 py-4">{children}</div>
+        <div className="overflow-y-auto px-5 py-4" data-dialog-body>
+          {children}
+        </div>
         {footer && <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">{footer}</footer>}
       </div>
     </div>
