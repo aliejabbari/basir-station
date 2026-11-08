@@ -38,6 +38,7 @@ pub mod snapshot;
 pub mod ssh;
 pub mod station;
 pub mod tilecheck;
+pub mod tilepyramid;
 pub mod warnings;
 pub mod waypoints;
 pub mod areas;

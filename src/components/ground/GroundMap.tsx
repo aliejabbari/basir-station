@@ -43,6 +43,12 @@ interface Props {
 
 const DEFAULT_CENTER: [number, number] = [33.9, 51.57];
 
+/** A tile that is not there (outside BASIR's map, no internet) leaves the page: an empty image moved
+ *  every frame still costs the webview a layer. */
+const hideTile = (e: L.TileErrorEvent) => {
+  e.tile.style.display = "none";
+};
+
 /**
  * The ground-control map. Leaflet draws the tiles inside a square "rotor" as large as the viewport's
  * diagonal, so the whole viewport stays covered when heading-up turns it; one canvas over the tiles
@@ -189,11 +195,13 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
     };
   }, [gesture]);
 
-  // the imagery: Station's cached satellite under everything, BASIR's own tiles over it from z16
+  // the imagery: Station's cached satellite under everything, BASIR's own tiles over it from z16 (its
+  // map is z18; Station makes the z16 and z17 tiles from it, so a screen is ~50 tiles, not ~600)
   useEffect(() => {
     const m = map.current;
     if (!m || !basemap) return;
     const l = L.tileLayer(basemap, { subdomains: "0123", maxZoom: 21, maxNativeZoom: 20, keepBuffer: 3 }).addTo(m);
+    l.on("tileerror", hideTile);
     l.bringToBack();
     return () => {
       l.remove();
@@ -202,7 +210,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
   useEffect(() => {
     const m = map.current;
     if (!m || !tiles || !useTiles) return;
-    const l = L.tileLayer(tiles, { minZoom: 16, maxZoom: 21, minNativeZoom: 18, maxNativeZoom: 18, keepBuffer: 2 }).addTo(m);
+    const l = L.tileLayer(tiles, { minZoom: 16, maxZoom: 21, maxNativeZoom: 18, keepBuffer: 2 }).addTo(m);
+    l.on("tileerror", hideTile);
     return () => {
       l.remove();
     };
@@ -295,6 +304,8 @@ export function GroundMap({ sourceKey, view, viewAge, tiles, basemap, follow, on
           m.setView([pose.pos[0], pose.pos[1]], Math.max(m.getZoom(), 16), { animate: false });
         }
         s.positioned = true;
+        // already there: no glide from wherever the map stood before
+        s.blend = 1;
       }
       // following: the aircraft in the middle (gliding there first)
       let moving = false;

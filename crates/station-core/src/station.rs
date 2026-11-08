@@ -28,6 +28,7 @@ use crate::model::{ConfigSummary, Coverage, LogTail, ProbeReport, RunAnalysis};
 use crate::readiness::{self, Check, State};
 use crate::recordings::{self, RecordingRoot};
 use crate::probe::{self, Request};
+use crate::tilepyramid;
 use crate::snapshot::{self, Snapshot};
 use crate::ssh::{self, Credential, HostKey, Target};
 use crate::warnings;
@@ -762,11 +763,12 @@ impl Station {
         }
     }
 
-    /// A map tile from the board's own tile store (cached on this computer), for the map view.
+    /// A map tile from the board's own tile store (cached on this computer), for the map view. Zoom 16
+    /// and 17 tiles of a map that has only zoom 18 are made from their children (`tilepyramid`).
     pub async fn tile(&self, key: &str, z: u32, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
         if key.starts_with("local-") {
             return Ok(self.local_tile(key, z, x, y).await.map(|b| {
-                let ct = if b.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+                let ct = tile_type(&b);
                 (b, ct)
             }));
         }
@@ -776,29 +778,46 @@ impl Station {
             None => (key, false),
         };
         let b = self.board(key).await?;
-        let (root, serial, own) = {
+        let (root, serial, own, zooms) = {
             let d = b.data.lock().await;
             let full = d.full.as_ref().ok_or_else(|| Error::NotConnected(key.into()))?;
-            let first = full.data.as_ref().and_then(|dd| dd.tiles.iter().find(|t| t.exists).map(|t| t.root.clone()));
+            let stores = full.data.as_ref().map(|dd| dd.tiles.clone()).unwrap_or_default();
+            let first = stores.iter().find(|t| t.exists).map(|t| t.root.clone());
             let wanted = if run_root { b.ground_tiles.lock().unwrap_or_else(|p| p.into_inner()).clone() } else { None };
             let serial = full.identity.as_ref().and_then(|i| i.serial.clone()).unwrap_or_else(|| key.to_string());
-            match wanted {
-                Some(w) if Some(&w) != first.as_ref() => (Some(w), serial, true),
-                _ => (first, serial, false),
-            }
+            let (root, own) = match wanted {
+                Some(w) if Some(&w) != first.as_ref() => (Some(w), true),
+                _ => (first, false),
+            };
+            // the zooms the board's look found in this root (none known for a root only a run names)
+            let zooms: Vec<u32> = root
+                .as_ref()
+                .and_then(|r| stores.iter().find(|t| &t.root == r))
+                .map(|t| t.zooms.keys().filter_map(|k| k.parse().ok()).collect())
+                .unwrap_or_default();
+            (root, serial, own, zooms)
         };
         let Some(root) = root else { return Ok(None) };
         // another root than the map page's: its own cache folder, so the two never mix
-        let mut cache = self.data_dir.join("tiles").join(&serial);
+        let mut base = self.data_dir.join("tiles").join(&serial);
         if own {
-            cache = cache.join(format!("r{:08x}", crc32fast::hash(root.as_bytes())));
+            base = base.join(format!("r{:08x}", crc32fast::hash(root.as_bytes())));
         }
-        let cache = cache.join(z.to_string()).join(x.to_string());
-        let ctype = |b: &[u8]| if b.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+        if tilepyramid::made_here(z) && !zooms.contains(&z) {
+            return self.made_tile(&b, &root, &base, z, x, y).await;
+        }
+        Ok(self.board_tile(&b, &root, &base, z, x, y).await?.map(|bytes| {
+            let ct = tile_type(&bytes);
+            (bytes, ct)
+        }))
+    }
+
+    /// A tile of the board's store as it is there: from this computer's cache, else read once over SFTP.
+    async fn board_tile(&self, b: &Arc<Board>, root: &str, base: &Path, z: u32, x: u32, y: u32) -> Result<Option<Vec<u8>>> {
+        let cache = base.join(z.to_string()).join(x.to_string());
         let local = cache.join(format!("{y}.img"));
         if let Ok(bytes) = tokio::fs::read(&local).await {
-            let ct = ctype(&bytes);
-            return Ok(Some((bytes, ct)));
+            return Ok(Some(bytes));
         }
         let session = match &*b.link.lock().await {
             Link::Ssh { session, .. } => session.clone(),
@@ -820,11 +839,18 @@ impl Station {
             Ok(bytes) => {
                 let _ = tokio::fs::create_dir_all(&cache).await;
                 let _ = tokio::fs::write(&local, &bytes).await;
-                let ct = ctype(&bytes);
-                Ok(Some((bytes, ct)))
+                Ok(Some(bytes))
             }
             Err(_) => Ok(None),
         }
+    }
+
+    /// A zoom 16 or 17 tile made from the map's zoom 18 children (read like any board tile).
+    async fn made_tile(&self, b: &Arc<Board>, root: &str, base: &Path, z: u32, x: u32, y: u32) -> Result<Option<(Vec<u8>, &'static str)>> {
+        if matches!(&*b.link.lock().await, Link::Demo(_)) {
+            return Ok(None);
+        }
+        Ok(tilepyramid::made(base, z, x, y, |cx, cy| async move { self.board_tile(b, root, base, tilepyramid::NATIVE_ZOOM, cx, cy).await.ok().flatten() }).await)
     }
 
     // ─────────────────────────── actions ───────────────────────────
@@ -1158,6 +1184,15 @@ impl Station {
             .iter()
             .map(|p| all.iter().find(|a| &a.path == p).cloned().unwrap_or_else(|| RunAnalysis { path: p.clone(), run: p.rsplit('/').next().unwrap_or(p).to_string(), ..Default::default() }))
             .collect())
+    }
+}
+
+/// The content type of a tile by its first bytes (BASIR names its JPEG tiles `.png`).
+fn tile_type(b: &[u8]) -> &'static str {
+    if b.starts_with(b"\x89PNG") {
+        "image/png"
+    } else {
+        "image/jpeg"
     }
 }
 
