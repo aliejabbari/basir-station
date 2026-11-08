@@ -309,6 +309,8 @@ mod tests {
         p
     }
 
+    // root jobs run a bash script through pkexec, on Linux only
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_script_is_followed_to_the_end() {
         let dir = std::env::temp_dir().join(format!("station-rootjob-{}", std::process::id()));

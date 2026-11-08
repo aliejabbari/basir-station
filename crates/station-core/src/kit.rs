@@ -871,6 +871,8 @@ mod tests {
         (src, set)
     }
 
+    // the flash kit is made on Linux only (bash, tar, root-owned rootfs)
+    #[cfg(unix)]
     #[test]
     fn prepare_script_follows_the_seeed_procedure() {
         let t = TempDir::new("prep");
@@ -941,6 +943,8 @@ mod tests {
         assert!(out.status.success(), "bash -n: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    // the flash kit is made on Linux only (bash, tar, root-owned rootfs)
+    #[cfg(unix)]
     #[test]
     fn a_part_made_kit_is_carried_on() {
         let t = TempDir::new("prep-resume");

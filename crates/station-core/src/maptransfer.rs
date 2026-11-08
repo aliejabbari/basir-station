@@ -1355,7 +1355,8 @@ mod tests {
                 if e.path().is_dir() {
                     stack.push(e.path());
                 } else {
-                    out.push(e.path().strip_prefix(root).unwrap().display().to_string());
+                    // the board's names, '/' on every OS (Windows lists them with '\\')
+                    out.push(e.path().strip_prefix(root).unwrap().display().to_string().replace('\\', "/"));
                 }
             }
         }
