@@ -30,6 +30,8 @@ use tauri_plugin_opener::OpenerExt;
 
 type Res<T> = Result<T, ErrorInfo>;
 
+mod provision_cmds;
+
 struct AppState {
     station: Arc<Station>,
     data_dir: PathBuf,
@@ -926,6 +928,27 @@ pub fn run() {
             archive_plan,
             start_archive_copy,
             start_dem_copy,
+            provision_cmds::prov_board_tools,
+            provision_cmds::prov_board_tools_import,
+            provision_cmds::prov_board_tools_download,
+            provision_cmds::prov_board_tools_release,
+            provision_cmds::prov_camera_software,
+            provision_cmds::prov_camera_plan,
+            provision_cmds::prov_camera_start,
+            provision_cmds::prov_capture,
+            provision_cmds::prov_code_info,
+            provision_cmds::prov_build_plan,
+            provision_cmds::prov_build_start,
+            provision_cmds::prov_cmake_install,
+            provision_cmds::prov_switch_plan,
+            provision_cmds::prov_switch_start,
+            provision_cmds::prov_restart,
+            provision_cmds::prov_cleanup_plan,
+            provision_cmds::prov_cleanup_run,
+            provision_cmds::prov_owners,
+            provision_cmds::prov_owners_fix,
+            provision_cmds::prov_config_paths,
+            provision_cmds::prov_final_check,
             wizard_list,
             wizard_save,
             wizard_delete,

@@ -7,6 +7,7 @@
 //! serial number; `discovery` finds them on the LAN. No UI code lives here.
 
 pub mod actions;
+pub mod board_tools;
 pub mod camera_driver;
 pub mod cfg;
 pub mod cfg_settings;
@@ -18,12 +19,15 @@ pub mod error;
 pub mod features;
 pub mod flash;
 pub mod fleet;
+pub mod gitsrc;
 pub mod kit;
 pub mod live;
 pub mod maps;
 pub mod maptransfer;
 pub mod model;
 pub mod probe;
+pub mod provision;
+pub mod provisioner;
 pub mod readiness;
 pub mod recordings;
 pub mod restore;

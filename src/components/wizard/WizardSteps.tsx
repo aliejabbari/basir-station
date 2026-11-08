@@ -34,6 +34,7 @@ import { ConfigSettingsForm } from "../ConfigSettings";
 import { SoftwareCopyDialog } from "../Setup";
 import { Badge, BidiText, Button, Field, inputCls, Mono, Segmented } from "../ui";
 import { CameraArt, CameraDriverArt, CarrierPicture, ConfigArt, DemArt, FirstBootArt, FlashArt, IdentityArt, KitArt, MapsArt, RecoveryArt, ServicesArt, SoftwareArt, SummaryArt } from "./WizardArt";
+import { BuildPanel, CameraSoftwarePanel, CaptureTest, CleanupPanel, FinalReadiness, OwnersPanel, PathPanel, RestartLoopBanner, usePaths } from "./WizardAuto";
 
 export interface StepProps {
   w: WizardState;
@@ -972,7 +973,10 @@ export function CameraDriverStep({ w, setData, onOk, art }: StepProps) {
   const [setup, load] = useChecklist(connected ? key : null);
   const requestAction = useStore((s) => s.requestAction);
   const it = item(setup, "camera_driver");
-  const ok = it?.state === "ok";
+  // the sensor (the driver) and the software that reads it (NVIDIA's GStreamer plugins)
+  const [camSw, setCamSw] = useState(false);
+  const driverOk = it?.state === "ok";
+  const ok = driverOk && camSw;
   const rebootAt = w.data.camdrv_reboot as number | undefined;
   const now = useNow(5000);
   const rebooting = !!rebootAt && !ok && now - rebootAt < 600;
@@ -986,10 +990,10 @@ export function CameraDriverStep({ w, setData, onOk, art }: StepProps) {
   if (!connected && !rebooting) return <NeedBoard w={w} />;
   return (
     <div className="space-y-4">
-      <Panel tone={ok ? "ok" : undefined}>
+      <Panel tone={driverOk ? "ok" : undefined}>
         <ItemLine it={it} />
       </Panel>
-      {!ok && (
+      {!driverOk && (
         <Panel>
           <p className="text-[13px]">{fill(t.wizard.camdrv.intro, { carrier: t.wizard.carriers[w.carrier ?? "seeed_a603"]?.name ?? "" })}</p>
           <ul className="mt-2 list-disc space-y-0.5 ps-5 text-[12.5px] text-muted">
@@ -1015,6 +1019,7 @@ export function CameraDriverStep({ w, setData, onOk, art }: StepProps) {
           <Line state="busy">{connected ? t.wizard.camdrv.checking : t.wizard.camdrv.rebooting}</Line>
         </Panel>
       )}
+      {connected && key && !rebooting && <CameraSoftwarePanel boardKey={key} onState={setCamSw} />}
     </div>
   );
 }
@@ -1024,6 +1029,10 @@ export function SoftwareStep({ w, setData, onOk, art }: StepProps) {
   const { t, f, fill } = i18n;
   const { key, connected } = useBoardKey(w);
   const [setup, load] = useChecklist(connected ? key : null);
+  const [paths] = usePaths(connected ? key : null);
+  // after the restore: the chosen commit (main's tip by default) built on the board and running
+  const [code, setCode] = useState<{ ok: boolean; done: boolean; commit: string | null }>({ ok: false, done: false, commit: null });
+  const onCode = useCallback((s: { ok: boolean; done: boolean; commit: string | null }) => setCode(s), []);
   const profiles = useStore((s) => s.profiles);
   const [source, setSource] = useState<"archive" | "board">((w.data.software_source as "archive" | "board") ?? "archive");
   const [archives, setArchives] = useState<LocalArchive[] | null>(null);
@@ -1037,7 +1046,8 @@ export function SoftwareStep({ w, setData, onOk, art }: StepProps) {
   const [busy, setBusy] = useState(false);
   const p = useCopy(copyId);
   const it = item(setup, "basir");
-  const ok = it?.state === "ok";
+  const restored = it?.state === "ok";
+  const ok = restored && code.ok;
   const loginPw = !!profiles.find((x) => x.profile.id === key && (x.has_password || x.profile.auth === "password"));
   useEffect(() => {
     void api.localArchives([]).then((a) => {
@@ -1080,10 +1090,18 @@ export function SoftwareStep({ w, setData, onOk, art }: StepProps) {
   const noSpace = plan && plan.free != null && plan.need > plan.free;
   return (
     <div className="space-y-4">
-      <Panel tone={ok ? "ok" : undefined}>
+      <Panel tone={restored ? "ok" : undefined}>
         <ItemLine it={it} />
       </Panel>
-      {!ok && (
+      {restored && key && (
+        <>
+          <RestartLoopBanner view={paths} />
+          <BuildPanel boardKey={key} data={w.data} setData={setData} onState={onCode} />
+          <OwnersPanel boardKey={key} />
+          {code.ok && <CleanupPanel boardKey={key} />}
+        </>
+      )}
+      {!restored && (
         <>
           <Segmented
             value={source}
@@ -1203,9 +1221,11 @@ export function ServicesStep({ w, onOk, art }: StepProps) {
   const next = items.find((i) => i && i.state !== "ok" && i.fix?.kind === "action");
   useEffect(() => onOk(ok), [ok, onOk]);
   useEffect(() => art(<ServicesArt ok={item(setup, "power")?.state === "ok"} />), [art, setup]);
+  const [paths] = usePaths(connected ? key : null);
   if (!connected) return <NeedBoard w={w} />;
   return (
     <div className="space-y-4">
+      <RestartLoopBanner view={paths} />
       <Panel>
         <div className="divide-y divide-line">
           {items.map((it, i) => (
@@ -1281,10 +1301,15 @@ export function DemStep({ w, setData, env, onOk, art }: StepProps) {
   const [err, setErr] = useState<string | null>(null);
   const p = useCopy(copy?.id ?? null);
   const it = item(setup, "maps");
-  const demOk = (it?.params as Record<string, unknown> | undefined)?.dem === true;
+  // the DEM the active config reads (not just any DEM on the board)
+  const [paths, reloadPaths] = usePaths(connected ? key : null);
+  const demOk = paths?.dem ? paths.dem.exists : (it?.params as Record<string, unknown> | undefined)?.dem === true;
   useEffect(() => {
-    if (p?.state === "done") load();
-  }, [p?.state, load]);
+    if (p?.state === "done") {
+      load();
+      reloadPaths();
+    }
+  }, [p?.state, load, reloadPaths]);
   useEffect(() => onOk(demOk), [demOk, onOk]);
   useEffect(() => art(<DemArt running={p?.state === "running"} done={demOk} />), [art, p?.state, demOk]);
   if (!connected) return <NeedBoard w={w} />;
@@ -1301,9 +1326,11 @@ export function DemStep({ w, setData, env, onOk, art }: StepProps) {
   };
   return (
     <div className="space-y-4">
+      <RestartLoopBanner view={paths} />
       <Panel tone={demOk ? "ok" : undefined}>
         <Line state={demOk ? "ok" : it ? "fail" : "busy"}>{demOk ? t.wizard.dem.ok : t.wizard.dem.missing}</Line>
       </Panel>
+      {key && <PathPanel boardKey={key} which="dem" view={paths} reload={reloadPaths} />}
       {!demOk && (
         <Panel>
           <Field label={t.wizard.dem.file}>
@@ -1342,7 +1369,10 @@ function PageStep({ w, onOk, art, id, page, node }: StepProps & { id: "maps" | "
   const { key, connected } = useBoardKey(w);
   const [setup, load, busy] = useChecklist(connected ? key : null);
   const it = item(setup, id);
-  const ok = it?.state === "ok";
+  const [paths, reloadPaths] = usePaths(connected && page === "map" ? key : null);
+  // maps: the tile folder the active config reads, checked as BASIR reads it; camera: a real frame
+  const [extra, setExtra] = useState(false);
+  const ok = it?.state === "ok" && extra;
   useEffect(() => onOk(ok), [ok, onOk]);
   useEffect(() => art(node(ok)), [art, ok, node]);
   if (!connected) return <NeedBoard w={w} />;
@@ -1355,9 +1385,12 @@ function PageStep({ w, onOk, art, id, page, node }: StepProps & { id: "maps" | "
   const txt = page === "map" ? t.wizard.maps : t.wizard.camera;
   return (
     <div className="space-y-4">
-      <Panel tone={ok ? "ok" : undefined}>
+      {page === "map" && <RestartLoopBanner view={paths} />}
+      <Panel tone={it?.state === "ok" ? "ok" : undefined}>
         <ItemLine it={it} />
       </Panel>
+      {key && page === "map" && <PathPanel boardKey={key} which="maps" view={paths} reload={reloadPaths} onState={setExtra} />}
+      {key && page === "camera" && <CaptureTest boardKey={key} onState={setExtra} />}
       <Panel>
         <ol className="list-decimal space-y-1 ps-5 text-[13px]">
           {txt.how.map((x) => (
@@ -1391,16 +1424,29 @@ export function CameraStep(props: StepProps) {
 
 // ─────────────────────────── 8. summary ───────────────────────────
 
-export function SummaryStep({ w, onOk, art, stepTitle }: StepProps & { stepTitle: (id: string) => string }) {
+export function SummaryStep({ w, update, setData, onOk, art, stepTitle }: StepProps & { stepTitle: (id: string) => string }) {
   const { t } = useI18n();
   const { key, connected } = useBoardKey(w);
   const [setup] = useChecklist(connected ? key : null);
-  useEffect(() => onOk(true), [onOk]);
+  // the board is marked ready only when the final check is all green (or the operator confirms by hand)
+  const onReady = useCallback(
+    (ready: boolean) => {
+      onOk(ready);
+      if (w.data.ready !== ready) setData("ready", ready);
+    },
+    [onOk, setData, w.data.ready],
+  );
+  useEffect(() => {
+    if (!connected) onOk(false);
+  }, [connected, onOk]);
   useEffect(() => art(<SummaryArt done={setup?.done ?? 0} total={setup?.items.length ?? 10} />), [art, setup]);
   const left = setup?.items.filter((i) => i.state !== "ok") ?? [];
   return (
     <div className="space-y-4">
       {!connected && <NeedBoard w={w} />}
+      {connected && key && (
+        <FinalReadiness boardKey={key} expect={(w.data.build_commit as string) ?? null} goStep={(step) => update({ step })} onState={onReady} />
+      )}
       {setup && (
         <Panel tone={left.length === 0 ? "ok" : undefined}>
           <div className="mb-1 font-semibold">{left.length === 0 ? t.wizard.summary.allGreen : t.wizard.summary.checklist}</div>

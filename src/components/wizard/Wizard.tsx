@@ -56,7 +56,8 @@ export const STEPS: StepDef[] = [
   { id: "dem", group: "basir", override: true, skip: true },
   { id: "maps", group: "basir", override: true, skip: true },
   { id: "camera", group: "basir", override: true, skip: true },
-  { id: "summary", group: "done", override: false, skip: false },
+  // the final readiness check: finishing needs it all green, or the operator's own confirmation
+  { id: "summary", group: "done", override: true, skip: false },
 ];
 
 const GROUPS: Group[] = ["prep", "flash", "basir", "done"];

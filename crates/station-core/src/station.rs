@@ -38,10 +38,12 @@ const FLEET_PASSWORDS: &str = "fleet-passwords";
 
 mod camera_ops;
 mod maps_ops;
+mod provision_ops;
 mod software_ops;
 mod wizard_ops;
 mod board_ops;
 pub use board_ops::{BoardFound, BoardScan, Identified, SavedPresence};
+pub use provision_ops::{FinalCheck, PathsView};
 pub use software_ops::SoftwarePlan;
 pub use camera_ops::{CameraOptions, CameraReady, HttpReply};
 pub use maps_ops::{Holes, MapCopy, MapScan, MapSide};
@@ -219,6 +221,8 @@ pub struct Station {
     areas: Mutex<crate::areas::Store>,
     /// Root scripts on this computer, by id: the last progress of each.
     root_jobs: Mutex<HashMap<String, crate::rootjob::JobProgress>>,
+    /// The new-board wizard's set-up plans and jobs on boards (camera plugins, builds, switches).
+    provision: Mutex<provision_ops::ProvisionState>,
     events: Arc<dyn Events>,
     secrets: Arc<dyn Secrets>,
     ssh_options: ssh::Options,
@@ -281,6 +285,7 @@ impl Station {
             wizards: Mutex::new(wizards),
             areas: Mutex::new(areas),
             root_jobs: Mutex::new(HashMap::new()),
+            provision: Mutex::new(Default::default()),
             events,
             secrets,
             ssh_options: ssh::Options::default(),

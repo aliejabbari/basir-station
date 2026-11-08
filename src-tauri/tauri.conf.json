@@ -64,7 +64,8 @@
       }
     },
     "resources": {
-      "resources/camera/*": "camera/"
+      "resources/camera/*": "camera/",
+      "resources/board-tools/*": "board-tools/"
     }
   }
 }
