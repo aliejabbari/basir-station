@@ -487,6 +487,8 @@ pub struct FieldView {
     pub frames_loaded: Option<u64>,
     /// The serial-HIL config was written after BASIR started: a restart applies it.
     pub restart_pending: bool,
+    /// MOHAJER is sending to the BASIR that runs now: a restart interrupts a HIL in progress.
+    pub mohajer_live: bool,
     pub datasets: Vec<Dataset>,
     /// The board's datasets are being read now.
     pub datasets_loading: bool,
@@ -555,6 +557,7 @@ pub fn view(r: &ProbeReport, h: Option<&HilDatasets>, mut board: FieldBoard, lin
         basir_runs_it: runs_hil && rt.and_then(|x| x.frames_loaded).is_some() && !restart_pending,
         frames_loaded: if runs_hil { rt.and_then(|x| x.frames_loaded) } else { None },
         restart_pending,
+        mohajer_live: service_active && rt.and_then(|x| x.mohajer_pkts).unwrap_or(0) > 0,
         datasets,
         datasets_loading: false,
         datasets_error: None,

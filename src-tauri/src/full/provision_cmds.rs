@@ -11,7 +11,7 @@ use station_core::provisioner::{BuildPlan, CameraPlan, CameraSoftware, Capture, 
 use station_core::station::{FinalCheck, PathsView};
 use tauri::{AppHandle, Manager, State};
 
-use crate::{AppState, Res};
+use super::{AppState, Res};
 
 /// The board tools that came with the installer.
 fn bundled(app: &AppHandle) -> Option<PathBuf> {

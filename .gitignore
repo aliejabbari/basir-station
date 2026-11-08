@@ -13,3 +13,6 @@ __pycache__/
 /src-tauri/resources/board-tools/*.deb
 /src-tauri/resources/board-tools/*.tar.gz
 /src-tauri/resources/board-tools/SHA256SUMS
+/dist-field
+# BASIR Station HIL: the boards' candidate passwords for a local build (one per line); never committed
+/src-tauri/field_secrets.local

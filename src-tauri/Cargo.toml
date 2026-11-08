@@ -12,8 +12,14 @@ default-run = "basir-station"
 name = "basir_station_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# BASIR Station HIL, the field edition: only its one function is compiled in (src/field.rs). Turned on by
+# `npx tauri build --config src-tauri/tauri.field.conf.json`; without it, the full BASIR Station.
+field = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
 
 [dependencies]
 station-core = { path = "../crates/station-core" }
@@ -31,3 +37,10 @@ tracing-appender = "0.2"
 directories = "6"
 keyring = "4"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+
+# the web view's content-process crash signal (web-process-terminated), from the WebKitGTK crate Tauri uses
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_20"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }

@@ -1,5 +1,5 @@
 import clsx from "clsx";
-import { Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Loader2, Map as MapIcon, Moon, Network, Power, Radar, RefreshCw, RotateCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
+import { Camera, CheckCircle2, FileCog, FolderClock, Info, Languages, Loader2, Map as MapIcon, Moon, Power, Radar, RefreshCw, RotateCw, ShieldAlert, Sun, TriangleAlert, X, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useI18n } from "../i18n";
@@ -7,7 +7,8 @@ import { api } from "../lib/api";
 import { useBoard, useStore, type Page } from "../lib/store";
 import type { BoardNet } from "../lib/types";
 import { BoardPicker } from "./Boards";
-import { Badge, BidiText, IconButton, Mono } from "./ui";
+import { NetBanner, onBoardNet } from "./NetBanner";
+import { Badge, IconButton } from "./ui";
 
 const NAV: { page: Page; icon: ReactNode }[] = [
   { page: "status", icon: <ShieldAlert className="size-[18px]" /> },
@@ -190,12 +191,10 @@ export function PowerBanner() {
 
 /** Boards live on 10.0.0.x behind a wired Ethernet port: a warning (that does not block anything) when no wired
  * Ethernet port of this computer has an address there. Wi-Fi, bridges and VPNs never count. */
-export function onBoardNet(net: BoardNet): boolean {
-  return net.links.some((n) => /^10\.0\.0\.\d+$/.test(n.addr));
-}
+export { onBoardNet } from "./NetBanner";
 
 export function NetworkBanner() {
-  const { t, fill, lang } = useI18n();
+  const { t, lang } = useI18n();
   const platform = useStore((s) => s.appInfo?.platform ?? "");
   const [net, setNet] = useState<BoardNet | null>(null);
   const [hidden, setHidden] = useState(false);
@@ -216,52 +215,7 @@ export function NetworkBanner() {
     };
   }, []);
   if (!net || hidden || onBoardNet(net)) return null;
-  const win = platform.startsWith("windows");
-  const linux = platform.startsWith("linux");
-  const sep = lang === "fa" ? "، " : ", ";
-  const why = (r: string | null) => t.ux.net.why[r ?? "unknown"] ?? r ?? "";
-  const wired = net.ifaces.filter((i) => i.wired || i.why_not === "down");
-  const ports = wired.length ? wired.map((i) => `${i.name} ${i.addrs.length ? i.addrs.join(" ") : t.ux.net.noAddr}${i.wired ? "" : ` (${why(i.why_not)})`}`).join(sep) : t.ux.net.none;
-  const notUsed = net.ifaces.filter((i) => !i.wired && i.why_not !== "down");
-  return (
-    <div className="mb-4 rounded-lg border border-warn/35 bg-warn-soft px-3 py-2.5 text-[13px]" role="status">
-      <div className="flex items-start gap-2">
-        <Network className="mt-0.5 size-4 shrink-0 text-warn" />
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="font-semibold text-warn">
-            <BidiText text={t.ux.net.title} />
-          </div>
-          <div className="text-muted">
-            <BidiText text={t.ux.net.body} />
-          </div>
-          <div>
-            <BidiText text={t.ux.net.fix} />
-          </div>
-          {(linux || !win) && (
-            <div className="text-[12.5px] text-muted">
-              {t.ux.net.linux} <Mono copy>{t.ux.net.linuxCmd}</Mono>
-            </div>
-          )}
-          {(win || !linux) && (
-            <div className="text-[12.5px] text-muted">
-              {t.ux.net.windows} <Mono copy>{t.ux.net.windowsCmd}</Mono>
-            </div>
-          )}
-          <div className="text-[12px] text-dim">
-            <BidiText text={fill(t.ux.net.now, { list: ports })} />
-          </div>
-          {notUsed.length > 0 && (
-            <div className="text-[12px] text-dim">
-              <BidiText text={fill(t.ux.net.notUsed, { list: notUsed.map((i) => `${i.name} (${why(i.why_not)})`).join(sep) })} />
-            </div>
-          )}
-        </div>
-        <IconButton label={t.ux.net.hide} onClick={() => setHidden(true)}>
-          <X className="size-4" />
-        </IconButton>
-      </div>
-    </div>
-  );
+  return <NetBanner net={net} platform={platform} s={t.ux.net} lang={lang} onHide={() => setHidden(true)} />;
 }
 
 export function TopBar() {

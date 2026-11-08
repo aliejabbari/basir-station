@@ -5,12 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:field": "vite --mode field",
     "build": "tsc -b && vite build",
+    "build:field": "tsc -b && vite build --mode field",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "test": "node tools/ui-tests.mjs",
     "tauri": "tauri",
-    "test:region": "esbuild tools/test_region.ts --bundle --platform=node --format=esm --log-level=warning --outfile=dist-test/region.mjs && node dist-test/region.mjs"
+    "test:region": "esbuild tools/test_region.ts --bundle --platform=node --format=esm --log-level=warning --outfile=dist-test/region.mjs && node dist-test/region.mjs",
+    "test:field-bundle": "node tools/field-bundle-test.mjs",
+    "tauri:field": "tauri build --config src-tauri/tauri.field.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

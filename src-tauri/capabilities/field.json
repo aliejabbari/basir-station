@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "field",
+  "description": "BASIR Station HIL's window: no Tauri permission at all (no events, window, path or plugin calls); the page reaches only the field edition's own commands.",
+  "windows": ["main"],
+  "permissions": []
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BASIR Station HIL",
+  "mainBinaryName": "basir-station-hil",
+  "identifier": "ir.basir.station.hil",
+  "build": {
+    "features": ["field"],
+    "beforeDevCommand": "npm run dev:field",
+    "beforeBuildCommand": "npm run build:field",
+    "frontendDist": "../dist-field"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "بصیر استیشن HIL",
+        "width": 1040,
+        "height": 780,
+        "minWidth": 760,
+        "minHeight": 560,
+        "center": true,
+        "resizable": true,
+        "dragDropEnabled": false,
+        "devtools": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "capabilities": ["field"]
+    }
+  },
+  "bundle": {
+    "shortDescription": "Switch the dataset a BASIR board's serial HIL replays",
+    "longDescription": "BASIR Station HIL, the field edition of BASIR Station: it finds the BASIR board on 10.0.0.2, 10.0.0.3 or 10.0.0.4, shows which recorded dataset the board's serial-HIL config replays, and switches it to another dataset on the board, then restarts BASIR. It does nothing else.",
+    "resources": []
+  }
+}

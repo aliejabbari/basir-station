@@ -1,5 +1,7 @@
 // Persian: the station's first language. Short sentences; technical names stay in Latin.
 
+import { netFa } from "./net";
+
 export const fa = {
   app: {
     name: "بصیر استیشن",
@@ -314,28 +316,7 @@ export const fa = {
       advanced: "پیشرفته",
       delete: "کنار گذاشتن ({n})",
     },
-    net: {
-      title: "هیچ درگاه اترنت سیمی این کامپیوتر در شبکهٔ بردهای BASIR (10.0.0.x) نیست",
-      body: "Station بردها را فقط از راه یک درگاه اترنت سیمی که نشانی IPv4 در 10.0.0.x دارد پیدا می‌کند و هرگز از Wi-Fi، پل‌ها، کانتینرها یا VPN استفاده نمی‌کند. چنین درگاهی پیدا نشد، پس جست‌وجویی انجام نمی‌شود.",
-      fix: "روی درگاه اترنت سیمی که با کابل به برد وصل است، نشانی ثابت 10.0.0.1 با ماسک 255.255.255.0 (‎/24) بگذارید و دروازه (gateway) را خالی بگذارید.",
-      linux: "اوبونتو: تنظیمات ← Network ← Wired ← چرخ‌دنده ← IPv4 ← Manual؛ یا در ترمینال:",
-      linuxCmd: "sudo nmcli con mod \"Wired connection 1\" ipv4.method manual ipv4.addresses 10.0.0.1/24 && sudo nmcli con up \"Wired connection 1\"",
-      windows: "ویندوز: Settings ← Network & Internet ← Ethernet ← IP assignment ← Edit ← Manual ← IPv4؛ یا در PowerShell با دسترسی مدیر:",
-      windowsCmd: "New-NetIPAddress -InterfaceAlias \"Ethernet\" -IPAddress 10.0.0.1 -PrefixLength 24",
-      now: "درگاه‌های اترنت سیمی: {list}",
-      none: "هیچ",
-      noAddr: "بدون نشانی IPv4",
-      notUsed: "برای بردها به کار نمی‌رود: {list}",
-      hide: "بستن",
-      why: {
-        wireless: "Wi-Fi",
-        virtual: "مجازی",
-        not_ethernet: "اترنت نیست",
-        loopback: "loopback",
-        down: "کابل وصل نیست یا خاموش است",
-        unknown: "نوعش معلوم نیست",
-      } as Record<string, string>,
-    },
+    net: netFa,
     scan: {
       sshDevice: "دستگاه SSH",
       saved: "ذخیره‌شده",
