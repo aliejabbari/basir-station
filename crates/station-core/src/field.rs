@@ -16,8 +16,11 @@
 //! A frame table with BASIR's `camera_unix` column and the images beside it, on the board (probe section
 //! `hil_datasets`): a folder under `<moj>/data` with `timestamps.txt` and its images, a dataset a config names, a
 //! logger session, or a BASIR run a HIL was made from (`timestamps_hil.txt` and `frames/`). It can be replayed when
-//! a map on the board holds the z18 tile under at least `configs::COVER_REFUSE_PCT` of its track and a DEM on the
-//! board has a value under as much of it: the serial-HIL generation's own rule (`configs::check_coverage`). Its area
+//! its images are beside it and the board has a map and a DEM. The coverage of its track is shown and warned about
+//! (`Dataset::warnings`), not enforced: MOHAJER replays its own navigation in a serial HIL, and a recording without
+//! positions (Hadi's logger sessions) or with garbled ones must still be replayable. The map and DEM written with it
+//! are the most covering (under `configs::COVER_REFUSE_PCT` of the track is warned about), else the serial-HIL
+//! config's own, else the board's first. Its area
 //! (Kashan, Abyek, Varamin, Hadi …) is read from its folder names.
 //!
 //! # The switch
@@ -258,10 +261,14 @@ pub struct Dataset {
     pub format: String,
     pub min_frame_index: String,
     pub serial_full_file: Option<String>,
-    /// Why it cannot be replayed (`unchecked`, `unreadable`, `format`, `no_frames`, `no_images`, `no_track`,
-    /// `no_map`, `map_partial`, `no_dem`, `dem_partial`, `unusual_path`); empty: it can.
+    /// Why it cannot be replayed (`unchecked`, `unreadable`, `format`, `no_frames`, `no_images`, `no_map`: the board
+    /// has no map at all, `no_dem`: no DEM at all, `unusual_path`); empty: it can.
     pub problems: Vec<&'static str>,
     pub usable: bool,
+    /// What it is replayed despite (`no_track`, `no_map`, `map_partial`, `no_dem`, `dem_partial`): the coverage of
+    /// its track was not measured or is short, and the map and DEM written with it are the most covering, else the
+    /// serial-HIL config's own, else the board's first.
+    pub warnings: Vec<&'static str>,
     /// The serial-HIL config names it now.
     pub current: bool,
 }
@@ -310,10 +317,25 @@ fn read_with(r: &ProbeReport, file: &str) -> (String, String) {
     ("new".into(), "0".into())
 }
 
-fn judge(r: &ProbeReport, d: &HilDatasetInfo, now: &Named) -> Dataset {
+/// The map and DEM for a recording without positions, whose coverage cannot be measured: the ones the serial-HIL
+/// config has now when the board still has them, else the board's first.
+fn fallback(h: &HilDatasets, now: &Named) -> (Option<String>, Option<String>) {
+    let tiles = now.tiles.clone().filter(|t| h.maps.iter().any(|m| &m.root == t)).or_else(|| h.maps.first().map(|m| m.root.clone()));
+    let dem = now.dem.clone().filter(|t| h.dems.iter().any(|m| &m.path == t)).or_else(|| h.dems.first().map(|m| m.path.clone()));
+    (tiles, dem)
+}
+
+fn judge(r: &ProbeReport, d: &HilDatasetInfo, now: &Named, h: &HilDatasets) -> Dataset {
     let map = best(&d.maps, now.tiles.as_deref());
     let dem = best(&d.dems, now.dem.as_deref());
+    // MOHAJER replays its own navigation in a serial HIL, so the map's coverage of a recording's track is told, not
+    // enforced: a recording without positions, or whose positions MOHAJER garbled (Hadi Test1: Australia), is still
+    // replayed, with the most covering map and DEM, else the serial-HIL config's own, else the board's first
+    let (fb_tiles, fb_dem) = fallback(h, now);
+    let tiles = map.map(|m| m.0.path.clone()).or(fb_tiles);
+    let dem_p = dem.map(|m| m.0.path.clone()).or(fb_dem);
     let mut problems: Vec<&'static str> = Vec::new();
+    let mut warnings: Vec<&'static str> = Vec::new();
     match d.error.as_deref() {
         Some("budget") => problems.push("unchecked"),
         Some(_) if d.rows == 0 => problems.push("unreadable"),
@@ -329,21 +351,27 @@ fn judge(r: &ProbeReport, d: &HilDatasetInfo, now: &Named) -> Dataset {
         if d.images == 0 {
             problems.push("no_images");
         }
+        if tiles.is_none() {
+            problems.push("no_map");
+        }
+        if dem_p.is_none() {
+            problems.push("no_dem");
+        }
         if !d.has_position {
-            problems.push("no_track");
+            warnings.push("no_track");
         } else {
             match map {
-                None => problems.push("no_map"),
-                Some((_, p)) if p < COVER_REFUSE_PCT => problems.push("map_partial"),
+                None => warnings.push("no_map"),
+                Some((_, p)) if p < COVER_REFUSE_PCT => warnings.push("map_partial"),
                 _ => {}
             }
             match dem {
-                None => problems.push("no_dem"),
-                Some((_, p)) if p < COVER_REFUSE_PCT => problems.push("dem_partial"),
+                None => warnings.push("no_dem"),
+                Some((_, p)) if p < COVER_REFUSE_PCT => warnings.push("dem_partial"),
                 _ => {}
             }
         }
-        let paths = [Some(d.file.as_str()), Some(d.images_dir.as_str()), map.map(|m| m.0.path.as_str()), dem.map(|m| m.0.path.as_str())];
+        let paths = [Some(d.file.as_str()), Some(d.images_dir.as_str()), tiles.as_deref(), dem_p.as_deref()];
         if paths.iter().flatten().any(|p| actions::safe_path(p).is_err()) {
             problems.push("unusual_path");
         }
@@ -367,8 +395,9 @@ fn judge(r: &ProbeReport, d: &HilDatasetInfo, now: &Named) -> Dataset {
             (Some(a), Some(b)) if b >= a => Some(b - a),
             _ => None,
         },
-        tiles_root: map.map(|m| m.0.path.clone()),
-        dem_path: dem.map(|m| m.0.path.clone()),
+        tiles_root: tiles,
+        dem_path: dem_p,
+        warnings,
         map_pct: map.map(|m| (m.1 * 10.0).round() / 10.0),
         dem_pct: dem.map(|m| (m.1 * 10.0).round() / 10.0),
         format,
@@ -384,7 +413,7 @@ fn judge(r: &ProbeReport, d: &HilDatasetInfo, now: &Named) -> Dataset {
 /// (`r`, for the serial-HIL config's keys): the replayable ones first, each group by area and name.
 pub fn datasets_of(r: &ProbeReport, h: &HilDatasets) -> Vec<Dataset> {
     let now = named(r);
-    let mut v: Vec<Dataset> = h.datasets.iter().map(|d| judge(r, d, &now)).collect();
+    let mut v: Vec<Dataset> = h.datasets.iter().map(|d| judge(r, d, &now, h)).collect();
     v.sort_by(|a, b| {
         (!a.usable, a.area.as_ref().map(|x| x.en.clone()).unwrap_or_else(|| "~".into()), a.name.clone()).cmp(&(!b.usable, b.area.as_ref().map(|x| x.en.clone()).unwrap_or_else(|| "~".into()), b.name.clone()))
     });
@@ -802,9 +831,16 @@ mod tests {
         }
     }
 
+    fn board_maps(m: &str) -> (Vec<crate::model::HilMapInfo>, Vec<crate::model::HilDemInfo>) {
+        let map = |r: String| crate::model::HilMapInfo { root: r, named: true, zooms: vec![18], ..Default::default() };
+        let dem = |p: String| crate::model::HilDemInfo { path: p, named: true, ..Default::default() };
+        (vec![map(format!("{m}/kashan")), map(format!("{m}/Sattlite/merged_all"))], vec![dem(format!("{m}/DEM/esfahan.tif")), dem(format!("{m}/DEM/hadi.tif")), dem(format!("{m}/DEM/abyek.tif"))])
+    }
+
     #[test]
-    fn a_dataset_is_replayable_only_with_a_map_and_a_dem_under_its_track() {
+    fn a_dataset_is_replayable_with_its_images_and_a_map_and_dem_on_the_board() {
         let m = "/home/vns/Desktop/moj/data/map";
+        let (maps, dems) = board_maps(m);
         let h = HilDatasets {
             datasets: vec![
                 info("Kashan_2", &[(&format!("{m}/kashan"), 100), (&format!("{m}/Sattlite/merged_all"), 100)], &[(&format!("{m}/DEM/esfahan.tif"), 25)]),
@@ -816,22 +852,48 @@ mod tests {
                 HilDatasetInfo { error: Some("budget".into()), rows: 0, ..info("Late_1", &[], &[]) },
                 HilDatasetInfo { has_position: false, ..info("Blind_1", &[], &[]) },
             ],
-            ..Default::default()
+            maps,
+            dems,
         };
         let v = datasets_of(&ProbeReport::default(), &h);
         let by = |n: &str| v.iter().find(|d| d.name == n).unwrap();
         let k = by("Kashan_2");
-        assert!(k.usable && k.problems.is_empty(), "{k:?}");
+        assert!(k.usable && k.problems.is_empty() && k.warnings.is_empty(), "{k:?}");
         assert_eq!((k.tiles_root.as_deref(), k.dem_path.as_deref()), (Some(format!("{m}/kashan").as_str()), Some(format!("{m}/DEM/esfahan.tif").as_str())), "on a tie, the shorter path");
         assert_eq!((k.map_pct, k.dem_pct, k.frames, k.duration_s, k.format.as_str(), k.min_frame_index.as_str()), (Some(100.0), Some(100.0), 60, Some(12.0), "new", "0"));
         assert_eq!(k.area.as_ref().map(|a| a.en.as_str()), Some("Kashan"));
-        assert_eq!(by("Varamin_3").problems, vec!["no_dem"], "a missing DEM is refused");
-        assert_eq!(by("Hadi_1").problems, vec!["no_map"], "a missing map is refused");
-        assert_eq!(by("Abyek_1").problems, vec!["map_partial", "dem_partial"], "85 % of the track under the map, 80 % under the DEM: both miss too much");
+        // short coverage is told, not refused: the board's first map or DEM goes with it
+        let w = |n: &str| (by(n).usable, by(n).warnings.clone());
+        assert_eq!(w("Varamin_3"), (true, vec!["no_dem"]));
+        assert_eq!(by("Varamin_3").dem_path.as_deref(), Some(format!("{m}/DEM/esfahan.tif").as_str()));
+        assert_eq!(w("Hadi_1"), (true, vec!["no_map"]));
+        assert_eq!(by("Hadi_1").tiles_root.as_deref(), Some(format!("{m}/kashan").as_str()));
+        assert_eq!(w("Abyek_1"), (true, vec!["map_partial", "dem_partial"]), "85 % of the track under the map, 80 % under the DEM");
+        assert_eq!(w("Blind_1"), (true, vec!["no_track"]));
         assert_eq!(by("Empty_1").problems, vec!["no_images"]);
         assert_eq!(by("Old_1").problems, vec!["format"]);
         assert_eq!(by("Late_1").problems, vec!["unchecked"]);
-        assert_eq!(by("Blind_1").problems, vec!["no_track"]);
-        assert!(v[0].usable && v[1..].iter().all(|d| !d.usable), "the replayable ones first");
+        assert!(v[..5].iter().all(|d| d.usable) && v[5..].iter().all(|d| !d.usable), "the replayable ones first");
+        // a board with no map and no DEM at all replays nothing
+        let bare = HilDatasets { datasets: h.datasets.clone(), ..Default::default() };
+        let v = datasets_of(&ProbeReport::default(), &bare);
+        assert_eq!(v.iter().find(|d| d.name == "Blind_1").unwrap().problems, vec!["no_map", "no_dem"]);
+    }
+
+    #[test]
+    fn a_recording_without_positions_is_replayed_with_the_configs_map_and_dem() {
+        // Hadi's logger sessions: MOHAJER sent no position, so the coverage cannot be measured; MOHAJER replays its
+        // own navigation in the serial HIL, so the recording is replayed with the map and DEM the config has now
+        let m = "/home/vns/Desktop/moj/data/map";
+        let (maps, dems) = board_maps(m);
+        let h = HilDatasets { datasets: vec![HilDatasetInfo { has_position: false, ..info("Hadi_1", &[], &[]) }], maps, dems };
+        let now = Named { file: None, tiles: Some(format!("{m}/Sattlite/merged_all")), dem: Some(format!("{m}/DEM/hadi.tif")) };
+        let d = judge(&ProbeReport::default(), &h.datasets[0], &now, &h);
+        assert!(d.usable && d.warnings == vec!["no_track"], "{d:?}");
+        assert_eq!((d.tiles_root.as_deref(), d.dem_path.as_deref(), d.map_pct), (Some(format!("{m}/Sattlite/merged_all").as_str()), Some(format!("{m}/DEM/hadi.tif").as_str()), None));
+        // the config's map is not on the board: the board's first
+        let d = judge(&ProbeReport::default(), &h.datasets[0], &Named { tiles: Some("/gone".into()), ..Named::default() }, &h);
+        assert!(d.usable);
+        assert_eq!((d.tiles_root.as_deref(), d.dem_path.as_deref()), (Some(format!("{m}/kashan").as_str()), Some(format!("{m}/DEM/esfahan.tif").as_str())));
     }
 }

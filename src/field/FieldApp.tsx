@@ -222,6 +222,16 @@ function DatasetRow({ d, s, f, lang, chosen, selectable, locked, onPick }: { d: 
               {s.dem}: {d.dem_pct != null ? f.pct(d.dem_pct) : "—"}
             </span>
           </div>
+          {d.usable && d.warnings.length > 0 && (
+            <ul className="mt-1 space-y-0.5 text-[12.5px] text-warn">
+              {d.warnings.map((p) => (
+                <li key={p} className="flex items-center gap-1.5">
+                  <CircleAlert className="size-3.5 shrink-0" />
+                  <BidiText text={s.warning[p] ?? p} />
+                </li>
+              ))}
+            </ul>
+          )}
           {!d.usable && (
             <ul className="mt-1 space-y-0.5 text-[12.5px] text-crit">
               {d.problems.map((p) => (

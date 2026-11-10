@@ -37,6 +37,7 @@ function ds(name: string, area: [string, string] | null, over: Partial<Dataset> 
     serial_full_file: null,
     problems: [],
     usable: true,
+    warnings: [],
     current: false,
     ...over,
   };
@@ -47,8 +48,9 @@ function datasets(): Dataset[] {
     ds("Kashan_2", ["Kashan", "کاشان"], { frames: 14_212, images: 14_212, duration_s: 1_421, tiles_root: `${M}/data/map/kashan` }),
     ds("Abyek_1", ["Abyek", "آبیک"], { frames: 9_876, images: 9_876, duration_s: 987, dem_path: `${M}/data/map/DEM/tehran_abyek_dem.tif` }),
     ds("15_2023-11-21_20-57-20", null, { frames: 31_340, images: 31_312, duration_s: 3_134, dem_path: `${M}/data/map/DEM/tehran_abyek_dem.tif`, serial_full_file: "/home/vns/Camera_logger/15_2023-11-21_20-57-20/serial_full.txt" }),
-    ds("Varamin_3", ["Varamin", "ورامین"], { dem_path: null, dem_pct: null, problems: ["no_dem"], usable: false }),
-    ds("Hadi_1", ["Hadi", "هادی"], { tiles_root: null, map_pct: null, problems: ["no_map"], usable: false }),
+    ds("Varamin_3", ["Varamin", "ورامین"], { dem_pct: null, warnings: ["no_dem"] }),
+    ds("Hadi_1", ["Hadi", "هادی"], { map_pct: null, dem_pct: null, warnings: ["no_track"] }),
+    ds("mostafalogger_rgb_full", null, { images: 0, problems: ["no_images"], usable: false }),
   ];
 }
 

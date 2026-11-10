@@ -76,6 +76,8 @@ export interface Dataset {
   serial_full_file: string | null;
   problems: Problem[];
   usable: boolean;
+  /** What it is replayed despite: its track's coverage was not measured (no_track) or is short. */
+  warnings: Problem[];
   current: boolean;
 }
 

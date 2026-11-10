@@ -1969,6 +1969,20 @@ def tile_xy(lat, lon, zoom=18):
             int((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n))
 
 
+def copy_of_a_dataset(p):
+    """A frame table without images that only shadows a dataset: the copy of a session's table one folder up
+    (varamin1/timestamps.txt above varamin1/5_…/timestamps.txt and its images), or a session's own sub-stream
+    (the ir/ folder of a logger session whose thermal images were not copied). Such a table is not listed."""
+    up = os.path.dirname(p)
+    if any(isfile(up + "/" + t) for t in HIL_TABLES):
+        return True
+    for n in listdir(p):
+        c = p + "/" + n
+        if isdir(c) and any(isfile(c + "/" + t) for t in HIL_TABLES) and image_count(c):
+            return True
+    return False
+
+
 def hil_datasets(build_report, data_report, runs_report, only=None):
     """Every dataset a serial-HIL config can replay on this board, each with the maps and DEMs under its track.
 
@@ -2013,7 +2027,10 @@ def hil_datasets(build_report, data_report, runs_report, only=None):
                     nxt.append(p)
                     for t in HIL_TABLES:
                         if isfile(p + "/" + t):
-                            add(p + "/" + t, p + "/frames" if isdir(p + "/frames") and not image_count(p) else p, "data")
+                            images = p + "/frames" if isdir(p + "/frames") and not image_count(p) else p
+                            if not image_count(images) and copy_of_a_dataset(p):
+                                continue
+                            add(p + "/" + t, images, "data")
             level = nxt
     for root in runs_report or []:
         for e in root.get("runs", []):

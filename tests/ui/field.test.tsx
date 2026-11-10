@@ -67,12 +67,14 @@ test("it finds the board by itself and shows it, its dataset and the list", asyn
   assert.ok(cur.includes("کاشان") && cur.includes("Kashan_2") && cur.includes("۱۴٬۲۱۲"), cur);
   assert.ok($("[data-section=basir]")!.textContent!.includes("BASIR همین داده را اجرا می‌کند"), "BASIR runs it");
   const rows = [...document.querySelectorAll("[data-dataset]")].map((r) => r.getAttribute("data-dataset"));
-  assert.deepEqual(rows, ["Kashan_2", "Abyek_1", "15_2023-11-21_20-57-20", "Varamin_3", "Hadi_1"]);
+  assert.deepEqual(rows, ["Kashan_2", "Abyek_1", "15_2023-11-21_20-57-20", "Varamin_3", "Hadi_1", "mostafalogger_rgb_full"]);
   const radio = (n: string) => $<HTMLInputElement>(`[data-dataset="${n}"] input[type=radio]`)!;
   assert.ok(!radio("Abyek_1").disabled && radio("Kashan_2").disabled, "the current one is not offered");
-  assert.ok(radio("Varamin_3").disabled && radio("Hadi_1").disabled, "a dataset with no DEM or no map cannot be chosen");
-  assert.ok($('[data-dataset="Varamin_3"]')!.textContent!.includes(fa.problem.no_dem));
-  assert.ok($('[data-dataset="Hadi_1"]')!.textContent!.includes(fa.problem.no_map));
+  assert.ok(!radio("Varamin_3").disabled && !radio("Hadi_1").disabled, "short coverage or no positions: still chosen, with a warning");
+  assert.ok($('[data-dataset="Varamin_3"]')!.textContent!.includes(fa.warning.no_dem));
+  assert.ok($('[data-dataset="Hadi_1"]')!.textContent!.includes(fa.warning.no_track));
+  assert.ok(radio("mostafalogger_rgb_full").disabled, "a table without images cannot be replayed");
+  assert.ok($('[data-dataset="mostafalogger_rgb_full"]')!.textContent!.includes(fa.problem.no_images));
   assert.ok(button(fa.switch)!.disabled, "nothing chosen yet");
   assert.ok(text().includes(fa.pickOne));
   await p.close();
