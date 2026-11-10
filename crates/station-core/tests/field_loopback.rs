@@ -278,8 +278,10 @@ async fn the_datasets_on_the_board_each_with_its_map_and_dem() {
     assert_eq!((abyek.tiles_root.as_deref(), abyek.dem_path.as_deref()), (Some(format!("{M}/data/map/Sattlite/merged_all").as_str()), Some(format!("{M}/data/map/DEM/tehran_abyek_dem.tif").as_str())));
     assert_eq!((abyek.map_pct, abyek.dem_pct, abyek.frames, abyek.images), (Some(100.0), Some(100.0), 60, 30));
     assert_eq!(abyek.area.as_ref().and_then(|a| a.fa.as_deref()), Some("آبیک"));
-    assert_eq!(by("Varamin_3").problems, vec!["no_dem"], "no DEM under Varamin: refused");
-    assert_eq!(by("Hadi_1").problems, vec!["no_map"], "no map under Hadi: refused");
+    // short coverage is a warning, not a refusal: MOHAJER replays its own navigation in a serial HIL
+    let (varamin, hadi) = (by("Varamin_3"), by("Hadi_1"));
+    assert!(varamin.usable && varamin.warnings == vec!["no_dem"], "no DEM under Varamin: warned, {varamin:?}");
+    assert!(hadi.usable && hadi.warnings == vec!["no_map"], "no map under Hadi: warned, {hadi:?}");
     let empty = by("Empty_1");
     assert!(!empty.usable && empty.problems[0] == "no_images", "{:?}", empty.problems);
     let session = by("15_2023-11-21_20-57-20");
@@ -301,8 +303,8 @@ async fn a_switch_writes_the_data_source_keys_only_keeps_the_old_text_and_restar
     let req = |d: &field::Dataset| SwitchRequest { data_file: d.id.clone(), tiles_root: d.tiles_root.clone(), dem_path: d.dem_path.clone() };
 
     // refused, nothing written: a dataset BASIR cannot replay, one not on the list, a map the list did not show
-    let varamin = v.datasets.iter().find(|d| d.name == "Varamin_3").unwrap();
-    assert_eq!(st.field_switch(req(varamin)).await.unwrap_err().code(), "field.dataset_unusable");
+    let empty = v.datasets.iter().find(|d| d.name == "Empty_1").unwrap();
+    assert_eq!(st.field_switch(req(empty)).await.unwrap_err().code(), "field.dataset_unusable");
     assert_eq!(st.field_switch(SwitchRequest { data_file: format!("{M}/data/nowhere/timestamps.txt"), ..Default::default() }).await.unwrap_err().code(), "field.dataset_unknown");
     let wrong = SwitchRequest { tiles_root: Some(format!("{M}/data/map/kashan")), ..req(&abyek) };
     assert_eq!(st.field_switch(wrong).await.unwrap_err().code(), "field.board_changed");
