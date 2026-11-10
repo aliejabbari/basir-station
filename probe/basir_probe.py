@@ -2060,6 +2060,16 @@ def hil_datasets(build_report, data_report, runs_report, only=None):
         dems.append({"path": p, "named": p in named_dems, "geo": g,
                      "box": [g["lat0"] - g["height"] * g["dy"], g["lat0"], g["lon0"], g["lon0"] + g["width"] * g["dx"]] if g else None})
     out = []
+    # one dataset reached by two paths (a clean-name link beside a folder whose name has spaces or brackets, which
+    # the station refuses to write into a config): listed once, the config's own path first, else the plain one
+    plain = re.compile(r"^[A-Za-z0-9/._+@-]+$")
+    by_real = {}
+    for c in cands:
+        k = realpath(c[0]) or c[0]
+        o = by_real.get(k)
+        if o is None or (o[2] != "config" and (c[2] == "config" or (not plain.match(o[0]) and plain.match(c[0])))):
+            by_real[k] = c
+    cands = [c for c in cands if by_real.get(realpath(c[0]) or c[0]) is c]
     for f, images, kind in cands:
         e = {"file": f, "images_dir": images, "kind": kind, "name": os.path.basename(os.path.dirname(f)),
              "rows": 0, "images": 0, "t0": None, "t1": None, "has_position": False, "columns": None,

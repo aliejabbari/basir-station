@@ -217,6 +217,18 @@ class HilDatasets(unittest.TestCase):
             (M + "/data/map/DEM/esfahan.tif", True, True), (M + "/data/map/DEM/hadi.tif", False, True), (M + "/data/map/DEM/tehran_abyek_dem.tif", False, True)])
         self.assertTrue(all("geo" not in d for d in r["dems"]))
 
+    def test_a_dataset_behind_a_clean_link_is_listed_once(self):
+        # vns-desktop: Qods1(varamin)/5_…, and the link Varamin_Qods1 to it that the station can write into a config
+        M = self.fb.M
+        real = bp.P(M + "/data/Qods1(varamin)")
+        import shutil
+        shutil.copytree(bp.P(M + "/data/Abyek_1"), real + "/5_2026-04-29_10-33-25")
+        os.symlink("Qods1(varamin)/5_2026-04-29_10-33-25", bp.P(M + "/data/Varamin_Qods1"))
+        files = [d["file"] for d in self.report()["datasets"]]
+        self.assertIn(M + "/data/Varamin_Qods1/timestamps.txt", files)
+        self.assertNotIn(M + "/data/Qods1(varamin)/5_2026-04-29_10-33-25/timestamps.txt", files)
+        self.assertIn(M + "/data/Abyek_1/timestamps.txt", files, "a copy is another dataset")
+
     def test_one_table_only_and_a_table_bp_cannot_replay(self):
         M = self.fb.M
         r = self.report({M + "/data/Abyek_1/timestamps.txt"})
