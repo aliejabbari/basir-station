@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BASIR Station",
   "mainBinaryName": "basir-station",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "identifier": "ir.basir.station",
   "build": {
     "beforeDevCommand": "npm run dev",
