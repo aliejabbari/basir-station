@@ -149,6 +149,24 @@ class TwoConfigs(unittest.TestCase):
         self.assertEqual((c["points"] > 0, c["under"]), (True, 0), "no tiles there")
         self.assertIn("error", bp.analyze_run(self.M + "/data/Kashan_2/frame_000001.jpg"))
 
+    def test_garbled_rows_do_not_spoil_a_track(self):
+        # the Kashan logger table: radians, with a dozen rows the serial link garbled (1e34, 1e29, a column
+        # shifted by one); before, the largest |lat| made the whole route read as degrees and no map was found
+        rows = ["frame_index\tcamera_unix\tmatchbox_frame_counter\tfus_lat\tfus_lon\tfus_alt"]
+        for i in range(200):
+            rows.append("%d\t%.1f\t%d\t%.6f\t%.6f\t1650" % (i, 1049.0 + i * 0.1, 162646 + 10 * i, 0.5917 + i * 1e-6, 0.8997))
+        rows[50] = "49\t1053.9\t163136\t1.835202e+29\t0.000052\t1650"
+        rows[90] = "89\t1057.9\t163536\t0.900030\t1485.887939\t1650"
+        rows[120] = "119\t1060.9\t163836\t-1.552816e+34\t-3.076167\t1650"
+        rows[150] = "149\t1063.9\t164136\t0.900639\t0.591700\t1650"
+        self.put(self.M + "/data/garbled/timestamps.txt", "\n".join(rows) + "\n")
+        a = bp.analyze_run(self.M + "/data/garbled/timestamps.txt", keep_track=100)
+        self.assertEqual((a["rows"], a["nav"]), (200, 196))
+        self.assertAlmostEqual(a["lat_lo"], 33.90, places=1)
+        self.assertAlmostEqual(a["lat_hi"], 33.91, places=1)
+        self.assertAlmostEqual(a["lon_hi"], 51.55, places=1)
+        self.assertTrue(all(33.8 < la < 34.0 and 51.5 < lo < 51.6 for la, lo in a["track"]))
+
 
 class HilDatasets(unittest.TestCase):
     """BASIR Station HIL lists the datasets a serial-HIL config can replay: a frame table with its images, and

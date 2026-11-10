@@ -1717,13 +1717,24 @@ def analyze_run(d, keep_track=0):
     if fcs:
         r["fc_lo"], r["fc_hi"] = min(fcs), max(fcs)
     pos = [x for x in rows if x[2] and abs(x[2]) > 1e-9 and x[3] is not None]
+    if pos:
+        # radians in some logs, degrees in others (fus_units=auto): the median says which, so that a few rows the
+        # serial link garbled (1e34, or a column shifted by one) cannot turn a whole route into degrees. Those rows
+        # are dropped: a position outside the globe, or more than 5 degrees from the route's median.
+        mid = sorted(abs(x[2]) for x in pos)[len(pos) // 2]
+        as_rad = mid < 3.2
+        lim_la, lim_lo = (math.pi / 2, math.pi) if as_rad else (90.0, 180.0)
+        pos = [x for x in pos if abs(x[2]) <= lim_la and abs(x[3]) <= lim_lo]
+        if pos:
+            mla = to_deg(sorted(x[2] for x in pos)[len(pos) // 2], as_rad)
+            mlo = to_deg(sorted(x[3] for x in pos)[len(pos) // 2], as_rad)
+            pos = [x for x in pos if abs(to_deg(x[2], as_rad) - mla) <= 5.0 and abs(to_deg(x[3], as_rad) - mlo) <= 5.0]
     r["nav"] = len(pos)
     if pos:
         srcs = {}
         for x in pos:
             srcs[x[8]] = srcs.get(x[8], 0) + 1
         r["pos_source"] = max(srcs, key=srcs.get)
-        as_rad = max(abs(x[2]) for x in pos) < 3.2     # radians in some logs, degrees in others (fus_units=auto)
         lats = [to_deg(x[2], as_rad) for x in pos]
         lons = [to_deg(x[3], as_rad) for x in pos]
         r["lat_lo"], r["lat_hi"], r["lon_lo"], r["lon_hi"] = min(lats), max(lats), min(lons), max(lons)
