@@ -281,6 +281,29 @@ impl Station {
         self.field_state().await.ok_or_else(|| Error::NotConnected(FIELD_KEY.into()))
     }
 
+    /// Only the current Flight process's read-only frame index is eligible.
+    pub async fn field_frame(&self, previous: &str) -> Result<serde_json::Value> {
+        let b = self.board(FIELD_KEY).await?;
+        let session = match &*b.link.lock().await {
+            Link::Ssh { session, .. } => session.clone(),
+            _ => return Ok(serde_json::Value::Null),
+        };
+        let flight = {
+            let data = b.data.lock().await;
+            let Some(report) = &data.merged else { return Ok(serde_json::Value::Null) };
+            if field::mode(report).0 != field::Mode::Flight {
+                return Ok(serde_json::Value::Null);
+            }
+            configs::board_roles(report).and_then(|r| r.flight).map(|f| f.path)
+        };
+        let Some(path) = flight else { return Ok(serde_json::Value::Null) };
+        if previous.len() > 256 { return Ok(serde_json::Value::Null); }
+        let cmd = format!("python3 -B - {} {}", ssh::shell_quote(&path), ssh::shell_quote(previous));
+        let script = include_bytes!("../../../../probe/field_frame.py");
+        let reply = session.exec(&cmd, Some(script), Duration::from_secs(6)).await?;
+        serde_json::from_slice(&reply.stdout).map_err(|e| Error::Other(e.to_string()))
+    }
+
     /// Let the board go (back to searching).
     pub async fn field_disconnect(&self) {
         self.disconnect(FIELD_KEY).await;

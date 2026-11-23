@@ -115,10 +115,9 @@ test("without a wired 10.0.0.x port it shows the station's banner and searches n
 
 test("a board on its flight config is shown read-only: no list to choose from, no button", async () => {
   const p = await open("flight");
-  const ro = $("[data-section=read-only]");
-  assert.ok(ro && ro.textContent!.includes("کانفیگ پرواز") && ro.textContent!.includes("serial_hil_imx_flight.cfg"), text());
-  assert.ok(!$("[data-section=switch]") && !document.querySelector("input[type=radio]"), "nothing to switch");
-  assert.ok($("[data-section=current]")!.textContent!.includes("Kashan_2"), "what the serial-HIL config names is still shown");
+  assert.ok($("[data-section=flight-camera]")!.textContent!.includes("INS"), text());
+  assert.ok(!$("[data-section=switch]") && !$("[data-section=current]") && !document.querySelector("input[type=radio]"));
+  assert.ok(!text().includes("Kashan_2"), "flight only shows the camera check");
   await p.close();
 });
 

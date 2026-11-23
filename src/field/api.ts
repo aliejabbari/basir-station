@@ -5,6 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type { BoardNet, ErrorInfo, FieldInfo, FieldSearch, FieldView, SwitchOutcome, SwitchRequest } from "./types";
 
+export interface RecordedFrame { source: string; cursor: string; jpeg: string | null }
+
 export interface FieldBackend {
   readonly kind: "tauri" | "demo";
   info(): Promise<FieldInfo>;
@@ -16,6 +18,7 @@ export interface FieldBackend {
   refresh(): Promise<FieldView>;
   /** The one function: the serial-HIL config onto this dataset, then BASIR restarted. */
   switchTo(req: SwitchRequest): Promise<SwitchOutcome>;
+  frame?(previous: string): Promise<RecordedFrame | null>;
   disconnect(): Promise<void>;
 }
 
@@ -41,6 +44,9 @@ class TauriField implements FieldBackend {
   }
   switchTo(request: SwitchRequest) {
     return invoke<SwitchOutcome>("field_switch", { request });
+  }
+  frame(previous: string) {
+    return invoke<RecordedFrame | null>("field_frame", { previous });
   }
   disconnect() {
     return invoke<void>("field_disconnect");

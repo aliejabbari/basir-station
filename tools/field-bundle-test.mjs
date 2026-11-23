@@ -42,7 +42,7 @@ assert.ok(pages.length >= 6 && pages.every((p) => !fromSrc.includes(p)), "a page
 
 // the commands it can call
 const js = readdirSync(join(out, "assets")).filter((f) => f.endsWith(".js")).map((f) => readFileSync(join(out, "assets", f), "utf8")).join("\n");
-const field = ["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_disconnect"];
+const field = ["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_frame", "field_disconnect"];
 for (const c of field) assert.ok(js.includes(`"${c}"`), `the field page does not call ${c}`);
 const full = [];
 for (const f of ["src-tauri/src/full.rs", "src-tauri/src/full/provision_cmds.rs"]) {

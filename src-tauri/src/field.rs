@@ -135,6 +135,11 @@ async fn field_switch(s: State<'_, FieldApp>, request: SwitchRequest) -> Res<Swi
 }
 
 #[tauri::command]
+async fn field_frame(s: State<'_, FieldApp>, previous: String) -> Res<serde_json::Value> {
+    s.station.field_frame(&previous).await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn field_disconnect(s: State<'_, FieldApp>) -> Res<()> {
     s.station.field_disconnect().await;
     Ok(())
@@ -143,7 +148,7 @@ async fn field_disconnect(s: State<'_, FieldApp>) -> Res<()> {
 /// Every command of the field edition, in one place: the handler and the list the tests check come from it.
 macro_rules! field_commands {
     ($then:ident) => {
-        $then!(field_info, field_net, field_search, field_connect, field_state, field_refresh, field_switch, field_disconnect)
+        $then!(field_info, field_net, field_search, field_connect, field_state, field_refresh, field_switch, field_frame, field_disconnect)
     };
 }
 
@@ -257,7 +262,7 @@ mod tests {
 
     #[test]
     fn the_field_build_registers_its_commands_and_nothing_else() {
-        assert_eq!(FIELD_COMMANDS, &["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_disconnect"]);
+        assert_eq!(FIELD_COMMANDS, &["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_frame", "field_disconnect"]);
         // the edition's own identity, from the feature alone (build.rs puts tauri.field.conf.json over the base)
         let ctx = field_context::<MockRuntime>();
         let c = ctx.config();

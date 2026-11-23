@@ -373,6 +373,63 @@ function Result({ out, s, f, onClose }: { out: SwitchOutcome; s: FieldStrings; f
   );
 }
 
+function FlightCamera({ online, s }: { online: boolean; s: FieldStrings }) {
+  const [image, setImage] = useState<string | null>(null);
+  useEffect(() => {
+    setImage(null);
+    if (!online || !field.frame) return;
+    let gone = false;
+    let cursor = "";
+    let timer: number;
+    let expiry: number;
+    const poll = async () => {
+      try {
+        const frame = await field.frame!(cursor);
+        if (gone) return;
+        if (!frame || (cursor && !cursor.startsWith(frame.source + ":"))) setImage(null);
+        cursor = frame?.cursor ?? "";
+        if (frame?.jpeg) {
+          setImage("data:image/jpeg;base64," + frame.jpeg);
+          window.clearTimeout(expiry);
+          expiry = window.setTimeout(() => setImage(null), 6500);
+        }
+      } catch {
+        if (gone) return;
+        cursor = "";
+        setImage(null);
+      }
+      if (!gone) timer = window.setTimeout(() => void poll(), 1200);
+    };
+    void poll();
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+      window.clearTimeout(expiry);
+    };
+  }, [online]);
+  return <Card title={s.camera}>
+    <div data-section="flight-camera">
+      <p className="mb-3 text-sm">{s.ins}</p>
+      {online && image ? <img src={image} alt={s.camera} className="mx-auto max-h-[65vh] max-w-full object-contain" />
+        : <p role="status" className="text-muted">{s.noFrame}</p>}
+    </div>
+  </Card>;
+}
+
+function LoginHelp({ b, s }: { b: FieldBoard; s: FieldStrings }) {
+  const auth = b.error?.code === "field.login_refused" || b.error?.code === "field.no_credentials";
+  return <div data-state="refused" className="text-start text-sm text-warn">
+    <BidiText text={auth ? fill(s.refused, { ip: b.ip }) : b.ip + " · " + (b.error ? errorText(b.error, s) : s.noFrame)} />
+    {auth && <details><summary>{s.sshHelp}</summary>
+      <p>{s.testLogin}</p><code dir="ltr">ssh vns@{b.ip}</code>
+      <p>{s.keyHelp}</p>
+      <code dir="ltr">ssh-keygen -t ed25519</code>
+      <p>{s.publicKey}</p>
+      <code dir="ltr">{'Get-Content "$env:USERPROFILE\\.ssh\\id_ed25519.pub"'}</code>
+    </details>}
+  </div>;
+}
+
 function Searching({ s, hosts, refused, onNow, sep, noLink }: { s: FieldStrings; hosts: string[]; refused: FieldBoard[]; onNow: () => void; sep: string; noLink: boolean }) {
   return (
     <Card>
@@ -383,9 +440,7 @@ function Searching({ s, hosts, refused, onNow, sep, noLink }: { s: FieldStrings;
         </div>
         <p className="max-w-md text-[13px] text-muted">{s.searchingHint}</p>
         {refused.map((b) => (
-          <p key={b.ip} className="max-w-md text-[12.5px] text-warn" data-state="refused">
-            <BidiText text={fill(s.refused, { ip: b.ip })} />
-          </p>
+          <LoginHelp key={b.ip} b={b} s={s} />
         ))}
         <Button size="sm" icon={<Search className="size-3.5" />} onClick={onNow}>
           {s.searchNow}
@@ -408,7 +463,7 @@ function Pick({ s, boards, onPick, onAgain }: { s: FieldStrings; boards: FieldBo
               <div className="text-[12.5px] text-muted">
                 {s.serial}: <Mono text={b.serial} /> · {s.ip}: <Mono text={b.ip} />
               </div>
-              {b.error && <div className="text-[12.5px] text-warn">{errorText(b.error, s)}</div>}
+              {b.error && <div className="text-[12.5px] text-warn"><LoginHelp b={b} s={s} /></div>}
             </div>
             <Button size="sm" variant="primary" disabled={!b.auth} onClick={() => onPick(b.ip)}>
               {s.pick}
@@ -614,12 +669,14 @@ export default function FieldApp() {
         {phase.kind === "connected" && view && (
           <div className="space-y-4" data-state="connected">
             <BoardCard v={view} s={s} onRefresh={() => void refresh()} onLeave={() => void leave()} busy={op.kind === "switching"} />
+            {view.mode === "flight" ? <FlightCamera key={view.board.ip} online={view.link === "connected" && view.service_active} s={s} /> : <>
             <CurrentCard v={view} s={s} f={f} lang={lang} />
             <DatasetsCard v={view} s={s} f={f} lang={lang} chosen={chosen} busy={op.kind === "switching"} onPick={(id) => {
               setChosen(id);
               if (op.kind !== "switching") setOp({ kind: "idle" });
             }} />
             <SwitchBar v={view} s={s} f={f} lang={lang} chosen={chosenDs} op={op} setOp={setOp} onSwitch={(d) => void doSwitch(d)} />
+            </>}
           </div>
         )}
         <footer className="pt-2 text-center text-[11.5px] text-dim">
