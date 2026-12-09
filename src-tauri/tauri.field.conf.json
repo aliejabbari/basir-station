@@ -30,8 +30,8 @@
     }
   },
   "bundle": {
-    "shortDescription": "Switch the dataset a BASIR board's serial HIL replays",
-    "longDescription": "BASIR Station HIL, the field edition of BASIR Station: it finds the BASIR board on 10.0.0.2, 10.0.0.3 or 10.0.0.4, shows which recorded dataset the board's serial-HIL config replays, and switches it to another dataset on the board, then restarts BASIR. It does nothing else.",
+    "shortDescription": "Switch serial HIL datasets and test Poori serial communication",
+    "longDescription": "BASIR Station HIL, the field edition of BASIR Station: it finds the BASIR board on 10.0.0.2, 10.0.0.3 or 10.0.0.4, shows which recorded dataset the board's serial-HIL config replays, and switches it to another dataset on the board, then restarts BASIR. It also sends and receives Poori packets through a local serial port for bench testing.",
     "resources": []
   }
 }

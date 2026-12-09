@@ -3,6 +3,15 @@
 export const fa = {
   product: "بصیر استیشن HIL",
   tagline: "تعویض دادهٔ HIL سریال برد",
+  pooriSerial: {
+    title: "تست سریال پوری", board: "اتصال به جتسون", pickPort: "انتخاب درگاه COM",
+    hint: "درگاه محلی این کامپیوتر با تنظیم ۱۱۵۲۰۰، ۸N1 و CRC-16/CCITT-FALSE. توقف تست، درگاه را آزاد می‌کند. اتصال شبکهٔ Station به جتسون مستقل از این تست است.",
+    port: "درگاه سریال", empty: "درگاهی پیدا نشد", refresh: "تازه‌سازی درگاه‌ها", role: "حالت تست",
+    listen: "فقط دریافت", poori: "اتصال به جتسون · ارسال پوری (۱۰۰ هرتز) و دریافت بصیر", basir: "اتصال به پوری · ارسال بصیر (۱۰ هرتز) و دریافت پوری",
+    start: "شروع", stop: "توقف", tx: "بستهٔ ارسالی", bytes: "بایت دریافتی",
+    pooriRx: "بستهٔ سالم پوری", basirRx: "بستهٔ سالم بصیر", crc: "خطای CRC", discarded: "بایت خارج از فریم",
+    last: "از آخرین دریافت (ms)", gap: "بیشترین فاصلهٔ دریافت (ms)", packet: "آخرین بسته",
+  },
   testBuild: "این یک نسخهٔ آزمایشی است: رمزهای بردها در آن نیست و به هیچ برد واقعی وصل نمی‌شود.",
   camera: "تصویر دوربین",
   ins: "برای بررسی تصویر، INS باید روشن باشد و داده بفرستد.",
@@ -126,6 +135,15 @@ export type FieldStrings = typeof fa;
 export const en: FieldStrings = {
   product: "BASIR Station HIL",
   tagline: "Switch the board's serial-HIL dataset",
+  pooriSerial: {
+    title: "Poori serial test", board: "Jetson connection", pickPort: "Select a COM port",
+    hint: "Uses this computer’s local serial port at 115200, 8N1, CRC-16/CCITT-FALSE. Stop releases the port. Station maintains its network connection to the Jetson independently.",
+    port: "Serial port", empty: "No ports found", refresh: "Refresh ports", role: "Test mode",
+    listen: "Receive only", poori: "Connected to Jetson · send Poori (100 Hz) and receive BASIR", basir: "Connected to Poori · send BASIR (10 Hz) and receive Poori",
+    start: "Start", stop: "Stop", tx: "Packets sent", bytes: "Bytes received",
+    pooriRx: "Valid Poori packets", basirRx: "Valid BASIR packets", crc: "CRC errors", discarded: "Bytes outside frames",
+    last: "Time since last packet (ms)", gap: "Longest receive gap (ms)", packet: "Last packet",
+  },
   testBuild: "This is a test build: it carries no board password and opens no real board.",
   camera: "Camera image",
   ins: "For the camera check, switch on the INS and confirm it is sending data.",

@@ -6,7 +6,8 @@ import { NetBanner, onBoardNet } from "../components/NetBanner";
 import { Badge, BidiText, Button, Card, Dot } from "../components/primitives";
 import { netEn, netFa } from "../i18n/net";
 import { fill, makeFmt, type Fmt } from "../lib/format";
-import { asError, field } from "./api";
+import { asError, field, isTauri } from "./api";
+import { PooriSerial } from "./PooriSerial";
 import { en, fa, type FieldStrings } from "./strings";
 import type { BoardNet, Dataset, FieldBoard, FieldInfo, FieldView, SwitchOutcome } from "./types";
 
@@ -483,6 +484,7 @@ export default function FieldApp() {
   const sep = lang === "fa" ? "، " : ", ";
   const [info, setInfo] = useState<FieldInfo | null>(null);
   const [net, setNet] = useState<BoardNet | null>(null);
+  const [tab, setTab] = useState<"board" | "serial">("board");
   const [phase, setPhase] = useState<Phase>({ kind: "searching" });
   const [refused, setRefused] = useState<FieldBoard[]>([]);
   const [view, setView] = useState<FieldView | null>(null);
@@ -650,6 +652,14 @@ export default function FieldApp() {
         </div>
       </header>
       <main className="mx-auto max-w-[960px] space-y-4 px-5 py-5">
+        {isTauri && (
+          <nav className="flex flex-wrap gap-2" aria-label={s.product}>
+            <Button size="sm" variant={tab === "board" ? "primary" : "ghost"} aria-pressed={tab === "board"} onClick={() => setTab("board")}>{s.pooriSerial.board}</Button>
+            <Button size="sm" variant={tab === "serial" ? "primary" : "ghost"} aria-pressed={tab === "serial"} onClick={() => setTab("serial")}>{s.pooriSerial.title}</Button>
+          </nav>
+        )}
+        {isTauri && <section hidden={tab !== "serial"}><PooriSerial s={s.pooriSerial} active={tab === "serial"} /></section>}
+        <section hidden={tab !== "board"} className="space-y-4">
         {info?.test_build && (
           <div className="rounded-lg border border-crit/30 bg-crit-soft px-3 py-2 text-[13px] text-crit" role="alert" data-section="test-build">
             {s.testBuild}
@@ -679,6 +689,7 @@ export default function FieldApp() {
             </>}
           </div>
         )}
+        </section>
         <footer className="pt-2 text-center text-[11.5px] text-dim">
           {s.product} · {info ? fill(s.version, { v: info.version }) : ""}
         </footer>

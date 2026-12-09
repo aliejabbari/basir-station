@@ -17,6 +17,9 @@ mod full;
 #[cfg(feature = "field")]
 mod field;
 
+#[cfg(feature = "field")]
+mod poori_serial;
+
 pub fn run() {
     common::prepare_process_env();
     #[cfg(not(feature = "field"))]

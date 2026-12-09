@@ -9,7 +9,9 @@
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::poori_serial::{Role, SerialBench, Stats};
 
 use serde::Serialize;
 use station_core::discovery::BoardNet;
@@ -42,6 +44,7 @@ pub(crate) struct FieldApp {
     station: Arc<Station>,
     data_dir: PathBuf,
     log_dir: PathBuf,
+    serial: Mutex<SerialBench>,
 }
 
 /// The field edition shows the board by asking for its state; it listens to no event.
@@ -145,10 +148,32 @@ async fn field_disconnect(s: State<'_, FieldApp>) -> Res<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn field_serial_ports() -> Result<Vec<String>, String> {
+    SerialBench::ports()
+}
+
+#[tauri::command]
+fn field_serial_start(s: State<'_, FieldApp>, port: String, role: Role) -> Result<(), String> {
+    s.serial.lock().unwrap().start(port, role)
+}
+
+#[tauri::command]
+fn field_serial_status(s: State<'_, FieldApp>) -> Stats {
+    s.serial.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+fn field_serial_stop(s: State<'_, FieldApp>) -> Stats {
+    let mut serial = s.serial.lock().unwrap();
+    serial.close();
+    serial.snapshot()
+}
+
 /// Every command of the field edition, in one place: the handler and the list the tests check come from it.
 macro_rules! field_commands {
     ($then:ident) => {
-        $then!(field_info, field_net, field_search, field_connect, field_state, field_refresh, field_switch, field_frame, field_disconnect)
+        $then!(field_info, field_net, field_search, field_connect, field_state, field_refresh, field_switch, field_frame, field_disconnect, field_serial_ports, field_serial_start, field_serial_status, field_serial_stop)
     };
 }
 
@@ -197,14 +222,16 @@ pub(crate) fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 crate::common::guard_web_process(&w);
             }
-            app.manage(FieldApp { station, data_dir, log_dir });
+            app.manage(FieldApp { station, data_dir, log_dir, serial: Mutex::default() });
             Ok(())
         })
         .build(field_context())
         .expect("BASIR Station HIL failed to start");
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
-            let station = handle.state::<FieldApp>().station.clone();
+            let state = handle.state::<FieldApp>();
+            state.serial.lock().unwrap().close();
+            let station = state.station.clone();
             tauri::async_runtime::block_on(station.field_disconnect());
             tracing::info!("BASIR Station HIL closed");
         }
@@ -262,7 +289,7 @@ mod tests {
 
     #[test]
     fn the_field_build_registers_its_commands_and_nothing_else() {
-        assert_eq!(FIELD_COMMANDS, &["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_frame", "field_disconnect"]);
+        assert_eq!(FIELD_COMMANDS, &["field_info", "field_net", "field_search", "field_connect", "field_state", "field_refresh", "field_switch", "field_frame", "field_disconnect", "field_serial_ports", "field_serial_start", "field_serial_status", "field_serial_stop"]);
         // the edition's own identity, from the feature alone (build.rs puts tauri.field.conf.json over the base)
         let ctx = field_context::<MockRuntime>();
         let c = ctx.config();
@@ -274,7 +301,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("station-field-ipc-{}", std::process::id()));
         let station = Station::new(&tmp, Arc::new(Quiet), Arc::new(NoSecrets));
         tauri::async_runtime::block_on(station.field_configure(FieldConfig { hosts: vec![], ..FieldConfig::field(vec![]) }));
-        let app = with_commands(mock_builder()).manage(FieldApp { station, data_dir: tmp.clone(), log_dir: tmp.clone() }).build(ctx).expect("the field app builds");
+        let app = with_commands(mock_builder()).manage(FieldApp { station, data_dir: tmp.clone(), log_dir: tmp.clone(), serial: Mutex::default() }).build(ctx).expect("the field app builds");
         let w = match app.get_webview_window("main") {
             Some(w) => w,
             None => tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap(),

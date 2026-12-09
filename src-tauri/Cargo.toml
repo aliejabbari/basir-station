@@ -15,7 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 # BASIR Station HIL, the field edition: only its one function is compiled in (src/field.rs). Turned on by
 # `npx tauri build --config src-tauri/tauri.field.conf.json`; without it, the full BASIR Station.
-field = []
+field = ["dep:serialport"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -30,6 +30,7 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 serde.workspace = true
 serde_json.workspace = true
+serialport = { version = "4.9", default-features = false, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
