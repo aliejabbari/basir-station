@@ -24,7 +24,7 @@ const M: &str = "/home/vns/Desktop/moj";
 const B: &str = "/home/vns/Desktop/moj/Basir_HIL_7948b22";
 const HIL: &str = "/home/vns/Desktop/moj/Basir_HIL_7948b22/config/serial_hil_dataset.cfg";
 const FLIGHT: &str = "/home/vns/Desktop/moj/Basir_HIL_7948b22/config/serial_hil_imx_flight.cfg";
-/// The field build's own dummies (src-tauri/build.rs), never a board's real password.
+/// Synthetic passwords accepted by the loopback SSH server.
 const DUMMY: [&str; 2] = ["basir-field-dummy-1", "basir-field-dummy-2"];
 
 #[derive(Clone, Default)]

@@ -4,7 +4,7 @@ import { Window } from "happy-dom";
 
 const win = new Window({ url: "http://localhost/", width: 1400, height: 900 });
 const g = globalThis;
-const names = ["document", "navigator", "location", "HTMLElement", "HTMLInputElement", "HTMLCanvasElement", "Node", "Element", "Event", "CustomEvent", "EventTarget", "UIEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent", "Text", "DocumentFragment", "IntersectionObserver",
+const names = ["document", "navigator", "location", "HTMLElement", "HTMLInputElement", "FormData", "HTMLCanvasElement", "Node", "Element", "Event", "CustomEvent", "EventTarget", "UIEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent", "Text", "DocumentFragment", "IntersectionObserver",
   "localStorage", "sessionStorage", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "MutationObserver", "ResizeObserver", "matchMedia", "DOMParser", "SVGElement", "Image", "screen", "devicePixelRatio"];
 g.window = win;
 for (const k of names) {
