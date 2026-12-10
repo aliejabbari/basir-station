@@ -1,7 +1,4 @@
-# Builds the BASIR Station installers for Windows (.exe) and Ubuntu (.deb)
-# on GitHub's machines, on every pushed tag v* or by hand (Actions > build > Run workflow),
-# and the installers of BASIR Station HIL, the field edition (job `field`), with the boards'
-# candidate passwords from the repository secret BASIR_FIELD_PASSWORDS.
+# Build and test the Windows installer for BASIR Station HIL.
 name: build
 
 on:
@@ -44,17 +41,6 @@ jobs:
 
       - run: npm ci
 
-      - name: The boards' passwords are set
-        shell: bash
-        env:
-          BASIR_FIELD_PASSWORDS: ${{ secrets.BASIR_FIELD_PASSWORDS }}
-        run: |
-          if [ -z "$BASIR_FIELD_PASSWORDS" ]; then
-            echo "::error::The repository secret BASIR_FIELD_PASSWORDS is not set (Settings > Secrets and variables > Actions): one candidate password per line."
-            exit 1
-          fi
-          echo "candidate passwords: $(printf '%s\n' "$BASIR_FIELD_PASSWORDS" | grep -c '[^[:space:]]')"
-
       - name: Field edition tests
         shell: bash
         run: |
@@ -66,8 +52,6 @@ jobs:
           npm run test:field-bundle
 
       - name: Bundle
-        env:
-          BASIR_FIELD_PASSWORDS: ${{ secrets.BASIR_FIELD_PASSWORDS }}
         run: npx tauri build --config src-tauri/tauri.field.conf.json
 
       # installed the way an operator does (silent, per user, no admin), next to nothing of the full Station:
@@ -109,11 +93,4 @@ jobs:
           files=(target/release/bundle/nsis/*HIL*-setup.exe)
           gh release create "build-hil-windows-${GITHUB_SHA:0:7}" "${files[@]}" \
             --draft --target "$GITHUB_SHA" --title "BASIR Station HIL — Windows build" \
-            --notes "Non-quad flight camera preview and Windows SSH help. Build $GITHUB_SHA."
-      # the program carries the passwords (masked): its build is not kept in the cache
-      - name: Leave no field build in the cache
-        if: always()
-        shell: bash
-        run: |
-          rm -rf target/release/bundle target/release/basir-station* target/release/build/basir-station-* \
-            target/release/deps/*basir_station* target/release/.fingerprint/basir-station-*
+            --notes "Manual SSH password entry and local Poori serial tests. Build $GITHUB_SHA."

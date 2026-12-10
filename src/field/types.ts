@@ -156,5 +156,4 @@ export interface FieldInfo {
   data_dir: string;
   log_dir: string;
   /** A test build: dummy passwords only, it opens no real board. */
-  test_build: boolean;
 }

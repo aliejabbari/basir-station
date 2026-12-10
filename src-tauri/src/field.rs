@@ -3,9 +3,6 @@
 //! its plugins (file dialogs, opener, window state), its URI protocols (tiles, camera, basemap) and the OS keyring
 //! are not compiled into this edition at all. Its window has no devtools and its capability grants no Tauri
 //! permission (`capabilities/field.json`): the page can call these commands and nothing more.
-//!
-//! The candidate passwords are put into the program when it is built (`build.rs`: `BASIR_FIELD_PASSWORDS` or
-//! `field_secrets.local`), masked, never in the repository.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -22,22 +19,6 @@ use station_core::{ErrorInfo, probe};
 use tauri::{Manager, Runtime, State};
 
 type Res<T> = Result<T, ErrorInfo>;
-
-/// The candidate passwords, as `build.rs` put them in (masked; see `build.rs`).
-mod secrets {
-    include!(concat!(env!("OUT_DIR"), "/field_secrets.rs"));
-
-    pub fn candidates() -> Vec<String> {
-        BLOB.iter()
-            .map(|(mask, data)| {
-                // black_box: the optimizer never folds the unmasked text into the program
-                let mask = std::hint::black_box(*mask);
-                String::from_utf8(data.iter().zip(mask.iter()).map(|(d, m)| d ^ m).collect()).unwrap_or_default()
-            })
-            .filter(|p| !p.is_empty())
-            .collect()
-    }
-}
 
 /// The field edition's state: the station (one board at most) and where it keeps its data and logs.
 pub(crate) struct FieldApp {
@@ -60,7 +41,7 @@ impl Events for Quiet {
     fn download(&self, _progress: &station_core::download::Progress) {}
 }
 
-/// No password is ever stored: the field edition carries its candidates and keeps nothing.
+/// This edition keeps SSH passwords in memory for the active connection.
 struct NoSecrets;
 
 impl Secrets for NoSecrets {
@@ -85,8 +66,6 @@ struct FieldInfo {
     hosts: Vec<String>,
     data_dir: String,
     log_dir: String,
-    /// A test build: it carries the dummy passwords and cannot open a real board.
-    test_build: bool,
 }
 
 #[tauri::command]
@@ -99,7 +78,6 @@ fn field_info(s: State<'_, FieldApp>) -> FieldInfo {
         hosts: station_core::field::HOSTS.iter().map(|h| h.to_string()).collect(),
         data_dir: s.data_dir.display().to_string(),
         log_dir: s.log_dir.display().to_string(),
-        test_build: secrets::DUMMY,
     }
 }
 
@@ -116,9 +94,9 @@ async fn field_search(s: State<'_, FieldApp>, auto: bool) -> Res<FieldSearch> {
 }
 
 #[tauri::command]
-async fn field_connect(s: State<'_, FieldApp>, ip: String) -> Res<FieldView> {
+async fn field_connect(s: State<'_, FieldApp>, ip: String, password: Option<String>) -> Res<FieldView> {
     let ip: Ipv4Addr = ip.trim().parse().map_err(|_| ErrorInfo { code: "field.not_a_board_address", message: format!("{ip} is not an address") })?;
-    s.station.field_connect(ip).await.map_err(Into::into)
+    s.station.field_connect_with_password(ip, password).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -215,10 +193,9 @@ pub(crate) fn run() {
             let data_dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
             let log_dir = app.path().app_log_dir().unwrap_or_else(|_| data_dir.join("logs"));
             crate::common::init_logging(&log_dir);
-            let candidates = secrets::candidates();
-            tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %data_dir.display(), passwords = candidates.len(), test_build = secrets::DUMMY, commands = ?FIELD_COMMANDS, "BASIR Station HIL starting");
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %data_dir.display(), commands = ?FIELD_COMMANDS, "BASIR Station HIL starting");
             let station = Station::new(&data_dir, Arc::new(Quiet), Arc::new(NoSecrets));
-            tauri::async_runtime::block_on(station.field_configure(FieldConfig::field(candidates)));
+            tauri::async_runtime::block_on(station.field_configure(FieldConfig::field(vec![])));
             if let Some(w) = app.get_webview_window("main") {
                 crate::common::guard_web_process(&w);
             }
@@ -339,13 +316,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn a_test_build_carries_the_dummy_passwords_only() {
-        // `cargo test` builds without BASIR_FIELD_PASSWORDS: the dummies of the loopback tests
-        if secrets::DUMMY {
-            assert_eq!(secrets::candidates(), vec!["basir-field-dummy-1", "basir-field-dummy-2"]);
-        } else {
-            assert!(!secrets::candidates().is_empty());
-        }
-    }
 }

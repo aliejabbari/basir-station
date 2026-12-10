@@ -116,7 +116,7 @@ export class DemoField implements FieldBackend {
   }
 
   async info(): Promise<FieldInfo> {
-    return { product: "BASIR Station HIL", version: "0.7.0", probe_version: "1.2.0", platform: "linux x86_64", hosts: ["10.0.0.2", "10.0.0.3", "10.0.0.4"], data_dir: "~/.local/share/ir.basir.station.hil", log_dir: "~/.local/share/ir.basir.station.hil/logs", test_build: false };
+    return { product: "BASIR Station HIL", version: "0.7.0", probe_version: "1.2.0", platform: "linux x86_64", hosts: ["10.0.0.2", "10.0.0.3", "10.0.0.4"], data_dir: "~/.local/share/ir.basir.station.hil", log_dir: "~/.local/share/ir.basir.station.hil/logs" };
   }
 
   async net(): Promise<BoardNet> {

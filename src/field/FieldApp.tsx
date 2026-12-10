@@ -490,6 +490,8 @@ export default function FieldApp() {
   const [view, setView] = useState<FieldView | null>(null);
   const [chosen, setChosen] = useState<string | null>(null);
   const [op, setOp] = useState<Op>({ kind: "idle" });
+  const [manualIp, setManualIp] = useState("");
+  const [manualError, setManualError] = useState<ReturnType<typeof asError> | null>(null);
   const [kick, setKick] = useState(0);
   const lostSince = useRef<number | null>(null);
 
@@ -591,12 +593,14 @@ export default function FieldApp() {
     if (view.datasets.length && (!d || !d.usable || d.current)) setChosen(null);
   }, [view, chosen]);
 
-  const connectTo = async (ip: string) => {
+  const connectTo = async (ip: string, password?: string) => {
+    setManualError(null);
     setPhase({ kind: "connecting", ip });
     try {
-      setView(await field.connect(ip));
+      setView(await field.connect(ip, password));
       setPhase({ kind: "connected" });
     } catch (e) {
+      if (password !== undefined) setManualError(asError(e));
       setRefused([{ ip, port: 22, hostname: null, serial: null, model: null, auth: null, error: asError(e) }]);
       setPhase({ kind: "searching" });
     }
@@ -633,6 +637,7 @@ export default function FieldApp() {
 
   const chosenDs = view?.datasets.find((d) => d.id === chosen) ?? null;
   const hosts = info?.hosts ?? ["10.0.0.2", "10.0.0.3", "10.0.0.4"];
+  const selectedIp = manualIp || refused[0]?.ip || hosts[0];
   const showNet = net && !onBoardNet(net) && phase.kind !== "connected";
   return (
     <div className="min-h-full">
@@ -660,10 +665,31 @@ export default function FieldApp() {
         )}
         {isTauri && <section hidden={tab !== "serial"}><PooriSerial s={s.pooriSerial} active={tab === "serial"} /></section>}
         <section hidden={tab !== "board"} className="space-y-4">
-        {info?.test_build && (
-          <div className="rounded-lg border border-crit/30 bg-crit-soft px-3 py-2 text-[13px] text-crit" role="alert" data-section="test-build">
-            {s.testBuild}
-          </div>
+        {(phase.kind === "searching" || phase.kind === "pick") && (
+          <Card title={s.manualConnect} icon={<Lock className="size-4" />}>
+            <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
+              event.preventDefault();
+              const data = new FormData(event.currentTarget);
+              const password = String(data.get("password") ?? "");
+              if (password) void connectTo(selectedIp, password);
+            }}>
+              <label className="flex flex-col gap-1 text-[13px] text-muted">
+                {s.boardAddress}
+                <select dir="ltr" className="rounded-lg border border-line bg-panel px-2 py-1.5 text-main" value={selectedIp} onChange={(event) => {
+                  setManualIp(event.target.value);
+                  setManualError(null);
+                }}>
+                  {hosts.map((ip) => <option key={ip}>{ip}</option>)}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[13px] text-muted">
+                {s.sshPassword}
+                <input type="password" dir="ltr" autoComplete="off" name="password" required className="rounded-lg border border-line bg-panel px-2 py-1.5 text-main" />
+              </label>
+              <Button type="submit" size="sm">{s.manualConnect}</Button>
+            </form>
+            {manualError && <p role="alert" className="mt-2 text-[13px] text-crit">{errorText(manualError, s)}</p>}
+          </Card>
         )}
         {showNet && <NetBanner net={net} platform={info?.platform ?? ""} s={lang === "fa" ? netFa : netEn} lang={lang} />}
         {phase.kind === "searching" && <Searching s={s} hosts={hosts} refused={refused} sep={sep} noLink={!!showNet} onNow={() => setKick((k) => k + 1)} />}

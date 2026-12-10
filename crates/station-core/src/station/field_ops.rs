@@ -169,6 +169,13 @@ impl Station {
 
     /// Open the board at `ip` (one of the field addresses only): keys first, then the candidate passwords.
     pub async fn field_connect(self: &Arc<Self>, ip: Ipv4Addr) -> Result<FieldView> {
+        self.field_connect_with_password(ip, None).await
+    }
+
+    /// Use the operator's password for this connection and its reconnects.
+    pub async fn field_connect_with_password(self: &Arc<Self>, ip: Ipv4Addr, password: Option<String>) -> Result<FieldView> {
+        let search = self.field.lock().await.search.clone();
+        let _guard = search.lock().await;
         let cfg = self.field_cfg().await?;
         if !cfg.hosts.contains(&ip) {
             let list: Vec<String> = cfg.hosts.iter().map(|h| h.to_string()).collect();
@@ -181,7 +188,11 @@ impl Station {
         } else {
             None
         };
-        let (s, cred) = field::login(ip, cfg.port, via.as_ref(), &cfg.keys(), &cfg.passwords, &field::login_options()).await?;
+        let (keys, passwords) = match password {
+            Some(password) => (vec![], vec![password]),
+            None => (cfg.keys(), cfg.passwords.clone()),
+        };
+        let (s, cred) = field::login(ip, cfg.port, via.as_ref(), &keys, &passwords, &field::login_options()).await?;
         let (hostname, serial, model) = field::identify(&s).await;
         let b = FieldBoard { ip: ip.to_string(), port: cfg.port, hostname, serial, model, auth: Some(field::auth_name(&cred)), error: None };
         self.field_attach(b, s, cred, &cfg).await

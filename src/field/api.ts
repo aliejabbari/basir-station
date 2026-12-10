@@ -13,7 +13,7 @@ export interface FieldBackend {
   net(): Promise<BoardNet>;
   /** Look for the board on 10.0.0.2–4; `auto`: connect when exactly one lets the station in. */
   search(auto: boolean): Promise<FieldSearch>;
-  connect(ip: string): Promise<FieldView>;
+  connect(ip: string, password?: string): Promise<FieldView>;
   state(): Promise<FieldView | null>;
   refresh(): Promise<FieldView>;
   /** The one function: the serial-HIL config onto this dataset, then BASIR restarted. */
@@ -33,8 +33,8 @@ class TauriField implements FieldBackend {
   search(auto: boolean) {
     return invoke<FieldSearch>("field_search", { auto });
   }
-  connect(ip: string) {
-    return invoke<FieldView>("field_connect", { ip });
+  connect(ip: string, password?: string) {
+    return invoke<FieldView>("field_connect", { ip, password });
   }
   state() {
     return invoke<FieldView | null>("field_state");

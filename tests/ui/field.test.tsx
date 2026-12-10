@@ -151,11 +151,28 @@ test("sudo refusing the password is a short Persian message", async () => {
   await p.close();
 });
 
-test("a test build says so", async () => {
-  const p = await open("one", (b) => {
-    const info = b.info.bind(b);
-    b.info = async () => ({ ...(await info()), test_build: true });
+test("manual SSH passes the selected IP and exact password to the backend", async () => {
+  let attempt: [string, string | undefined] | undefined;
+  const p = await open("refused", (b) => {
+    b.connect = async (ip: string, password?: string) => {
+      attempt = [ip, password];
+      throw { code: "field.login_refused", message: "refused" };
+    };
   });
-  assert.ok($("[data-section=test-build]")!.textContent!.includes(fa.testBuild));
+  const form = $<HTMLFormElement>("form")!;
+  const ip = form.querySelector("select")!;
+  const password = form.querySelector("input[type=password]") as HTMLInputElement;
+  await act(async () => {
+    ip.value = "10.0.0.4";
+    ip.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => {
+    password.value = " exact password ";
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await settle();
+  assert.deepEqual(attempt, ["10.0.0.4", " exact password "]);
+  assert.ok($("form + [role=alert]")?.textContent?.includes(fa.errors["field.login_refused"]));
+  assert.equal($<HTMLInputElement>("input[type=password]")?.value, "");
   await p.close();
 });

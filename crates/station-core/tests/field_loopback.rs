@@ -252,6 +252,10 @@ async fn the_keys_first_then_each_candidate_password() {
     // only the field addresses: any other is refused before anything is sent
     let e = st3.field_connect(std::net::Ipv4Addr::new(10, 0, 0, 9)).await.unwrap_err();
     assert_eq!(e.code(), "field.not_a_board_address");
+    let v = st3.field_connect_with_password(std::net::Ipv4Addr::LOCALHOST, Some("the-real-one".into())).await.unwrap();
+    assert_eq!(v.board.auth, Some("password"));
+    assert_eq!(v.board.ip, "127.0.0.1");
+    st3.field_disconnect().await;
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&keys);
 }
